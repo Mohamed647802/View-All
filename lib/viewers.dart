@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 import 'core.dart';
 import 'image_convert.dart';
+import 'other_viewers.dart';
 import 'pdf_convert.dart';
 import 'pdf_editor.dart';
 import 'pdf_tools.dart';
@@ -29,16 +30,21 @@ void openFile(
     case FType.image:
       final imgs = (siblings ?? [f]).where((x) => x.type == FType.image).toList();
       w = ImageScreen(imgs, imgs.indexWhere((x) => x.path == f.path).clamp(0, 9999));
-    default:
-      w = Scaffold(
-        appBar: AppBar(title: Text(f.name)),
-        body: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Text(t('soon'), textAlign: TextAlign.center),
-          ),
-        ),
-      );
+    case FType.video:
+      w = MediaViewerScreen(f, isVideo: true);
+    case FType.audio:
+      w = MediaViewerScreen(f, isVideo: false);
+    case FType.office:
+      w = OfficeViewerScreen(f);
+    case FType.code:
+    case FType.other:
+      w = CodeViewerScreen(f, forceViewOnly: forceViewOnly);
+    case FType.archive:
+      w = ArchiveViewerScreen(f);
+    case FType.book:
+      w = EpubViewerScreen(f);
+    case FType.apk:
+      w = ApkViewerScreen(f);
   }
   Navigator.push(c, MaterialPageRoute(builder: (_) => w));
 }
@@ -95,10 +101,20 @@ class _PdfScreenState extends State<PdfScreen> {
   late int page = AppState.lastPage(widget.f.path);
   String? pw;
 
-  // Inline multi-page editor state
+  // Inline multi-page editor + silent auto-save state
   bool editing = false;
   PdfSaveMode? _sessionMode;
   String? _sessionCopyPath;
+  String? _basePdfPath;
+  Timer? _autoSaveTimer;
+  bool _autoSaving = false;
+  bool _autoSaveQueued = false;
+  bool _autoSaveError = false;
+  bool _autoSavedOnce = false;
+  bool _hasUnflushedAutoSave = false;
+  bool _disposed = false;
+  Completer<void>? _activeSaveCompleter;
+
   Map<int, List<AnnItem>> pagesItems = {};
   final _undoStack = <Map<int, List<AnnItem>>>[];
   final _redoStack = <Map<int, List<AnnItem>>>[];
@@ -122,9 +138,16 @@ class _PdfScreenState extends State<PdfScreen> {
   Offset? _dragLastNorm;
   bool _pendingUndoPushed = false;
   bool _multiTouchScrolling = false;
+  bool _didModifyInScale = false;
 
   @override
   void dispose() {
+    _disposed = true;
+    _autoSaveTimer?.cancel();
+    final bp = _basePdfPath;
+    if (bp != null && !_autoSaving) {
+      File(bp).delete().catchError((_) => File(bp));
+    }
     TtsController.instance.stop();
     searcher.dispose();
     qc.dispose();
@@ -158,6 +181,123 @@ class _PdfScreenState extends State<PdfScreen> {
         for (final e in pagesItems.entries) e.key: e.value.map((x) => x.clone()).toList(),
       };
 
+  Future<String> _ensureBasePdfCopy() async {
+    final existing = _basePdfPath;
+    if (existing != null && await File(existing).exists()) return existing;
+    final tmp = p.join(
+      Directory.systemTemp.path,
+      'va_base_${DateTime.now().microsecondsSinceEpoch}.pdf',
+    );
+    await File(curFile.path).copy(tmp);
+    _basePdfPath = tmp;
+    return tmp;
+  }
+
+  void _deleteBaseCopy() {
+    final bp = _basePdfPath;
+    _basePdfPath = null;
+    if (bp != null) {
+      File(bp).delete().catchError((_) => File(bp));
+    }
+  }
+
+  Future<PdfSaveTarget> _resolveSessionTarget() async {
+    if (_sessionMode == PdfSaveMode.copy) {
+      if (_sessionCopyPath != null) {
+        return PdfSaveTarget(path: _sessionCopyPath!, overwrite: true);
+      }
+      final base = p.basenameWithoutExtension(curFile.path);
+      final srcDir = p.dirname(curFile.path);
+      final targetDir = await Directory(srcDir).exists() ? srcDir : await outDirPath();
+      final copyPath = await uniquePath(targetDir, '${base}_edited.pdf');
+      _sessionCopyPath = copyPath;
+      return PdfSaveTarget(path: copyPath, overwrite: false);
+    }
+    return PdfSaveTarget(path: curFile.path, overwrite: true);
+  }
+
+  void _scheduleAutoSave() {
+    if (!AppState.autoSavePdf.value || isViewOnly || _sessionMode == null) return;
+    _hasUnflushedAutoSave = true;
+    _autoSaveError = false;
+    _autoSaveTimer?.cancel();
+    _autoSaveTimer = Timer(const Duration(milliseconds: 650), () {
+      _runAutoSave();
+    });
+  }
+
+  Future<String?> _runAutoSave({bool force = false}) async {
+    if ((!force && !AppState.autoSavePdf.value) || isViewOnly || _sessionMode == null) {
+      return null;
+    }
+    if (_autoSaving) {
+      _autoSaveQueued = true;
+      await _activeSaveCompleter?.future;
+      return _sessionCopyPath ?? curFile.path;
+    }
+
+    _autoSaving = true;
+    _autoSaveError = false;
+    _activeSaveCompleter = Completer<void>();
+    if (mounted) setState(() {});
+
+    String? savedPath;
+    try {
+      do {
+        _autoSaveQueued = false;
+        final base = await _ensureBasePdfCopy();
+        final snap = _snapshot();
+        final target = await _resolveSessionTarget();
+        final res = await bakeAnnotationsSilent(
+          basePdfPath: base,
+          password: pw,
+          snapshot: snap,
+          target: target,
+        );
+        if (res != null) {
+          savedPath = res;
+          if (_sessionMode == PdfSaveMode.copy) {
+            _sessionCopyPath = res;
+          }
+          _autoSavedOnce = true;
+          AppState.addRecent(res);
+        }
+        if (!_autoSaveQueued) {
+          _hasUnflushedAutoSave = false;
+          _dirty = false;
+        }
+      } while (_autoSaveQueued);
+    } catch (_) {
+      _autoSaveError = true;
+    } finally {
+      _autoSaving = false;
+      final comp = _activeSaveCompleter;
+      _activeSaveCompleter = null;
+      if (comp != null && !comp.isCompleted) comp.complete();
+      if (_disposed) {
+        _deleteBaseCopy();
+      } else if (mounted) {
+        setState(() {});
+      }
+    }
+    return savedPath;
+  }
+
+  Future<void> _flushAutoSaveAndBump({bool bump = true}) async {
+    _autoSaveTimer?.cancel();
+    if (_autoSaving) {
+      await _activeSaveCompleter?.future;
+    }
+    if ((_hasUnflushedAutoSave || _dirty) && AppState.autoSavePdf.value && !isViewOnly && _sessionMode != null) {
+      await _runAutoSave(force: true);
+    }
+    if (bump && _autoSavedOnce) {
+      final pth = _sessionCopyPath ?? curFile.path;
+      AppState.bumpFileRev(pth);
+      loadIndex();
+    }
+  }
+
   void _pushUndo() {
     _undoStack.add(_snapshot());
     if (_undoStack.length > 60) _undoStack.removeAt(0);
@@ -172,9 +312,10 @@ class _PdfScreenState extends State<PdfScreen> {
     setState(() {
       pagesItems = _undoStack.removeLast();
       _ensureSelectedValid();
-      _dirty = pagesItems.values.any((l) => l.isNotEmpty);
+      _dirty = true;
     });
     _repaint();
+    _scheduleAutoSave();
   }
 
   void _redo() {
@@ -183,9 +324,10 @@ class _PdfScreenState extends State<PdfScreen> {
     setState(() {
       pagesItems = _redoStack.removeLast();
       _ensureSelectedValid();
-      _dirty = pagesItems.values.any((l) => l.isNotEmpty);
+      _dirty = true;
     });
     _repaint();
+    _scheduleAutoSave();
   }
 
   void _ensureSelectedValid() {
@@ -213,6 +355,8 @@ class _PdfScreenState extends State<PdfScreen> {
 
   Future<void> _toggleEditMode() async {
     if (editing) {
+      await _flushAutoSaveAndBump(bump: false);
+      if (!mounted) return;
       setState(() {
         editing = false;
         selectedId = null;
@@ -225,16 +369,19 @@ class _PdfScreenState extends State<PdfScreen> {
     if (isViewOnly) {
       final copyPath = await promptViewOnlyCreateCopy(context, curFile.path, doc: _doc);
       if (copyPath == null || !mounted) return;
+      _deleteBaseCopy();
       setState(() {
         curFile = infoOf(copyPath);
         _curForcedViewOnly = false;
         isViewOnly = false;
         _sessionMode = PdfSaveMode.same;
         _sessionCopyPath = null;
+        _autoSavedOnce = false;
         editing = true;
         tool = EditTool.pen;
       });
       AppState.addRecent(copyPath);
+      _ensureBasePdfCopy();
       return;
     }
 
@@ -244,6 +391,7 @@ class _PdfScreenState extends State<PdfScreen> {
       _sessionMode = mode;
     }
 
+    _ensureBasePdfCopy();
     setState(() {
       editing = true;
       if (tool == EditTool.pan) tool = EditTool.pen;
@@ -254,7 +402,7 @@ class _PdfScreenState extends State<PdfScreen> {
     final d = _doc;
     if (d == null) return;
     final hasAny = pagesItems.values.any((l) => l.isNotEmpty);
-    if (!hasAny) {
+    if (!hasAny && !_autoSavedOnce) {
       notifyCmd(context, tr('لا توجد تعديلات لحفظها', 'No edits to save'), icon: Icons.info_outline);
       return;
     }
@@ -262,6 +410,7 @@ class _PdfScreenState extends State<PdfScreen> {
     if (isViewOnly) {
       final copyPath = await promptViewOnlyCreateCopy(context, curFile.path, doc: d);
       if (copyPath == null || !mounted) return;
+      _deleteBaseCopy();
       curFile = infoOf(copyPath);
       _curForcedViewOnly = false;
       isViewOnly = false;
@@ -272,44 +421,10 @@ class _PdfScreenState extends State<PdfScreen> {
     if (mode == null || !mounted) return;
     _sessionMode = mode;
 
-    PdfSaveTarget target;
-    if (mode == PdfSaveMode.copy) {
-      if (_sessionCopyPath != null) {
-        target = PdfSaveTarget(path: _sessionCopyPath!, overwrite: true);
-      } else {
-        final base = p.basenameWithoutExtension(curFile.path);
-        final srcDir = p.dirname(curFile.path);
-        final targetDir = await Directory(srcDir).exists() ? srcDir : await outDirPath();
-        final copyPath = await uniquePath(targetDir, '${base}_edited.pdf');
-        target = PdfSaveTarget(path: copyPath, overwrite: false);
-      }
-    } else {
-      target = PdfSaveTarget(path: curFile.path, overwrite: true);
-    }
-
-    if (!mounted) return;
-    final savedPath = await bakeAnnotationsToPdf(
-      context: context,
-      doc: d,
-      pagesItems: pagesItems,
-      target: target,
-    );
+    _autoSaveTimer?.cancel();
+    final savedPath = await _runAutoSave(force: true);
     if (savedPath == null || !mounted) return;
 
-    setState(() {
-      pagesItems.clear();
-      _undoStack.clear();
-      _redoStack.clear();
-      selectedId = null;
-      selectedPageIdx = null;
-      _dirty = false;
-      if (mode == PdfSaveMode.copy) _sessionCopyPath = savedPath;
-      curFile = infoOf(savedPath);
-      isViewOnly = false;
-      _curForcedViewOnly = false;
-    });
-    _repaint();
-    AppState.addRecent(savedPath);
     notifyCmd(
       context,
       mode == PdfSaveMode.copy
@@ -321,6 +436,8 @@ class _PdfScreenState extends State<PdfScreen> {
 
   void _applySavedPath(String? savedPath) {
     if (savedPath == null || !mounted) return;
+    _autoSaveTimer?.cancel();
+    _deleteBaseCopy();
     setState(() {
       curFile = infoOf(savedPath);
       isViewOnly = false;
@@ -329,6 +446,10 @@ class _PdfScreenState extends State<PdfScreen> {
       _undoStack.clear();
       _redoStack.clear();
       _dirty = false;
+      _autoSavedOnce = false;
+      _hasUnflushedAutoSave = false;
+      _autoSaveError = false;
+      _sessionCopyPath = null;
     });
     _repaint();
     AppState.addRecent(savedPath);
@@ -387,7 +508,11 @@ class _PdfScreenState extends State<PdfScreen> {
   }
 
   Future<void> _tool(String v) async {
-    final path = curFile.path;
+    if (const {'organize', 'watermark', 'numbers', 'split', 'compress', 'images', 'unlock', 'share'}.contains(v)) {
+      await _flushAutoSaveAndBump();
+      if (!mounted) return;
+    }
+    final path = _sessionCopyPath ?? curFile.path;
     switch (v) {
       case 'annotate':
         await _toggleEditMode();
@@ -437,31 +562,31 @@ class _PdfScreenState extends State<PdfScreen> {
           icon: Icons.star,
         );
       case 'share':
-        shareFile(curFile.path);
+        shareFile(path);
     }
   }
 
   void _showVisualToolsSheet() {
     final marked = bookmarks.contains(page);
-    final entries = <(String, ThumbKind, String, String)>[
-      ('annotate', ThumbKind.annotate, tr('كتابة وتعليق وتوقيع', 'Write & annotate'), tr('تعديل مباشر داخل صفحات الملف', 'Edit inline on pages')),
-      ('organize', ThumbKind.organize, tr('ترتيب وتدوير وحذف الصفحات', 'Organize pages'), tr('سحب، تدوير، تكرار، إضافة بيضاء/صور', 'Reorder, rotate, insert')),
-      ('extract', ThumbKind.extractText, tr('استخراج ونسخ النص', 'Extract text'), tr('نسخ النص أو حفظه TXT', 'Copy or save as .txt')),
-      ('watermark', ThumbKind.watermark, tr('علامة مائية', 'Watermark'), tr('ختم نص مائل أو أعلى/أسفل', 'Diagonal/header/footer stamp')),
-      ('numbers', ThumbKind.pageNumbers, tr('ترقيم الصفحات', 'Page numbers'), tr('إضافة أرقام الصفحات تلقائياً', 'Auto bottom numbering')),
-      ('split', ThumbKind.split, tr('تقسيم / استخراج صفحات', 'Split / extract'), tr('فصل نطاق محدد إلى ملف جديد', 'Extract range to PDF')),
-      ('compress', ThumbKind.compress, tr('ضغط حجم PDF', 'Compress PDF'), tr('تصغير حجم الملف', 'Reduce file size')),
-      ('images', ThumbKind.pdfToImg, tr('تحويل PDF ← صور', 'PDF → Images'), tr('اختيار مصغّرات الصفحات للتحويل', 'Pick page thumbnails')),
-      ('unlock', ThumbKind.unlock, tr('فك الحماية', 'Unlock PDF'), tr('إزالة كلمة المرور', 'Remove password')),
-      ('panel', ThumbKind.thumbnails, tr('الصفحات المصغّرة والفهرس', 'Thumbnails & outline'), tr('معاينة سريعة للانتقال', 'Quick jump panel')),
-      ('night', ThumbKind.nightMode, tr('وضع القراءة الليلي', 'Night mode'), night ? tr('مفعّل الآن', 'Currently ON') : tr('متوقف', 'Currently OFF')),
-      ('goto', ThumbKind.gotoPage, tr('اذهب لصفحة', 'Go to page'), '${t('page')} $page / ${_doc?.pages.length ?? '?'}'),
-      ('bookmark', ThumbKind.bookmark, marked ? tr('إزالة علامة مرجعية', 'Remove bookmark') : tr('إضافة علامة مرجعية', 'Bookmark page'), '${t('page')} $page'),
-      ('tts', ThumbKind.tts, tr('قراءة صوتية (TTS)', 'Read aloud'), showTtsBar ? tr('إيقاف القراءة', 'Stop reading') : tr('بدء قراءة الصفحة', 'Read current page')),
-      ('fav', ThumbKind.favorite, AppState.favs.value.contains(curFile.path) ? tr('إزالة من المفضلة', 'Unfavorite') : tr('إضافة للمفضلة', 'Add to favorites'), tr('وصول سريع من تبويب المفضلة', 'Quick access')),
-      ('share', ThumbKind.share, tr('مشاركة الملف', 'Share PDF'), tr('إرسال عبر التطبيقات', 'Send to apps')),
-      ('tools', ThumbKind.merge, tr('كل أدوات PDF الشاملة', 'All PDF Tools'), tr('فتح قسم الأدوات المستقل', 'Standalone tools hub')),
-    ];
+    final map = <String, (ThumbKind, String, String)>{
+      'annotate': (ThumbKind.annotate, tr('كتابة وتعليق وتوقيع', 'Write & annotate'), tr('تعديل مباشر داخل صفحات الملف', 'Edit inline on pages')),
+      'organize': (ThumbKind.organize, tr('ترتيب وتدوير وحذف الصفحات', 'Organize pages'), tr('سحب، تدوير، تكرار، إضافة بيضاء/صور', 'Reorder, rotate, insert')),
+      'extract': (ThumbKind.extractText, tr('استخراج ونسخ النص', 'Extract text'), tr('نسخ النص أو حفظه TXT', 'Copy or save as .txt')),
+      'watermark': (ThumbKind.watermark, tr('علامة مائية', 'Watermark'), tr('ختم نص مائل أو أعلى/أسفل', 'Diagonal/header/footer stamp')),
+      'numbers': (ThumbKind.pageNumbers, tr('ترقيم الصفحات', 'Page numbers'), tr('إضافة أرقام الصفحات تلقائياً', 'Auto bottom numbering')),
+      'split': (ThumbKind.split, tr('تقسيم / استخراج صفحات', 'Split / extract'), tr('فصل نطاق محدد إلى ملف جديد', 'Extract range to PDF')),
+      'compress': (ThumbKind.compress, tr('ضغط حجم PDF', 'Compress PDF'), tr('تصغير حجم الملف', 'Reduce file size')),
+      'images': (ThumbKind.pdfToImg, tr('تحويل PDF ← صور', 'PDF → Images'), tr('اختيار مصغّرات الصفحات للتحويل', 'Pick page thumbnails')),
+      'unlock': (ThumbKind.unlock, tr('فك الحماية', 'Unlock PDF'), tr('إزالة كلمة المرور', 'Remove password')),
+      'panel': (ThumbKind.thumbnails, tr('الصفحات المصغّرة والفهرس', 'Thumbnails & outline'), tr('معاينة سريعة للانتقال', 'Quick jump panel')),
+      'night': (ThumbKind.nightMode, tr('وضع القراءة الليلي', 'Night mode'), night ? tr('مفعّل الآن', 'Currently ON') : tr('متوقف', 'Currently OFF')),
+      'goto': (ThumbKind.gotoPage, tr('اذهب لصفحة', 'Go to page'), '${t('page')} $page / ${_doc?.pages.length ?? '?'}'),
+      'bookmark': (ThumbKind.bookmark, marked ? tr('إزالة علامة مرجعية', 'Remove bookmark') : tr('إضافة علامة مرجعية', 'Bookmark page'), '${t('page')} $page'),
+      'tts': (ThumbKind.tts, tr('قراءة صوتية (TTS)', 'Read aloud'), showTtsBar ? tr('إيقاف القراءة', 'Stop reading') : tr('بدء قراءة الصفحة', 'Read current page')),
+      'fav': (ThumbKind.favorite, AppState.favs.value.contains(curFile.path) ? tr('إزالة من المفضلة', 'Unfavorite') : tr('إضافة للمفضلة', 'Add to favorites'), tr('وصول سريع من تبويب المفضلة', 'Quick access')),
+      'share': (ThumbKind.share, tr('مشاركة الملف', 'Share PDF'), tr('إرسال عبر التطبيقات', 'Send to apps')),
+      'tools': (ThumbKind.merge, tr('كل أدوات PDF الشاملة', 'All PDF Tools'), tr('فتح قسم الأدوات المستقل', 'Standalone tools hub')),
+    };
 
     showModalBottomSheet(
       context: context,
@@ -469,39 +594,57 @@ class _PdfScreenState extends State<PdfScreen> {
       builder: (b) => SafeArea(
         child: SizedBox(
           height: MediaQuery.of(b).size.height * 0.78,
-          child: Column(children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-              child: Row(children: [
-                Expanded(child: Text(tr('أدوات وخيارات PDF', 'PDF tools & options'), style: const TextStyle(fontSize: 17))),
-                IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
-              ]),
-            ),
-            const Divider(height: 1),
-            Expanded(
-              child: ListView.separated(
-                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
-                itemCount: entries.length,
-                separatorBuilder: (_, _) => const SizedBox(height: 4),
-                itemBuilder: (_, i) {
-                  final e = entries[i];
-                  return Card(
-                    margin: EdgeInsets.zero,
-                    child: ListTile(
-                      leading: ToolThumb(e.$2, size: 46),
-                      title: Text(e.$3),
-                      subtitle: Text(e.$4, maxLines: 1, overflow: TextOverflow.ellipsis),
-                      trailing: const Icon(Icons.chevron_left),
-                      onTap: () {
-                        Navigator.pop(b);
-                        _tool(e.$1);
-                      },
-                    ),
-                  );
-                },
+          child: ValueListenableBuilder<List<String>>(
+            valueListenable: AppState.pdfMenuOrder,
+            builder: (_, order, _) => Column(children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                child: Row(children: [
+                  Expanded(child: Text(tr('أدوات وخيارات PDF', 'PDF tools & options'), style: const TextStyle(fontSize: 17))),
+                  TextButton.icon(
+                    icon: const Icon(Icons.restore, size: 18),
+                    label: Text(tr('استعادة', 'Reset')),
+                    onPressed: AppState.resetPdfMenuOrder,
+                  ),
+                  IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
+                ]),
               ),
-            ),
-          ]),
+              const Divider(height: 1),
+              Expanded(
+                child: ClipRect(
+                  child: ReorderableListView.builder(
+                    padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
+                    itemCount: order.length,
+                    onReorder: (oldIdx, newIdx) {
+                      final next = [...order];
+                      if (newIdx > oldIdx) newIdx--;
+                      final item = next.removeAt(oldIdx);
+                      next.insert(newIdx, item);
+                      AppState.setPdfMenuOrder(next);
+                    },
+                    itemBuilder: (_, i) {
+                      final id = order[i];
+                      final e = map[id]!;
+                      return Card(
+                        key: ValueKey('menu_$id'),
+                        margin: const EdgeInsets.only(bottom: 5),
+                        child: ListTile(
+                          leading: ToolThumb(e.$1, size: 44),
+                          title: Text(e.$2),
+                          subtitle: Text(e.$3, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          trailing: const Icon(Icons.drag_handle),
+                          onTap: () {
+                            Navigator.pop(b);
+                            _tool(id);
+                          },
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ]),
+          ),
         ),
       ),
     );
@@ -640,6 +783,7 @@ class _PdfScreenState extends State<PdfScreen> {
           tool = EditTool.select;
         });
         _repaint();
+        _scheduleAutoSave();
       }
     } else if (tool == EditTool.sign) {
       if (lastSig == null) {
@@ -662,6 +806,7 @@ class _PdfScreenState extends State<PdfScreen> {
         tool = EditTool.select;
       });
       _repaint();
+      _scheduleAutoSave();
     } else if (tool == EditTool.select) {
       final hit = hitTestAnnotation(list, n, s);
       setState(() {
@@ -675,6 +820,7 @@ class _PdfScreenState extends State<PdfScreen> {
         _pushUndo();
         list.removeWhere((x) => x.id == hit.id);
         _repaint();
+        _scheduleAutoSave();
       }
     }
   }
@@ -682,6 +828,7 @@ class _PdfScreenState extends State<PdfScreen> {
   void _handleScaleStart(int pageIdx, ScaleStartDetails d, Size s) {
     _pendingUndoPushed = false;
     _multiTouchScrolling = false;
+    _didModifyInScale = false;
     if (d.pointerCount >= 2) {
       _multiTouchScrolling = true;
       return;
@@ -698,6 +845,7 @@ class _PdfScreenState extends State<PdfScreen> {
       if (hit != null) {
         _pushUndo();
         _pendingUndoPushed = true;
+        _didModifyInScale = true;
         list.removeWhere((x) => x.id == hit.id);
         _repaint();
       }
@@ -709,6 +857,7 @@ class _PdfScreenState extends State<PdfScreen> {
       if (hit != null) {
         _pushUndo();
         _pendingUndoPushed = true;
+        _didModifyInScale = true;
         setState(() {
           selectedId = hit.id;
           selectedPageIdx = pageIdx;
@@ -728,6 +877,7 @@ class _PdfScreenState extends State<PdfScreen> {
 
     _pushUndo();
     _pendingUndoPushed = true;
+    _didModifyInScale = true;
     final AnnItem it;
     switch (tool) {
       case EditTool.pen:
@@ -773,6 +923,7 @@ class _PdfScreenState extends State<PdfScreen> {
           }
           _activeItem = null;
           _pendingUndoPushed = false;
+          _didModifyInScale = false;
           _repaint();
           setState(() {});
         }
@@ -795,6 +946,7 @@ class _PdfScreenState extends State<PdfScreen> {
           _pushUndo();
           _pendingUndoPushed = true;
         }
+        _didModifyInScale = true;
         list.removeWhere((x) => x.id == hit.id);
         _repaint();
       }
@@ -806,6 +958,7 @@ class _PdfScreenState extends State<PdfScreen> {
     if (tool == EditTool.select && _dragLastNorm != null) {
       final delta = n - _dragLastNorm!;
       _dragLastNorm = n;
+      _didModifyInScale = true;
       if (act.type == AnnType.text || act.type == AnnType.stamp || act.type == AnnType.sign) {
         act.pos = Offset((act.pos.dx + delta.dx).clamp(0.0, 1.0), (act.pos.dy + delta.dy).clamp(0.0, 1.0));
       } else {
@@ -822,59 +975,58 @@ class _PdfScreenState extends State<PdfScreen> {
     } else if (act.pts.length >= 2) {
       act.pts[1] = n;
     }
+    _didModifyInScale = true;
     _repaint();
   }
 
   void _handleScaleEnd(ScaleEndDetails _) {
+    final modified = _didModifyInScale && !_multiTouchScrolling;
     _activeItem = null;
     _activePageIdx = null;
     _dragLastNorm = null;
     _pendingUndoPushed = false;
     _multiTouchScrolling = false;
+    _didModifyInScale = false;
+    if (modified) _scheduleAutoSave();
   }
 
   Future<void> _onSignBtnTap() async {
     if (lastSig == null) {
       final ok = await showSignatureDialog(context);
-      if (ok && mounted) setState(() => tool = EditTool.sign);
-      return;
+      if (!ok || !mounted) return;
     }
-    showModalBottomSheet(
-      context: context,
-      builder: (b) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ListTile(
-            leading: const Icon(Icons.gesture),
-            title: Text(tr('استخدام التوقيع المحفوظ', 'Use saved signature')),
-            onTap: () {
-              Navigator.pop(b);
-              setState(() => tool = EditTool.sign);
-            },
-          ),
-          ListTile(
-            leading: const Icon(Icons.draw),
-            title: Text(tr('رسم توقيع جديد', 'Draw new signature')),
-            onTap: () async {
-              Navigator.pop(b);
-              final ok = await showSignatureDialog(context);
-              if (ok && mounted) setState(() => tool = EditTool.sign);
-            },
-          ),
-        ]),
-      ),
-    );
+    setState(() {
+      tool = EditTool.sign;
+      selectedId = null;
+      selectedPageIdx = null;
+    });
+    _repaint();
   }
 
-  Future<void> _onStampBtnTap() async {
-    final res = await showStampPickerSheet(context, defaultColor: color);
-    if (res == null || !mounted) return;
+  Future<void> _onNewSignature() async {
+    final ok = await showSignatureDialog(context);
+    if (ok && mounted) {
+      setState(() => tool = EditTool.sign);
+    }
+  }
+
+  void _onStampBtnTap() {
+    setState(() {
+      tool = EditTool.stamp;
+      selectedId = null;
+      selectedPageIdx = null;
+    });
+    _repaint();
+  }
+
+  void _placeStamp(String text, Color col) {
     final pageIdx = (page - 1).clamp(0, math.max(0, (_doc?.pages.length ?? 1) - 1)).toInt();
     _pushUndo();
     final item = AnnItem(
       id: nextAnnId(),
       type: AnnType.stamp,
-      text: res.$1,
-      color: res.$2,
+      text: text,
+      color: col,
       fontSize: 0.042,
       pos: const Offset(0.5, 0.5),
     );
@@ -885,6 +1037,14 @@ class _PdfScreenState extends State<PdfScreen> {
       tool = EditTool.select;
     });
     _repaint();
+    _scheduleAutoSave();
+  }
+
+  Future<void> _onCustomStamp() async {
+    final txt = await askText(context, tr('نص الختم', 'Stamp text'));
+    if (txt != null && txt.trim().isNotEmpty && mounted) {
+      _placeStamp(txt.trim(), color);
+    }
   }
 
   Future<void> _onClearCurPage() async {
@@ -908,6 +1068,7 @@ class _PdfScreenState extends State<PdfScreen> {
       }
     });
     _repaint();
+    _scheduleAutoSave();
   }
 
   Widget _ttsControlBar() {
@@ -970,6 +1131,7 @@ class _PdfScreenState extends State<PdfScreen> {
 
   Widget _mainActionBar() {
     final cs = Theme.of(context).colorScheme;
+    final canSave = _dirty || _hasUnflushedAutoSave || _autoSaveError;
     return Container(
       width: double.infinity,
       decoration: BoxDecoration(
@@ -1014,13 +1176,58 @@ class _PdfScreenState extends State<PdfScreen> {
           const SizedBox(width: 6),
           FilledButton.icon(
             style: FilledButton.styleFrom(
-              backgroundColor: _dirty ? Colors.orange.shade800 : null,
+              backgroundColor: canSave ? Colors.orange.shade800 : null,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               minimumSize: const Size(0, 36),
             ),
-            icon: const Icon(Icons.save, size: 18),
+            icon: Icon(_autoSaveError ? Icons.error_outline : Icons.save, size: 18),
             label: Text(tr('حفظ', 'Save')),
-            onPressed: _dirty ? _saveEdits : null,
+            onPressed: canSave ? _saveEdits : null,
+          ),
+          const SizedBox(width: 6),
+          ValueListenableBuilder<bool>(
+            valueListenable: AppState.autoSavePdf,
+            builder: (_, autoOn, _) => FilterChip(
+              visualDensity: VisualDensity.compact,
+              selected: autoOn,
+              showCheckmark: false,
+              avatar: _autoSaving
+                  ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                  : Icon(
+                      _autoSaveError
+                          ? Icons.sync_problem
+                          : autoOn
+                              ? Icons.cloud_done
+                              : Icons.cloud_off,
+                      size: 16,
+                      color: _autoSaveError
+                          ? Colors.red
+                          : autoOn
+                              ? Colors.green.shade700
+                              : Colors.grey,
+                    ),
+              label: Text(
+                _autoSaving
+                    ? tr('حفظ...', 'Saving...')
+                    : autoOn
+                        ? tr('حفظ تلقائي ✓', 'Auto-save ✓')
+                        : tr('حفظ تلقائي', 'Auto-save'),
+                style: const TextStyle(fontSize: 11.5),
+              ),
+              onSelected: (v) {
+                AppState.setAutoSavePdf(v);
+                if (v && (_dirty || _hasUnflushedAutoSave)) {
+                  _scheduleAutoSave();
+                }
+                notifyCmd(
+                  context,
+                  v
+                      ? tr('تم تفعيل الحفظ التلقائي بعد كل تعديل', 'Auto-save enabled')
+                      : tr('تم إيقاف الحفظ التلقائي (الحفظ اليدوي)', 'Auto-save turned off'),
+                  icon: v ? Icons.cloud_done : Icons.cloud_off,
+                );
+              },
+            ),
           ),
           const SizedBox(width: 6),
           FilledButton.tonalIcon(
@@ -1041,10 +1248,17 @@ class _PdfScreenState extends State<PdfScreen> {
   Widget build(BuildContext context) {
     final total = _doc?.pages.length;
     final curPageHasEdits = (pagesItems[(page - 1).clamp(0, 99999)]?.isNotEmpty ?? false);
+    final needFlushOnPop = _autoSaving || _hasUnflushedAutoSave || _autoSavedOnce || (_dirty && AppState.autoSavePdf.value);
+    final needPromptOnPop = _dirty && !AppState.autoSavePdf.value;
     return PopScope(
-      canPop: !_dirty,
+      canPop: !needFlushOnPop && !needPromptOnPop,
       onPopInvokedWithResult: (didPop, _) async {
         if (didPop) return;
+        if (AppState.autoSavePdf.value || !needPromptOnPop) {
+          await _flushAutoSaveAndBump();
+          if (context.mounted) Navigator.pop(context);
+          return;
+        }
         final leave = await confirmCmd(
           context,
           title: tr('تعديلات غير محفوظة', 'Unsaved edits'),
@@ -1054,7 +1268,13 @@ class _PdfScreenState extends State<PdfScreen> {
           danger: true,
           confirmLabel: tr('خروج', 'Leave'),
         );
-        if (leave && context.mounted) Navigator.pop(context);
+        if (leave && context.mounted) {
+          if (_autoSavedOnce) {
+            AppState.bumpFileRev(_sessionCopyPath ?? curFile.path);
+            loadIndex();
+          }
+          if (context.mounted) Navigator.pop(context);
+        }
       },
       child: Scaffold(
         appBar: AppBar(
@@ -1286,7 +1506,11 @@ class _PdfScreenState extends State<PdfScreen> {
               onHighlightW: (v) => setState(() => highlightW = v),
               onOpacity: (v) => setState(() => opacity = v),
               onSignTap: _onSignBtnTap,
+              onNewSignature: _onNewSignature,
+              onSigColor: (c) => setState(() => lastSigColor = c),
               onStampTap: _onStampBtnTap,
+              onStampPreset: _placeStamp,
+              onCustomStamp: _onCustomStamp,
               onClearPage: _onClearCurPage,
               onEditSelectedText: () async {
                 final sel = _selectedItem;
@@ -1299,7 +1523,16 @@ class _PdfScreenState extends State<PdfScreen> {
                   final idx = list.indexWhere((x) => x.id == sel.id);
                   if (idx >= 0) list[idx] = edited;
                   _repaint();
+                  _scheduleAutoSave();
                 }
+              },
+              onFontSelected: (fam) {
+                final sel = _selectedItem;
+                if (sel == null) return;
+                _pushUndo();
+                sel.fontFamily = fam;
+                _repaint();
+                _scheduleAutoSave();
               },
               onScaleSelected: (delta) {
                 final sel = _selectedItem;
@@ -1307,6 +1540,7 @@ class _PdfScreenState extends State<PdfScreen> {
                 _pushUndo();
                 sel.scale = (sel.scale + delta).clamp(0.4, 3.0);
                 _repaint();
+                _scheduleAutoSave();
               },
               onColorSelected: (c) {
                 final sel = _selectedItem;
@@ -1314,6 +1548,7 @@ class _PdfScreenState extends State<PdfScreen> {
                 _pushUndo();
                 sel.color = c;
                 _repaint();
+                _scheduleAutoSave();
               },
               onDuplicateSelected: () {
                 final sel = _selectedItem;
@@ -1329,6 +1564,7 @@ class _PdfScreenState extends State<PdfScreen> {
                   strokeW: sel.strokeW,
                   opacity: sel.opacity,
                   text: sel.text,
+                  fontFamily: sel.fontFamily,
                   fontSize: sel.fontSize,
                   bold: sel.bold,
                   italic: sel.italic,
@@ -1342,6 +1578,7 @@ class _PdfScreenState extends State<PdfScreen> {
                 _listOf(pi).add(dup);
                 setState(() => selectedId = dup.id);
                 _repaint();
+                _scheduleAutoSave();
               },
               onDeleteSelected: () {
                 final sel = _selectedItem;
@@ -1354,6 +1591,7 @@ class _PdfScreenState extends State<PdfScreen> {
                   selectedPageIdx = null;
                 });
                 _repaint();
+                _scheduleAutoSave();
               },
             ),
           if (showTtsBar) _ttsControlBar(),

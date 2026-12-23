@@ -141,10 +141,39 @@ class AppState {
   static final sortBy = ValueNotifier<SortBy>(SortBy.date);
   static final asc = ValueNotifier<bool>(false);
   static final pdfSaveMode = ValueNotifier<PdfSaveMode>(PdfSaveMode.ask);
+  static final autoSavePdf = ValueNotifier<bool>(true);
   static final confirmCommands = ValueNotifier<bool>(false);
+  static const defaultEditToolsOrder = <String>[
+    'pan', 'select', 'text', 'pen', 'highlight', 'whiteout', 'eraser', 'shape', 'sign', 'stamp',
+  ];
+  static const defaultPdfMenuOrder = <String>[
+    'annotate', 'organize', 'extract', 'watermark', 'numbers', 'split',
+    'compress', 'images', 'unlock', 'panel', 'night', 'goto', 'bookmark',
+    'tts', 'fav', 'share', 'tools',
+  ];
+  static const defaultPdfHubOrder = <String>[
+    'annotate', 'organize', 'merge', 'split', 'compress', 'images',
+    'from_img', 'watermark', 'numbers', 'extract', 'unlock',
+  ];
+  static final editToolsOrder = ValueNotifier<List<String>>([...defaultEditToolsOrder]);
+  static final pdfMenuOrder = ValueNotifier<List<String>>([...defaultPdfMenuOrder]);
+  static final pdfHubOrder = ValueNotifier<List<String>>([...defaultPdfHubOrder]);
   static final filePrefsRev = ValueNotifier<int>(0);
   static final fileRev = ValueNotifier<int>(0);
   static final _revs = <String, int>{};
+
+  static List<String> _normalizeOrder(List<String>? saved, List<String> defaults) {
+    if (saved == null || saved.isEmpty) return [...defaults];
+    final valid = defaults.toSet();
+    final out = <String>[];
+    for (final id in saved) {
+      if (valid.contains(id) && !out.contains(id)) out.add(id);
+    }
+    for (final id in defaults) {
+      if (!out.contains(id)) out.add(id);
+    }
+    return out;
+  }
 
   static Future<void> init() async {
     prefs = await SharedPreferences.getInstance();
@@ -159,7 +188,11 @@ class AppState {
     asc.value = prefs.getBool('asc') ?? false;
     final saveIdx = prefs.getInt('pdfSaveMode') ?? 0;
     pdfSaveMode.value = PdfSaveMode.values[saveIdx.clamp(0, PdfSaveMode.values.length - 1)];
+    autoSavePdf.value = prefs.getBool('autoSavePdf') ?? true;
     confirmCommands.value = prefs.getBool('confirmCommands') ?? false;
+    editToolsOrder.value = _normalizeOrder(prefs.getStringList('editToolsOrder'), defaultEditToolsOrder);
+    pdfMenuOrder.value = _normalizeOrder(prefs.getStringList('pdfMenuOrder'), defaultPdfMenuOrder);
+    pdfHubOrder.value = _normalizeOrder(prefs.getStringList('pdfHubOrder'), defaultPdfHubOrder);
   }
 
   static void setTheme(ThemeMode m) {
@@ -189,9 +222,53 @@ class AppState {
     prefs.setInt('pdfSaveMode', m.index);
   }
 
+  static void setAutoSavePdf(bool v) {
+    autoSavePdf.value = v;
+    prefs.setBool('autoSavePdf', v);
+  }
+
   static void setConfirmCommands(bool v) {
     confirmCommands.value = v;
     prefs.setBool('confirmCommands', v);
+  }
+
+  static void setEditToolsOrder(List<String> ids) {
+    final norm = _normalizeOrder(ids, defaultEditToolsOrder);
+    editToolsOrder.value = norm;
+    prefs.setStringList('editToolsOrder', norm);
+  }
+
+  static void resetEditToolsOrder() {
+    editToolsOrder.value = [...defaultEditToolsOrder];
+    prefs.remove('editToolsOrder');
+  }
+
+  static void setPdfMenuOrder(List<String> ids) {
+    final norm = _normalizeOrder(ids, defaultPdfMenuOrder);
+    pdfMenuOrder.value = norm;
+    prefs.setStringList('pdfMenuOrder', norm);
+  }
+
+  static void resetPdfMenuOrder() {
+    pdfMenuOrder.value = [...defaultPdfMenuOrder];
+    prefs.remove('pdfMenuOrder');
+  }
+
+  static void setPdfHubOrder(List<String> ids) {
+    final norm = _normalizeOrder(ids, defaultPdfHubOrder);
+    pdfHubOrder.value = norm;
+    prefs.setStringList('pdfHubOrder', norm);
+  }
+
+  static void resetPdfHubOrder() {
+    pdfHubOrder.value = [...defaultPdfHubOrder];
+    prefs.remove('pdfHubOrder');
+  }
+
+  static void resetAllToolOrders() {
+    resetEditToolsOrder();
+    resetPdfMenuOrder();
+    resetPdfHubOrder();
   }
 
   static PdfSaveMode? getFileSaveMode(String path) {

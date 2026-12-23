@@ -186,6 +186,8 @@ class Shell extends StatefulWidget {
 class _ShellState extends State<Shell> with WidgetsBindingObserver {
   static const _intentCh = MethodChannel('com.viewall/intent');
   bool granted = false;
+  Map<dynamic, dynamic>? _pendingIncoming;
+  bool _openingPending = false;
 
   @override
   void initState() {
@@ -197,7 +199,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       }
     });
     _check();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _consumeInitialIntent());
+    _consumeInitialIntent();
   }
 
   Future<void> _consumeInitialIntent() async {
@@ -213,9 +215,31 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     final path = data['path'] as String?;
     final vo = data['viewOnly'] == true;
     if (path == null || path.isEmpty) return;
+
+    final inCache = path.contains('/cache/incoming/') || path.contains('/cache/view_only/');
+    if (!inCache && !granted) {
+      _pendingIncoming = data;
+      return;
+    }
+
     final ctx = navKey.currentContext;
-    if (ctx != null && ctx.mounted) {
+    if (ctx != null && ctx.mounted && navKey.currentState != null) {
+      _pendingIncoming = null;
+      _openingPending = false;
       openFile(ctx, infoOf(path), forceViewOnly: vo);
+      return;
+    }
+
+    _pendingIncoming = data;
+    if (!_openingPending) {
+      _openingPending = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _openingPending = false;
+        final pending = _pendingIncoming;
+        if (pending != null && mounted) {
+          _openIncoming(pending);
+        }
+      });
     }
   }
 
@@ -235,6 +259,12 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     if (!g) g = await Permission.storage.isGranted;
     if (g && !granted) loadIndex();
     if (mounted) setState(() => granted = g);
+    if (g && _pendingIncoming != null && mounted) {
+      final p = _pendingIncoming!;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _openIncoming(p);
+      });
+    }
   }
 
   Future<void> _ask() async {
@@ -590,6 +620,7 @@ class SettingsTab extends StatelessWidget {
         AppState.lock,
         AppState.confirmCommands,
         AppState.pdfSaveMode,
+        AppState.autoSavePdf,
         AppState.filePrefsRev,
       ]),
       builder: (_, _) {
@@ -628,6 +659,40 @@ class SettingsTab extends StatelessWidget {
                   title: Text(_modeLabel(PdfSaveMode.copy), style: TextStyle(color: cs.onSurface)),
                 ),
               ]),
+            ),
+            SwitchListTile(
+              secondary: Icon(Icons.cloud_done, color: cs.primary),
+              title: Text(
+                tr('الحفظ التلقائي بعد كل تعديل في PDF', 'Auto-save after every PDF edit'),
+                style: TextStyle(color: cs.onSurface),
+              ),
+              subtitle: Text(
+                tr('يحفظ تعديلاتك في الخلفية بدون إعادة تحميل الصفحة مع الاحتفاظ بالتراجع/الإعادة',
+                    'Saves silently in background while preserving Undo/Redo'),
+                style: TextStyle(color: cs.onSurfaceVariant),
+              ),
+              value: AppState.autoSavePdf.value,
+              onChanged: (v) {
+                AppState.setAutoSavePdf(v);
+                notifyCmd(
+                  context,
+                  v ? tr('تم تفعيل الحفظ التلقائي', 'Auto-save enabled') : tr('تم إيقاف الحفظ التلقائي', 'Auto-save disabled'),
+                  icon: v ? Icons.cloud_done : Icons.cloud_off,
+                );
+              },
+            ),
+            ListTile(
+              leading: Icon(Icons.restore, color: cs.primary),
+              title: Text(tr('استعادة ترتيب الأدوات الافتراضي', 'Reset custom tool orders'), style: TextStyle(color: cs.onSurface)),
+              subtitle: Text(
+                tr('يعيد ترتيب شريط التعديل وقائمة PDF وأدوات PDF الشاملة للوضع الأصلي',
+                    'Restores toolbar, PDF menu, and hub tool order'),
+                style: TextStyle(color: cs.onSurfaceVariant),
+              ),
+              onTap: () {
+                AppState.resetAllToolOrders();
+                notifyCmd(context, tr('تمت استعادة الترتيب الافتراضي للأدوات', 'Tool orders reset'), icon: Icons.restore);
+              },
             ),
             const Divider(),
             ListTile(title: Text(t('theme'), style: TextStyle(color: cs.primary))),

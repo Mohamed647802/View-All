@@ -190,7 +190,7 @@ class PdfSaveTarget {
 }
 
 Future<bool> isPdfViewOnly(String path, {PdfDocument? doc, bool forced = false}) async {
-  if (forced || path.contains('/cache/view_only/')) return true;
+  if (forced || path.contains('/cache/incoming/') || path.contains('/cache/view_only/')) return true;
   final perms = doc?.permissions;
   if (perms != null) {
     if ((perms.permissions & 8) == 0 || !perms.allowsModifyAnnotations) {
@@ -401,12 +401,14 @@ Future<PdfSaveTarget?> preparePdfEditSession(
   return PdfSaveTarget(path: copyPath, overwrite: false);
 }
 
-Future<String> writePdfToTarget(Uint8List bytes, PdfSaveTarget target) async {
+Future<String> writePdfToTarget(Uint8List bytes, PdfSaveTarget target, {bool bumpRev = true}) async {
   if (!target.overwrite) {
     final f = File(target.path);
     await f.writeAsBytes(bytes, flush: true);
-    AppState.bumpFileRev(target.path);
-    loadIndex();
+    if (bumpRev) {
+      AppState.bumpFileRev(target.path);
+      loadIndex();
+    }
     return target.path;
   }
 
@@ -415,8 +417,10 @@ Future<String> writePdfToTarget(Uint8List bytes, PdfSaveTarget target) async {
     final tmp = File(tmpPath);
     await tmp.writeAsBytes(bytes, flush: true);
     await tmp.rename(target.path);
-    AppState.bumpFileRev(target.path);
-    loadIndex();
+    if (bumpRev) {
+      AppState.bumpFileRev(target.path);
+      loadIndex();
+    }
     return target.path;
   } catch (_) {
     try {
@@ -425,12 +429,14 @@ Future<String> writePdfToTarget(Uint8List bytes, PdfSaveTarget target) async {
     } catch (_) {}
     try {
       await File(target.path).writeAsBytes(bytes, flush: true);
-      AppState.bumpFileRev(target.path);
-      loadIndex();
+      if (bumpRev) {
+        AppState.bumpFileRev(target.path);
+        loadIndex();
+      }
       return target.path;
     } catch (_) {
       final fallback = await saveBytes(bytes, p.basename(target.path));
-      AppState.bumpFileRev(fallback);
+      if (bumpRev) AppState.bumpFileRev(fallback);
       return fallback;
     }
   }
@@ -994,137 +1000,209 @@ Future<String?> compressDialog(BuildContext c, String path, {PdfDocument? doc, b
 class PdfToolsScreen extends StatelessWidget {
   const PdfToolsScreen({super.key});
 
-  @override
-  Widget build(BuildContext context) {
-    final tools = <(ThumbKind, String, Future<void> Function(BuildContext))>[
-      (
-        ThumbKind.annotate,
-        tr('كتابة وتعليق وتوقيع', 'Annotate & Write'),
-        (c) async {
-          final l = await pick(c, FType.pdf);
-          if (l != null && c.mounted) {
-            Navigator.push(
-              c,
-              MaterialPageRoute(builder: (_) => PdfScreen(infoOf(l.first), startInEditMode: true)),
-            );
-          }
-        },
-      ),
-      (
-        ThumbKind.organize,
-        tr('ترتيب وتدوير وإضافة صفحات', 'Organize Pages'),
-        (c) async {
-          final l = await pick(c, FType.pdf);
-          if (l != null && c.mounted) {
-            Navigator.push(c, MaterialPageRoute(builder: (_) => OrganizeScreen(l.first)));
-          }
-        },
-      ),
-      (
-        ThumbKind.merge,
-        tr('دمج ملفات PDF', 'Merge PDFs'),
-        (c) async {
-          final l = await pick(c, FType.pdf, multi: true);
-          if (l == null || l.length < 2 || !c.mounted) return;
-          final r = await busy(c, (st) => mergePdfs(c, l, st));
-          if (r != null && c.mounted) savedSnack(c, r);
-        },
-      ),
-      (
-        ThumbKind.split,
-        tr('تقسيم / استخراج صفحات', 'Split / Extract'),
-        (c) async {
-          final l = await pick(c, FType.pdf);
-          if (l != null && c.mounted) splitDialog(c, l.first);
-        },
-      ),
-      (
-        ThumbKind.compress,
-        tr('ضغط حجم PDF', 'Compress PDF'),
-        (c) async {
-          final l = await pick(c, FType.pdf);
-          if (l != null && c.mounted) await compressDialog(c, l.first);
-        },
-      ),
-      (
-        ThumbKind.pdfToImg,
-        tr('PDF ← صور', 'PDF → Images'),
-        (c) async {
-          final l = await pick(c, FType.pdf);
-          if (l != null && c.mounted) {
-            Navigator.push(c, MaterialPageRoute(builder: (_) => PdfToImagesScreen(l.first)));
-          }
-        },
-      ),
-      (
-        ThumbKind.imgToPdf,
-        tr('صور ← PDF', 'Images → PDF'),
-        (c) async {
-          Navigator.push(c, MaterialPageRoute(builder: (_) => const ImagesToPdfScreen()));
-        },
-      ),
-      (
-        ThumbKind.watermark,
-        tr('علامة مائية', 'Watermark'),
-        (c) async {
-          final l = await pick(c, FType.pdf);
-          if (l != null && c.mounted) await watermarkPdfDialog(c, l.first);
-        },
-      ),
-      (
-        ThumbKind.pageNumbers,
-        tr('ترقيم الصفحات', 'Page Numbers'),
-        (c) async {
-          final l = await pick(c, FType.pdf);
-          if (l != null && c.mounted) await pageNumbersDialog(c, l.first);
-        },
-      ),
-      (
-        ThumbKind.extractText,
-        tr('استخراج ونسخ النص', 'Extract Text'),
-        (c) async {
-          final l = await pick(c, FType.pdf);
-          if (l != null && c.mounted) await extractTextDialog(c, l.first);
-        },
-      ),
-      (
-        ThumbKind.unlock,
-        tr('فك الحماية', 'Unlock PDF'),
-        (c) async {
-          final l = await pick(c, FType.pdf);
-          if (l == null || !c.mounted) return;
-          final r = await unlockPdf(c, l.first);
-          if (r != null && c.mounted) savedSnack(c, r);
-        },
-      ),
-    ];
+  Map<String, (ThumbKind, String, Future<void> Function(BuildContext))> _buildToolsMap() => {
+        'annotate': (
+          ThumbKind.annotate,
+          tr('كتابة وتعليق وتوقيع', 'Annotate & Write'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              Navigator.push(
+                c,
+                MaterialPageRoute(builder: (_) => PdfScreen(infoOf(l.first), startInEditMode: true)),
+              );
+            }
+          },
+        ),
+        'organize': (
+          ThumbKind.organize,
+          tr('ترتيب وتدوير وإضافة صفحات', 'Organize Pages'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              Navigator.push(c, MaterialPageRoute(builder: (_) => OrganizeScreen(l.first)));
+            }
+          },
+        ),
+        'merge': (
+          ThumbKind.merge,
+          tr('دمج ملفات PDF', 'Merge PDFs'),
+          (c) async {
+            final l = await pick(c, FType.pdf, multi: true);
+            if (l == null || l.length < 2 || !c.mounted) return;
+            final r = await busy(c, (st) => mergePdfs(c, l, st));
+            if (r != null && c.mounted) savedSnack(c, r);
+          },
+        ),
+        'split': (
+          ThumbKind.split,
+          tr('تقسيم / استخراج صفحات', 'Split / Extract'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) splitDialog(c, l.first);
+          },
+        ),
+        'compress': (
+          ThumbKind.compress,
+          tr('ضغط حجم PDF', 'Compress PDF'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) await compressDialog(c, l.first);
+          },
+        ),
+        'images': (
+          ThumbKind.pdfToImg,
+          tr('PDF ← صور', 'PDF → Images'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              Navigator.push(c, MaterialPageRoute(builder: (_) => PdfToImagesScreen(l.first)));
+            }
+          },
+        ),
+        'from_img': (
+          ThumbKind.imgToPdf,
+          tr('صور ← PDF', 'Images → PDF'),
+          (c) async {
+            Navigator.push(c, MaterialPageRoute(builder: (_) => const ImagesToPdfScreen()));
+          },
+        ),
+        'watermark': (
+          ThumbKind.watermark,
+          tr('علامة مائية', 'Watermark'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) await watermarkPdfDialog(c, l.first);
+          },
+        ),
+        'numbers': (
+          ThumbKind.pageNumbers,
+          tr('ترقيم الصفحات', 'Page Numbers'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) await pageNumbersDialog(c, l.first);
+          },
+        ),
+        'extract': (
+          ThumbKind.extractText,
+          tr('استخراج ونسخ النص', 'Extract Text'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) await extractTextDialog(c, l.first);
+          },
+        ),
+        'unlock': (
+          ThumbKind.unlock,
+          tr('فك الحماية', 'Unlock PDF'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l == null || !c.mounted) return;
+            final r = await unlockPdf(c, l.first);
+            if (r != null && c.mounted) savedSnack(c, r);
+          },
+        ),
+      };
 
-    return Scaffold(
-      appBar: AppBar(title: Text(tr('أدوات PDF الشاملة', 'PDF Tools'))),
-      body: GridView.count(
-        crossAxisCount: 2,
-        padding: const EdgeInsets.all(12),
-        mainAxisSpacing: 10,
-        crossAxisSpacing: 10,
-        childAspectRatio: 1.05,
-        children: [
-          for (final x in tools)
-            Card(
-              elevation: 2,
-              child: InkWell(
-                borderRadius: BorderRadius.circular(12),
-                onTap: () => x.$3(context),
-                child: Padding(
-                  padding: const EdgeInsets.all(10),
-                  child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                    ToolThumb(x.$1, size: 58),
-                    const SizedBox(height: 10),
-                    Text(x.$2, textAlign: TextAlign.center, style: const TextStyle(fontSize: 13.5)),
-                  ]),
+  void _showReorderSheet(BuildContext context, Map<String, (ThumbKind, String, Future<void> Function(BuildContext))> map) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (b) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(b).size.height * 0.72,
+          child: ValueListenableBuilder<List<String>>(
+            valueListenable: AppState.pdfHubOrder,
+            builder: (_, order, _) => Column(children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                child: Row(children: [
+                  Expanded(child: Text(tr('ترتيب أدوات PDF', 'Reorder PDF tools'), style: const TextStyle(fontSize: 17))),
+                  TextButton.icon(
+                    icon: const Icon(Icons.restore, size: 18),
+                    label: Text(tr('استعادة', 'Reset')),
+                    onPressed: AppState.resetPdfHubOrder,
+                  ),
+                  IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
+                ]),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: ClipRect(
+                  child: ReorderableListView.builder(
+                    padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
+                    itemCount: order.length,
+                    onReorder: (oldIdx, newIdx) {
+                      final next = [...order];
+                      if (newIdx > oldIdx) newIdx--;
+                      final item = next.removeAt(oldIdx);
+                      next.insert(newIdx, item);
+                      AppState.setPdfHubOrder(next);
+                    },
+                    itemBuilder: (_, i) {
+                      final id = order[i];
+                      final e = map[id]!;
+                      return Card(
+                        key: ValueKey('hub_$id'),
+                        margin: const EdgeInsets.only(bottom: 6),
+                        child: ListTile(
+                          leading: ToolThumb(e.$1, size: 40),
+                          title: Text(e.$2),
+                          trailing: const Icon(Icons.drag_handle),
+                        ),
+                      );
+                    },
+                  ),
                 ),
               ),
-            ),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final map = _buildToolsMap();
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(tr('أدوات PDF الشاملة', 'PDF Tools')),
+        actions: [
+          IconButton(
+            tooltip: tr('ترتيب الأدوات', 'Reorder tools'),
+            icon: const Icon(Icons.swap_vert),
+            onPressed: () => _showReorderSheet(context, map),
+          ),
         ],
+      ),
+      body: ValueListenableBuilder<List<String>>(
+        valueListenable: AppState.pdfHubOrder,
+        builder: (_, order, _) => GridView.count(
+          crossAxisCount: 2,
+          padding: const EdgeInsets.all(12),
+          mainAxisSpacing: 10,
+          crossAxisSpacing: 10,
+          childAspectRatio: 1.05,
+          children: [
+            for (final id in order)
+              if (map.containsKey(id))
+                Card(
+                  elevation: 2,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => map[id]!.$3(context),
+                    child: Padding(
+                      padding: const EdgeInsets.all(10),
+                      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                        ToolThumb(map[id]!.$1, size: 58),
+                        const SizedBox(height: 10),
+                        Text(map[id]!.$2, textAlign: TextAlign.center, style: const TextStyle(fontSize: 13.5)),
+                      ]),
+                    ),
+                  ),
+                ),
+          ],
+        ),
       ),
     );
   }
