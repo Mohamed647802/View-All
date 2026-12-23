@@ -1,17 +1,22 @@
-# view_all
+# View All
 
-A new Flutter project.
+تطبيق أندرويد شخصي (Flutter) لعرض وتحرير مختلف أنواع الملفات بواجهتين عربية (`RTL`) وإنجليزية (`LTR`)، ومظهر Material 3 أزرق بخط **`Tajawal` Bold**.
 
-## Getting Started
+> **المرجع الرئيسي للمشروع والمتابعة:** اقرأ [HANDOFF.md](./HANDOFF.md) لمعرفة كل تفاصيل المشروع، روابط إصدارات Google Drive، الهيكل المعماري، ما تم إنجازه، وخارطة الطريق القادمة.
 
-This project is a starting point for a Flutter application.
+## الروابط الرسمية
+- **مستودع الكود (GitHub):** https://github.com/Mohamed647802/View-All
+- **نسخ الـ APK وملف `HANDOFF.md` (Google Drive):** https://drive.google.com/drive/folders/11VmNKttzfXqFMvNYdJAYI27fnbmIXQ5x
 
-A few resources to get you started if this is your first Flutter project:
+## الحالية (`v1.2.0+3`)
+- متصفح ملفات وتصنيفات تلقائية، مفضلة، آخر الملفات، بحث، فرز متعدد المعايير، وقفل ببصمة/PIN.
+- عارض صور أساسي (تكبير، سحب، عرض سلايد، تدوير للعرض، مشاركة).
+- منظومة **PDF** كاملة: بحث، علامات مرجعية، فهرس ومصغّرات، وضع ليلي، قراءة صوتية أصلية (TTS)، محرر غني مع **Undo/Redo** (نصوص، قلم، تظليل، تغطية بيضاء، ممحاة عناصر، أشكال، توقيع، أختام)، منظم صفحات (إضافة صفحة بيضاء وصور)، دمج، تقسيم، ضغط، علامة مائية، ترقيم، استخراج النص، فك الحماية، تحويل PDF↔صور بمصغّرات ومعاينة، ونظام حفظ ذكي (في نفس الملف أم ملف جديد + حفظ الاختيار لكل ملف من الإعدادات).
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+## البناء
+```bash
+flutter pub get
+flutter analyze
+flutter build apk --release
+```
+الناتج: `build/app/outputs/flutter-apk/app-release.apk`
