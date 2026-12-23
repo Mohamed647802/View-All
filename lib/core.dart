@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -62,6 +63,23 @@ class FInfo {
 
 const root = '/storage/emulated/0';
 
+/// Shared file index across all screens.
+final index = ValueNotifier<List<FInfo>?>(null);
+
+Future<void> loadIndex() async {
+  index.value = null;
+  index.value = await compute(scanAll, root);
+}
+
+FInfo infoOf(String path) {
+  try {
+    final s = File(path).statSync();
+    return FInfo(path, s.size, s.modified);
+  } catch (_) {
+    return FInfo(path, 0, DateTime.fromMillisecondsSinceEpoch(0));
+  }
+}
+
 /// Top-level so it can run in an isolate via compute().
 List<FInfo> scanAll(String dir) {
   final out = <FInfo>[];
@@ -109,8 +127,11 @@ String fmtSize(int b) {
   return '${(b / 1073741824).toStringAsFixed(2)} GB';
 }
 
+enum PdfSaveMode { ask, same, copy }
+
 /// App-wide persisted state.
 class AppState {
+  static const _fileSavePrefix = 'pdfSaveFile:';
   static late SharedPreferences prefs;
   static final theme = ValueNotifier<ThemeMode>(ThemeMode.system);
   static final lang = ValueNotifier<String>('ar');
@@ -119,16 +140,26 @@ class AppState {
   static final recents = ValueNotifier<List<String>>([]);
   static final sortBy = ValueNotifier<SortBy>(SortBy.date);
   static final asc = ValueNotifier<bool>(false);
+  static final pdfSaveMode = ValueNotifier<PdfSaveMode>(PdfSaveMode.ask);
+  static final confirmCommands = ValueNotifier<bool>(true);
+  static final filePrefsRev = ValueNotifier<int>(0);
+  static final fileRev = ValueNotifier<int>(0);
+  static final _revs = <String, int>{};
 
   static Future<void> init() async {
     prefs = await SharedPreferences.getInstance();
-    theme.value = ThemeMode.values[prefs.getInt('theme') ?? 0];
+    final themeIdx = prefs.getInt('theme') ?? 0;
+    theme.value = ThemeMode.values[themeIdx.clamp(0, ThemeMode.values.length - 1)];
     lang.value = prefs.getString('lang') ?? 'ar';
     lock.value = prefs.getBool('lock') ?? false;
     favs.value = prefs.getStringList('favs') ?? [];
     recents.value = prefs.getStringList('recents') ?? [];
-    sortBy.value = SortBy.values[prefs.getInt('sort') ?? 1];
+    final sortIdx = prefs.getInt('sort') ?? 1;
+    sortBy.value = SortBy.values[sortIdx.clamp(0, SortBy.values.length - 1)];
     asc.value = prefs.getBool('asc') ?? false;
+    final saveIdx = prefs.getInt('pdfSaveMode') ?? 0;
+    pdfSaveMode.value = PdfSaveMode.values[saveIdx.clamp(0, PdfSaveMode.values.length - 1)];
+    confirmCommands.value = prefs.getBool('confirmCommands') ?? true;
   }
 
   static void setTheme(ThemeMode m) {
@@ -153,6 +184,60 @@ class AppState {
     prefs.setBool('asc', a);
   }
 
+  static void setPdfSaveMode(PdfSaveMode m) {
+    pdfSaveMode.value = m;
+    prefs.setInt('pdfSaveMode', m.index);
+  }
+
+  static void setConfirmCommands(bool v) {
+    confirmCommands.value = v;
+    prefs.setBool('confirmCommands', v);
+  }
+
+  static PdfSaveMode? getFileSaveMode(String path) {
+    final v = prefs.getInt('$_fileSavePrefix$path');
+    if (v == null || v < 0 || v >= PdfSaveMode.values.length) return null;
+    final m = PdfSaveMode.values[v];
+    return m == PdfSaveMode.ask ? null : m;
+  }
+
+  static void setFileSaveMode(String path, PdfSaveMode? m) {
+    final key = '$_fileSavePrefix$path';
+    if (m == null || m == PdfSaveMode.ask) {
+      prefs.remove(key);
+    } else {
+      prefs.setInt(key, m.index);
+    }
+    filePrefsRev.value++;
+  }
+
+  static Map<String, PdfSaveMode> allFileSaveModes() {
+    final out = <String, PdfSaveMode>{};
+    for (final k in prefs.getKeys()) {
+      if (k.startsWith(_fileSavePrefix)) {
+        final path = k.substring(_fileSavePrefix.length);
+        final m = getFileSaveMode(path);
+        if (m != null) out[path] = m;
+      }
+    }
+    return out;
+  }
+
+  static void clearAllFileSaveModes() {
+    final keys = prefs.getKeys().where((k) => k.startsWith(_fileSavePrefix)).toList();
+    for (final k in keys) {
+      prefs.remove(k);
+    }
+    filePrefsRev.value++;
+  }
+
+  static int revOf(String path) => _revs[path] ?? 0;
+
+  static void bumpFileRev(String path) {
+    _revs[path] = (_revs[path] ?? 0) + 1;
+    fileRev.value++;
+  }
+
   static void toggleFav(String path) {
     final l = [...favs.value];
     l.contains(path) ? l.remove(path) : l.insert(0, path);
@@ -171,6 +256,9 @@ class AppState {
   static int lastPage(String path) => prefs.getInt('pg:$path') ?? 1;
   static void saveLastPage(String path, int n) => prefs.setInt('pg:$path', n);
 }
+
+bool get isAr => AppState.lang.value == 'ar';
+String tr(String ar, String en) => isAr ? ar : en;
 
 const _s = {
   'ar': {
@@ -202,3 +290,62 @@ const _s = {
 };
 
 String t(String k) => _s[AppState.lang.value]![k] ?? k;
+
+/// Shows a bold floating banner when switching sub-tools or viewer modes.
+void notifyCmd(BuildContext c, String msg, {IconData icon = Icons.notifications_active}) {
+  if (!c.mounted) return;
+  final m = ScaffoldMessenger.of(c);
+  m.hideCurrentSnackBar();
+  m.showSnackBar(
+    SnackBar(
+      behavior: SnackBarBehavior.floating,
+      duration: const Duration(milliseconds: 1700),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      content: Row(children: [
+        Icon(icon, color: Colors.amberAccent, size: 20),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            msg,
+            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5),
+          ),
+        ),
+      ]),
+    ),
+  );
+}
+
+/// Shows an alert dialog explaining the chosen command before executing it.
+Future<bool> confirmCmd(
+  BuildContext c, {
+  required String title,
+  required String desc,
+  IconData icon = Icons.info_outline,
+  bool force = false,
+  bool danger = false,
+  String? confirmLabel,
+}) async {
+  if (!force && !danger && !AppState.confirmCommands.value) return true;
+  if (!c.mounted) return false;
+  final r = await showDialog<bool>(
+    context: c,
+    builder: (dc) => AlertDialog(
+      icon: Icon(icon, color: danger ? Colors.red : Theme.of(dc).colorScheme.primary, size: 36),
+      title: Text(title, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w800)),
+      content: Text(desc, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w700, height: 1.45)),
+      actionsAlignment: MainAxisAlignment.spaceEvenly,
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dc, false),
+          child: Text(t('cancel')),
+        ),
+        FilledButton(
+          style: danger ? FilledButton.styleFrom(backgroundColor: Colors.red) : null,
+          onPressed: () => Navigator.pop(dc, true),
+          child: Text(confirmLabel ?? tr('تنفيذ الأمر', 'Continue')),
+        ),
+      ],
+    ),
+  );
+  return r == true;
+}

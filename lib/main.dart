@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:path/path.dart' as p;
@@ -14,18 +13,117 @@ void main() async {
   runApp(const ViewAllApp());
 }
 
+ThemeData _buildTheme(Brightness brightness) {
+  final base = ThemeData(
+    colorSchemeSeed: Colors.blue,
+    brightness: brightness,
+    useMaterial3: true,
+    fontFamily: 'Tajawal',
+  );
+  final tt = base.textTheme.apply(fontFamily: 'Tajawal');
+  TextStyle? b(TextStyle? s, [FontWeight w = FontWeight.w700]) =>
+      s?.copyWith(fontFamily: 'Tajawal', fontWeight: w);
+
+  return base.copyWith(
+    textTheme: tt.copyWith(
+      displayLarge: b(tt.displayLarge, FontWeight.w900),
+      displayMedium: b(tt.displayMedium, FontWeight.w900),
+      displaySmall: b(tt.displaySmall, FontWeight.w800),
+      headlineLarge: b(tt.headlineLarge, FontWeight.w800),
+      headlineMedium: b(tt.headlineMedium, FontWeight.w800),
+      headlineSmall: b(tt.headlineSmall, FontWeight.w800),
+      titleLarge: b(tt.titleLarge, FontWeight.w800),
+      titleMedium: b(tt.titleMedium, FontWeight.w800),
+      titleSmall: b(tt.titleSmall, FontWeight.w700),
+      bodyLarge: b(tt.bodyLarge, FontWeight.w700),
+      bodyMedium: b(tt.bodyMedium, FontWeight.w700),
+      bodySmall: b(tt.bodySmall, FontWeight.w700),
+      labelLarge: b(tt.labelLarge, FontWeight.w800),
+      labelMedium: b(tt.labelMedium, FontWeight.w700),
+      labelSmall: b(tt.labelSmall, FontWeight.w700),
+    ),
+    appBarTheme: const AppBarTheme(
+      titleTextStyle: TextStyle(
+        fontFamily: 'Tajawal',
+        fontWeight: FontWeight.w800,
+        fontSize: 19,
+      ),
+    ).copyWith(
+      titleTextStyle: TextStyle(
+        fontFamily: 'Tajawal',
+        fontWeight: FontWeight.w800,
+        fontSize: 19,
+        color: base.colorScheme.onSurface,
+      ),
+    ),
+    navigationBarTheme: NavigationBarThemeData(
+      labelTextStyle: WidgetStateProperty.all(
+        const TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 12),
+      ),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        textStyle: const TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 14.5),
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        textStyle: const TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 14),
+      ),
+    ),
+    elevatedButtonTheme: ElevatedButtonThemeData(
+      style: ElevatedButton.styleFrom(
+        textStyle: const TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 14.5),
+      ),
+    ),
+    listTileTheme: const ListTileThemeData(
+      titleTextStyle: TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 15),
+      subtitleTextStyle: TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w700, fontSize: 12.5),
+    ),
+    dialogTheme: DialogThemeData(
+      titleTextStyle: TextStyle(
+        fontFamily: 'Tajawal',
+        fontWeight: FontWeight.w800,
+        fontSize: 18.5,
+        color: base.colorScheme.onSurface,
+      ),
+      contentTextStyle: TextStyle(
+        fontFamily: 'Tajawal',
+        fontWeight: FontWeight.w700,
+        fontSize: 14.5,
+        color: base.colorScheme.onSurface,
+      ),
+    ),
+    snackBarTheme: const SnackBarThemeData(
+      contentTextStyle: TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 13.5),
+    ),
+    chipTheme: base.chipTheme.copyWith(
+      labelStyle: TextStyle(
+        fontFamily: 'Tajawal',
+        fontWeight: FontWeight.w800,
+        fontSize: 12.5,
+        color: base.colorScheme.onSurface,
+      ),
+    ),
+    inputDecorationTheme: const InputDecorationTheme(
+      labelStyle: TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w700),
+      hintStyle: TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w700),
+    ),
+  );
+}
+
 class ViewAllApp extends StatelessWidget {
   const ViewAllApp({super.key});
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: Listenable.merge([AppState.theme, AppState.lang]),
-      builder: (_, __) => MaterialApp(
+      builder: (_, _) => MaterialApp(
         title: 'View All',
         debugShowCheckedModeBanner: false,
         themeMode: AppState.theme.value,
-        theme: ThemeData(colorSchemeSeed: Colors.blue, useMaterial3: true),
-        darkTheme: ThemeData(colorSchemeSeed: Colors.blue, brightness: Brightness.dark, useMaterial3: true),
+        theme: _buildTheme(Brightness.light),
+        darkTheme: _buildTheme(Brightness.dark),
         builder: (c, w) => Directionality(
           textDirection: AppState.lang.value == 'ar' ? TextDirection.rtl : TextDirection.ltr,
           child: w!,
@@ -70,16 +168,10 @@ class _LockGateState extends State<LockGate> {
   }
 }
 
-/// Shared file index + browsing location (so Back can go step by step).
-final index = ValueNotifier<List<FInfo>?>(null);
+/// Shared browsing location (so Back can go step by step).
 final curDir = ValueNotifier<String>(root);
 final tabIdx = ValueNotifier<int>(0);
 final catFilter = ValueNotifier<FType?>(null);
-
-Future<void> loadIndex() async {
-  index.value = null;
-  index.value = await compute(scanAll, root);
-}
 
 class Shell extends StatefulWidget {
   const Shell({super.key});
@@ -137,11 +229,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     }
     return ListenableBuilder(
       listenable: Listenable.merge([tabIdx, curDir, AppState.lang, catFilter]),
-      builder: (_, __) {
-        final canStep = tabIdx.value != 0 ||
-            (tabIdx.value == 0 && false) ||
-            curDir.value != root ||
-            catFilter.value != null;
+      builder: (_, _) {
+        final canStep = tabIdx.value != 0 || curDir.value != root || catFilter.value != null;
         return PopScope(
           canPop: !canStep,
           onPopInvokedWithResult: (didPop, _) {
@@ -157,7 +246,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
             }
           },
           child: Scaffold(
-            body: IndexedStack(index: tabIdx.value, children: const [HomeTab(), FilesTab(), FavsTab(), SettingsTab()]),
+            body: IndexedStack(
+              index: tabIdx.value,
+              children: const [HomeTab(), FilesTab(), FavsTab(), SettingsTab()],
+            ),
             bottomNavigationBar: NavigationBar(
               selectedIndex: tabIdx.value,
               onDestinationSelected: (i) => tabIdx.value = i,
@@ -175,15 +267,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   }
 }
 
-FInfo infoOf(String path) {
-  try {
-    final s = File(path).statSync();
-    return FInfo(path, s.size, s.modified);
-  } catch (_) {
-    return FInfo(path, 0, DateTime.fromMillisecondsSinceEpoch(0));
-  }
-}
-
 class FileTile extends StatelessWidget {
   final FInfo f;
   final List<FInfo> siblings;
@@ -191,18 +274,32 @@ class FileTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ty = f.type;
+    final cs = Theme.of(context).colorScheme;
     return ListTile(
       leading: CircleAvatar(
         backgroundColor: colorOf(ty).withValues(alpha: .15),
         child: Icon(iconOf(ty), color: colorOf(ty)),
       ),
-      title: Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Text('${fmtSize(f.size)} • ${f.modified.toString().substring(0, 16)}'),
-      trailing: ValueListenableBuilder(
+      title: Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: cs.onSurface)),
+      subtitle: Text(
+        '${fmtSize(f.size)} • ${f.modified.toString().substring(0, 16)}',
+        style: TextStyle(color: cs.onSurfaceVariant),
+      ),
+      trailing: ValueListenableBuilder<List<String>>(
         valueListenable: AppState.favs,
-        builder: (_, l, __) => IconButton(
-          icon: Icon(l.contains(f.path) ? Icons.star : Icons.star_border),
-          onPressed: () => AppState.toggleFav(f.path),
+        builder: (_, l, _) => IconButton(
+          icon: Icon(l.contains(f.path) ? Icons.star : Icons.star_border,
+              color: l.contains(f.path) ? Colors.amber : null),
+          onPressed: () {
+            AppState.toggleFav(f.path);
+            notifyCmd(
+              context,
+              AppState.favs.value.contains(f.path)
+                  ? tr('تمت الإضافة للمفضلة', 'Added to favorites')
+                  : tr('تمت الإزالة من المفضلة', 'Removed from favorites'),
+              icon: Icons.star,
+            );
+          },
         ),
       ),
       onTap: () => openFile(context, f, siblings: siblings),
@@ -224,6 +321,7 @@ Widget sortButton() => ListenableBuilder(
           } else {
             AppState.setSort(SortBy.values.byName(v), AppState.asc.value);
           }
+          notifyCmd(c, tr('تم تحديث الترتيب', 'Sort order updated'), icon: Icons.sort);
         },
         itemBuilder: (_) => [
           for (final s in SortBy.values)
@@ -251,21 +349,40 @@ class HomeTab extends StatelessWidget {
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: Listenable.merge([index, AppState.recents, AppState.lang, AppState.sortBy, AppState.asc]),
-      builder: (_, __) {
+      builder: (_, _) {
         final all = index.value;
         final cats = FType.values.where((e) => e != FType.other).toList();
         final rec = AppState.recents.value.where((x) => File(x).existsSync()).map(infoOf).toList();
         return Scaffold(
           appBar: AppBar(title: const Text('View All'), actions: [
             sortButton(),
-            IconButton(tooltip: 'PDF Tools', icon: const Icon(Icons.picture_as_pdf), onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PdfToolsScreen()))),
-            IconButton(icon: const Icon(Icons.refresh), onPressed: loadIndex),
-            IconButton(icon: const Icon(Icons.search), onPressed: () => showSearch(context: context, delegate: Search())),
+            IconButton(
+              tooltip: tr('أدوات PDF', 'PDF Tools'),
+              icon: const Icon(Icons.picture_as_pdf),
+              onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PdfToolsScreen())),
+            ),
+            IconButton(
+              tooltip: tr('تحديث القائمة', 'Refresh'),
+              icon: const Icon(Icons.refresh),
+              onPressed: () {
+                loadIndex();
+                notifyCmd(context, tr('جاري تحديث فهرس الملفات...', 'Refreshing file index...'),
+                    icon: Icons.refresh);
+              },
+            ),
+            IconButton(
+              tooltip: t('search'),
+              icon: const Icon(Icons.search),
+              onPressed: () => showSearch(context: context, delegate: Search()),
+            ),
           ]),
           body: all == null
               ? const Center(child: CircularProgressIndicator())
               : ListView(children: [
-                  Padding(padding: const EdgeInsets.all(12), child: Text(t('categories'), style: Theme.of(context).textTheme.titleMedium)),
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(t('categories'), style: Theme.of(context).textTheme.titleMedium),
+                  ),
                   GridView.count(
                     crossAxisCount: 3,
                     shrinkWrap: true,
@@ -277,6 +394,7 @@ class HomeTab extends StatelessWidget {
                       for (final c in cats)
                         Card(
                           child: InkWell(
+                            borderRadius: BorderRadius.circular(12),
                             onTap: () {
                               catFilter.value = c;
                               tabIdx.value = 1;
@@ -285,13 +403,17 @@ class HomeTab extends StatelessWidget {
                               Icon(iconOf(c), color: colorOf(c), size: 32),
                               const SizedBox(height: 4),
                               Text(t(c.name)),
-                              Text('${all.where((f) => f.type == c).length}', style: Theme.of(context).textTheme.bodySmall),
+                              Text('${all.where((f) => f.type == c).length}',
+                                  style: Theme.of(context).textTheme.bodySmall),
                             ]),
                           ),
                         ),
                     ],
                   ),
-                  Padding(padding: const EdgeInsets.all(12), child: Text(t('recent'), style: Theme.of(context).textTheme.titleMedium)),
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(t('recent'), style: Theme.of(context).textTheme.titleMedium),
+                  ),
                   if (rec.isEmpty) Padding(padding: const EdgeInsets.all(12), child: Text(t('empty'))),
                   for (final f in rec.take(10)) FileTile(f, rec),
                 ]),
@@ -307,7 +429,8 @@ class Search extends SearchDelegate<void> {
   @override
   List<Widget> buildActions(BuildContext c) => [IconButton(icon: const Icon(Icons.clear), onPressed: () => query = '')];
   @override
-  Widget buildLeading(BuildContext c) => IconButton(icon: const Icon(Icons.arrow_back), onPressed: () => close(c, null));
+  Widget buildLeading(BuildContext c) =>
+      IconButton(icon: const Icon(Icons.arrow_back), onPressed: () => close(c, null));
   @override
   Widget buildResults(BuildContext c) => _res();
   @override
@@ -325,7 +448,7 @@ class FilesTab extends StatelessWidget {
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: Listenable.merge([curDir, catFilter, index, AppState.lang, AppState.sortBy, AppState.asc]),
-      builder: (_, __) {
+      builder: (_, _) {
         final cat = catFilter.value;
         if (cat != null) {
           final l = (index.value ?? []).where((f) => f.type == cat).toList();
@@ -346,17 +469,20 @@ class FilesTab extends StatelessWidget {
         final folders = ents.whereType<Directory>().toList()
           ..sort((a, b) => p.basename(a.path).toLowerCase().compareTo(p.basename(b.path).toLowerCase()));
         final files = sorted(ents.whereType<File>().map((e) => infoOf(e.path)).toList());
+        final cs = Theme.of(context).colorScheme;
         return Scaffold(
           appBar: AppBar(
             title: Text(curDir.value == root ? t('files') : p.basename(curDir.value)),
-            leading: curDir.value == root ? null : BackButton(onPressed: () => curDir.value = p.dirname(curDir.value)),
+            leading: curDir.value == root
+                ? null
+                : BackButton(onPressed: () => curDir.value = p.dirname(curDir.value)),
             actions: [sortButton()],
           ),
           body: ListView(children: [
             for (final d in folders)
               ListTile(
                 leading: const Icon(Icons.folder, color: Colors.amber, size: 36),
-                title: Text(p.basename(d.path)),
+                title: Text(p.basename(d.path), style: TextStyle(color: cs.onSurface)),
                 onTap: () => curDir.value = d.path,
               ),
             for (final f in files) FileTile(f, files),
@@ -373,7 +499,7 @@ class FavsTab extends StatelessWidget {
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: Listenable.merge([AppState.favs, AppState.lang, AppState.sortBy, AppState.asc]),
-      builder: (_, __) => Scaffold(
+      builder: (_, _) => Scaffold(
         appBar: AppBar(title: Text(t('favs')), actions: [sortButton()]),
         body: FileList(AppState.favs.value.where((x) => File(x).existsSync()).map(infoOf).toList()),
       ),
@@ -383,50 +509,179 @@ class FavsTab extends StatelessWidget {
 
 class SettingsTab extends StatelessWidget {
   const SettingsTab({super.key});
+
+  String _modeLabel(PdfSaveMode m) => switch (m) {
+        PdfSaveMode.ask => tr('سؤالي عند كل حفظ', 'Ask every time'),
+        PdfSaveMode.same => tr('في نفس الملف دائماً', 'Always overwrite same PDF'),
+        PdfSaveMode.copy => tr('إنشاء ملف جديد دائماً', 'Always create new PDF'),
+      };
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([AppState.theme, AppState.lang, AppState.lock]),
-      builder: (_, __) => Scaffold(
-        appBar: AppBar(title: Text(t('settings'))),
-        body: ListView(children: [
-          ListTile(title: Text(t('theme'))),
-          RadioGroup<ThemeMode>(
-            groupValue: AppState.theme.value,
-            onChanged: (v) => AppState.setTheme(v!),
-            child: Column(children: [
-              RadioListTile(value: ThemeMode.system, title: Text(t('system'))),
-              RadioListTile(value: ThemeMode.light, title: Text(t('light'))),
-              RadioListTile(value: ThemeMode.dark, title: Text(t('dark'))),
-            ]),
-          ),
-          const Divider(),
-          ListTile(title: Text(t('language'))),
-          RadioGroup<String>(
-            groupValue: AppState.lang.value,
-            onChanged: (v) => AppState.setLang(v!),
-            child: const Column(children: [
-              RadioListTile(value: 'ar', title: Text('العربية')),
-              RadioListTile(value: 'en', title: Text('English')),
-            ]),
-          ),
-          const Divider(),
-          SwitchListTile(
-            title: Text(t('lock')),
-            value: AppState.lock.value,
-            onChanged: (v) async {
-              if (v) {
-                try {
-                  if (!await LocalAuthentication().authenticate(localizedReason: 'View All')) return;
-                } catch (_) {
-                  return;
+      listenable: Listenable.merge([
+        AppState.theme,
+        AppState.lang,
+        AppState.lock,
+        AppState.confirmCommands,
+        AppState.pdfSaveMode,
+        AppState.filePrefsRev,
+      ]),
+      builder: (_, _) {
+        final cs = Theme.of(context).colorScheme;
+        final savedMap = AppState.allFileSaveModes();
+        final savedEntries = savedMap.entries.toList()
+          ..sort((a, b) => p.basename(a.key).compareTo(p.basename(b.key)));
+        return Scaffold(
+          appBar: AppBar(title: Text(t('settings'))),
+          body: ListView(children: [
+            ListTile(title: Text(t('theme'), style: TextStyle(color: cs.primary))),
+            RadioGroup<ThemeMode>(
+              groupValue: AppState.theme.value,
+              onChanged: (v) => AppState.setTheme(v!),
+              child: Column(children: [
+                RadioListTile(value: ThemeMode.system, title: Text(t('system'), style: TextStyle(color: cs.onSurface))),
+                RadioListTile(value: ThemeMode.light, title: Text(t('light'), style: TextStyle(color: cs.onSurface))),
+                RadioListTile(value: ThemeMode.dark, title: Text(t('dark'), style: TextStyle(color: cs.onSurface))),
+              ]),
+            ),
+            const Divider(),
+            ListTile(title: Text(t('language'), style: TextStyle(color: cs.primary))),
+            RadioGroup<String>(
+              groupValue: AppState.lang.value,
+              onChanged: (v) => AppState.setLang(v!),
+              child: Column(children: [
+                RadioListTile(value: 'ar', title: Text('العربية', style: TextStyle(color: cs.onSurface))),
+                RadioListTile(value: 'en', title: Text('English', style: TextStyle(color: cs.onSurface))),
+              ]),
+            ),
+            const Divider(),
+            SwitchListTile(
+              title: Text(t('lock'), style: TextStyle(color: cs.onSurface)),
+              value: AppState.lock.value,
+              onChanged: (v) async {
+                if (v) {
+                  try {
+                    if (!await LocalAuthentication().authenticate(localizedReason: 'View All')) return;
+                  } catch (_) {
+                    return;
+                  }
                 }
-              }
-              AppState.setLock(v);
-            },
-          ),
-        ]),
-      ),
+                AppState.setLock(v);
+              },
+            ),
+            SwitchListTile(
+              title: Text(tr('تنبيه وتأكيد قبل تنفيذ الأوامر', 'Alert & confirm before commands'),
+                  style: TextStyle(color: cs.onSurface)),
+              subtitle: Text(
+                tr('يعرض شرحاً للأمر الذي اخترته قبل البدء به', 'Explains each command before running'),
+                style: TextStyle(color: cs.onSurfaceVariant),
+              ),
+              value: AppState.confirmCommands.value,
+              onChanged: (v) {
+                AppState.setConfirmCommands(v);
+                notifyCmd(
+                  context,
+                  v
+                      ? tr('تم تفعيل التنبيه قبل كل أمر', 'Command alerts enabled')
+                      : tr('تم إيقاف التنبيه قبل الأوامر', 'Command alerts disabled'),
+                );
+              },
+            ),
+            const Divider(),
+            ListTile(
+              leading: Icon(Icons.save_as, color: cs.primary),
+              title: Text(tr('طريقة حفظ تعديلات PDF الافتراضية', 'Default PDF save behavior'),
+                  style: TextStyle(color: cs.primary)),
+            ),
+            RadioGroup<PdfSaveMode>(
+              groupValue: AppState.pdfSaveMode.value,
+              onChanged: (v) {
+                if (v == null) return;
+                AppState.setPdfSaveMode(v);
+                notifyCmd(context, _modeLabel(v), icon: Icons.save_as);
+              },
+              child: Column(children: [
+                for (final m in PdfSaveMode.values)
+                  RadioListTile<PdfSaveMode>(
+                    value: m,
+                    title: Text(_modeLabel(m), style: TextStyle(color: cs.onSurface)),
+                  ),
+              ]),
+            ),
+            const Divider(),
+            ListTile(
+              leading: Icon(Icons.rule_folder, color: cs.primary),
+              title: Text(
+                tr('اختيارات الحفظ المحفوظة لكل ملف (${savedEntries.length})',
+                    'Remembered per-file PDF rules (${savedEntries.length})'),
+                style: TextStyle(color: cs.primary),
+              ),
+              subtitle: Text(
+                tr('يمكنك تغيير أو حذف قرار أي ملف حفظته سابقاً',
+                    'Edit or remove any remembered file choice'),
+                style: TextStyle(color: cs.onSurfaceVariant),
+              ),
+            ),
+            if (savedEntries.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                child: Text(
+                  tr('لا توجد اختيارات محفوظة لملفات محددة بعد', 'No per-file rules saved yet'),
+                  style: TextStyle(color: cs.onSurfaceVariant),
+                ),
+              )
+            else ...[
+              for (final e in savedEntries)
+                ListTile(
+                  leading: const Icon(Icons.picture_as_pdf, color: Colors.red),
+                  title: Text(p.basename(e.key), maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: cs.onSurface)),
+                  subtitle: Text(_modeLabel(e.value), style: TextStyle(color: cs.onSurfaceVariant)),
+                  trailing: PopupMenuButton<String>(
+                    onSelected: (act) {
+                      if (act == 'same') {
+                        AppState.setFileSaveMode(e.key, PdfSaveMode.same);
+                      } else if (act == 'copy') {
+                        AppState.setFileSaveMode(e.key, PdfSaveMode.copy);
+                      } else {
+                        AppState.setFileSaveMode(e.key, null);
+                      }
+                    },
+                    itemBuilder: (_) => [
+                      PopupMenuItem(value: 'same', child: Text(tr('في نفس الملف', 'Same file'))),
+                      PopupMenuItem(value: 'copy', child: Text(tr('ملف جديد', 'New copy'))),
+                      PopupMenuItem(value: 'clear', child: Text(tr('إزالة القاعدة (اسألني)', 'Remove (ask)'))),
+                    ],
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                child: OutlinedButton.icon(
+                  icon: const Icon(Icons.delete_sweep, color: Colors.red),
+                  label: Text(
+                    tr('إعادة ضبط اختيارات كل الملفات', 'Reset all file choices'),
+                    style: const TextStyle(color: Colors.red),
+                  ),
+                  onPressed: () async {
+                    final ok = await confirmCmd(
+                      context,
+                      title: tr('إعادة ضبط الاختيارات', 'Reset choices'),
+                      desc: tr('سيعود التطبيق لسؤالك عند تعديل أي ملف PDF.',
+                          'The app will ask again for every PDF file.'),
+                      icon: Icons.restore,
+                      danger: true,
+                      confirmLabel: tr('إعادة ضبط', 'Reset'),
+                    );
+                    if (ok) AppState.clearAllFileSaveModes();
+                  },
+                ),
+              ),
+            ],
+            const SizedBox(height: 24),
+          ]),
+        );
+      },
     );
   }
 }
