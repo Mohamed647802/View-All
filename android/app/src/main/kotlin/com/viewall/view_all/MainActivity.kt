@@ -1,12 +1,17 @@
 package com.viewall.view_all
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
 
 class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
@@ -15,6 +20,8 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private var ttsInitializing = false
     private var pendingSpeak: (() -> Unit)? = null
     private var channel: MethodChannel? = null
+    private var intentChannel: MethodChannel? = null
+    private var initialIntentData: Map<String, Any>? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speakSeq = 0L
 
@@ -39,6 +46,81 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                 }
                 else -> result.notImplemented()
             }
+        }
+
+        val ich = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.viewall/intent")
+        intentChannel = ich
+        if (initialIntentData == null) {
+            initialIntentData = handleViewIntent(intent)
+        }
+        ich.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "consumeInitialIntent" -> {
+                    val data = initialIntentData
+                    initialIntentData = null
+                    result.success(data)
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val data = handleViewIntent(intent) ?: return
+        val ich = intentChannel
+        if (ich != null) {
+            mainHandler.post { ich.invokeMethod("onOpenFile", data) }
+        } else {
+            initialIntentData = data
+        }
+    }
+
+    private fun handleViewIntent(intent: Intent?): Map<String, Any>? {
+        if (intent?.action != Intent.ACTION_VIEW) return null
+        val uri: Uri = intent.data ?: return null
+        return try {
+            when (uri.scheme) {
+                "file" -> {
+                    val path = uri.path ?: return null
+                    val f = File(path)
+                    mapOf("path" to path, "viewOnly" to (!f.canWrite()))
+                }
+                "content" -> {
+                    var displayName = ""
+                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) displayName = c.getString(idx) ?: ""
+                        }
+                    }
+                    val mime = contentResolver.getType(uri) ?: ""
+                    if (displayName.isBlank()) {
+                        val ext = when {
+                            mime.contains("pdf") -> ".pdf"
+                            mime.contains("png") -> ".png"
+                            mime.contains("webp") -> ".webp"
+                            mime.contains("gif") -> ".gif"
+                            mime.contains("image") -> ".jpg"
+                            else -> ".pdf"
+                        }
+                        displayName = "document_${System.currentTimeMillis()}$ext"
+                    }
+                    val safeName = displayName.replace(Regex("[/\\\\:*?\"<>|]"), "_")
+                    val dir = File(cacheDir, "view_only").apply { mkdirs() }
+                    val outFile = File(dir, safeName)
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(outFile).use { output ->
+                            input.copyTo(output)
+                        }
+                    } ?: return null
+                    mapOf("path" to outFile.absolutePath, "viewOnly" to true)
+                }
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 

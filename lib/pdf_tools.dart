@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -10,6 +11,7 @@ import 'package:pdfrx/pdfrx.dart';
 import 'core.dart';
 import 'pdf_convert.dart';
 import 'pdf_editor.dart';
+import 'tool_thumbs.dart';
 import 'viewers.dart';
 
 // ───────────────────────── Helpers ─────────────────────────
@@ -89,7 +91,6 @@ Future<PdfDocument?> openDoc(BuildContext c, String path) async {
   }
 }
 
-/// Runs [job] while showing a progress dialog. Returns null on failure.
 Future<T?> busy<T>(BuildContext c, Future<T> Function(void Function(String) status) job) async {
   final msg = ValueNotifier<String>('...');
   showDialog(
@@ -137,7 +138,6 @@ void savedSnack(BuildContext c, String path) {
   ));
 }
 
-/// "1-3,5,8-" → sorted unique 1-based page numbers.
 List<int> parseRanges(String s, int total) {
   final out = <int>{};
   for (final part in s.split(RegExp(r'[,،\s]+'))) {
@@ -181,7 +181,7 @@ Future<PdfImage?> renderPage(PdfPage page, double scale) {
 Future<PdfDocument> jpegPage(Uint8List jpg, double w, double h, String name) =>
     PdfDocument.createFromJpegData(jpg, width: w, height: h, sourceName: name);
 
-// ───────────────────────── Save Destination Workflow (In-Place vs New Copy) ─────────────────────────
+// ───────────────────────── View-Only Detection & Upfront Edit Mode ─────────────────────────
 
 class PdfSaveTarget {
   final String path;
@@ -189,115 +189,216 @@ class PdfSaveTarget {
   const PdfSaveTarget({required this.path, required this.overwrite});
 }
 
-Future<PdfSaveTarget?> choosePdfSaveDestination(
-  BuildContext c,
-  String sourcePath,
-  String suggestedSuffix,
-) async {
-  final remembered = AppState.getFileSaveMode(sourcePath);
-  final effective = remembered ?? AppState.pdfSaveMode.value;
-  final base = p.basenameWithoutExtension(sourcePath);
-  final srcDir = p.dirname(sourcePath);
-
-  if (effective == PdfSaveMode.same) {
-    return PdfSaveTarget(path: sourcePath, overwrite: true);
+Future<bool> isPdfViewOnly(String path, {PdfDocument? doc, bool forced = false}) async {
+  if (forced || path.contains('/cache/view_only/')) return true;
+  final perms = doc?.permissions;
+  if (perms != null) {
+    if ((perms.permissions & 8) == 0 || !perms.allowsModifyAnnotations) {
+      return true;
+    }
   }
-  if (effective == PdfSaveMode.copy) {
-    final targetDir = await Directory(srcDir).exists() ? srcDir : await outDirPath();
-    final copyPath = await uniquePath(targetDir, '${base}_$suggestedSuffix.pdf');
-    return PdfSaveTarget(path: copyPath, overwrite: false);
+  try {
+    final raf = await File(path).open(mode: FileMode.append);
+    await raf.close();
+  } on FileSystemException {
+    return true;
+  } catch (_) {}
+  return false;
+}
+
+Future<String?> promptViewOnlyCreateCopy(BuildContext c, String path, {PdfDocument? doc}) async {
+  final create = await showDialog<bool>(
+    context: c,
+    builder: (dc) => AlertDialog(
+      icon: const ToolThumb(ThumbKind.newCopy, size: 58),
+      title: Text(tr('ملف PDF للعرض فقط', 'View-Only PDF'), textAlign: TextAlign.center),
+      content: Text(
+        tr(
+          'هذا الملف للعرض فقط ولا يقبل التعديل المباشر.\nيجب حفظ نسخة محلية أولاً لتتمكن من التعديل بحرية.',
+          'This PDF is view-only and cannot be modified directly.\nSave a local editable copy first to edit freely.',
+        ),
+        textAlign: TextAlign.center,
+      ),
+      actionsAlignment: MainAxisAlignment.spaceEvenly,
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(dc, false), child: Text(t('cancel'))),
+        FilledButton.icon(
+          icon: const Icon(Icons.file_copy),
+          label: Text(tr('إنشاء نسخة', 'Create copy')),
+          onPressed: () => Navigator.pop(dc, true),
+        ),
+      ],
+    ),
+  );
+  if (create != true || !c.mounted) return null;
+
+  final base = p.basenameWithoutExtension(path);
+  final created = await busy<String>(c, (st) async {
+    st(tr('جاري إنشاء نسخة محلية قابلة للتعديل...', 'Creating local editable copy...'));
+    Uint8List? bytes;
+    if (doc != null) {
+      try {
+        bytes = await doc.encodePdf(removeSecurity: true);
+      } catch (_) {}
+    }
+    if (bytes == null) {
+      try {
+        final opened = await PdfDocument.openFile(path);
+        try {
+          bytes = await opened.encodePdf(removeSecurity: true);
+        } finally {
+          opened.dispose();
+        }
+      } catch (_) {}
+    }
+    bytes ??= await File(path).readAsBytes();
+    final saved = await saveBytes(bytes, '${base}_copy.pdf');
+    AppState.bumpFileRev(saved);
+    return saved;
+  });
+
+  if (created != null && c.mounted) {
+    notifyCmd(
+      c,
+      tr('تم إنشاء نسخة محلية قابلة للتعديل: ${p.basename(created)}',
+          'Created editable local copy: ${p.basename(created)}'),
+      icon: Icons.check_circle,
+    );
   }
+  return created;
+}
 
-  var mode = PdfSaveMode.same;
-  var remember = false;
-  final nameCtrl = TextEditingController(text: '${base}_$suggestedSuffix');
+Widget _editModeCard({
+  required bool selected,
+  required ThumbKind thumb,
+  required String title,
+  required String subtitle,
+  required VoidCallback onTap,
+}) {
+  return InkWell(
+    borderRadius: BorderRadius.circular(14),
+    onTap: onTap,
+    child: AnimatedContainer(
+      duration: const Duration(milliseconds: 140),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(14),
+        color: selected ? Colors.blue.withValues(alpha: 0.12) : Colors.transparent,
+        border: Border.all(
+          color: selected ? Colors.blue : Colors.grey.withValues(alpha: 0.4),
+          width: selected ? 2.4 : 1.2,
+        ),
+      ),
+      child: Row(children: [
+        ToolThumb(thumb, size: 48),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(title, style: const TextStyle(fontSize: 14.5)),
+            const SizedBox(height: 2),
+            Text(subtitle, style: const TextStyle(fontSize: 11.5, color: Colors.grey)),
+          ]),
+        ),
+        Icon(
+          selected ? Icons.radio_button_checked : Icons.radio_button_off,
+          color: selected ? Colors.blue : Colors.grey,
+        ),
+      ]),
+    ),
+  );
+}
 
-  if (!c.mounted) return null;
-  final chosen = await showDialog<PdfSaveTarget>(
+/// Asks AT THE START of editing whether to edit this file or a new copy.
+/// Respects the global setting in `AppState.pdfSaveMode`.
+Future<PdfSaveMode?> resolveUpfrontEditMode(BuildContext c, String path) async {
+  final global = AppState.pdfSaveMode.value;
+  if (global != PdfSaveMode.ask) return global;
+
+  var chosen = PdfSaveMode.same;
+  var rememberAlways = false;
+  return showDialog<PdfSaveMode>(
     context: c,
     barrierDismissible: false,
     builder: (dc) => StatefulBuilder(
       builder: (ctx, set) => AlertDialog(
-        icon: const Icon(Icons.save_as, size: 34, color: Colors.blue),
-        title: Text(tr('مكان حفظ التعديلات', 'Save destination'), textAlign: TextAlign.center),
+        title: Text(tr('كيف تريد التعديل على الملف؟', 'How do you want to edit?'), textAlign: TextAlign.center),
         content: SingleChildScrollView(
-          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            RadioGroup<PdfSaveMode>(
-              groupValue: mode,
-              onChanged: (v) => set(() => mode = v ?? PdfSaveMode.same),
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
-                RadioListTile<PdfSaveMode>(
-                  contentPadding: EdgeInsets.zero,
-                  value: PdfSaveMode.same,
-                  title: Text(tr('في نفس الملف الحالي', 'Overwrite current PDF')),
-                  subtitle: Text(p.basename(sourcePath), maxLines: 1, overflow: TextOverflow.ellipsis),
-                ),
-                RadioListTile<PdfSaveMode>(
-                  contentPadding: EdgeInsets.zero,
-                  value: PdfSaveMode.copy,
-                  title: Text(tr('إنشاء ملف PDF جديد', 'Save as new PDF')),
-                ),
-              ]),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            _editModeCard(
+              selected: chosen == PdfSaveMode.same,
+              thumb: ThumbKind.sameFile,
+              title: tr('التعديل في هذا الملف', 'Edit this file'),
+              subtitle: tr('تُحفظ كل التعديلات مباشرة داخل نفس الملف', 'Save edits directly into this PDF'),
+              onTap: () => set(() => chosen = PdfSaveMode.same),
             ),
-            if (mode == PdfSaveMode.copy)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: TextField(
-                  controller: nameCtrl,
-                  decoration: InputDecoration(
-                    isDense: true,
-                    labelText: tr('اسم الملف الجديد', 'New filename'),
-                    border: const OutlineInputBorder(),
-                    suffixText: '.pdf',
-                  ),
-                ),
-              ),
-            const Divider(),
+            const SizedBox(height: 10),
+            _editModeCard(
+              selected: chosen == PdfSaveMode.copy,
+              thumb: ThumbKind.newCopy,
+              title: tr('التعديل في نسخة جديدة', 'Edit in a new copy'),
+              subtitle: tr('يبقى الأصلي كما هو وتُنشأ نسخة جديدة للتعديل', 'Keep original untouched, edit a new copy'),
+              onTap: () => set(() => chosen = PdfSaveMode.copy),
+            ),
+            const SizedBox(height: 8),
             CheckboxListTile(
               contentPadding: EdgeInsets.zero,
               controlAffinity: ListTileControlAffinity.leading,
-              value: remember,
-              onChanged: (v) => set(() => remember = v ?? false),
+              value: rememberAlways,
+              onChanged: (v) => set(() => rememberAlways = v ?? false),
               title: Text(
-                tr('حفظ هذا الاختيار لهذا الملف', 'Remember choice for this file'),
-                style: const TextStyle(fontSize: 13),
+                tr('حفظ هذا الخيار دائماً', 'Remember this choice always'),
+                style: const TextStyle(fontSize: 13.5),
               ),
               subtitle: Text(
-                tr('يمكن تعديله في أي وقت من الإعدادات', 'Change anytime in Settings'),
-                style: const TextStyle(fontSize: 11),
+                tr('يمكن تغييره لاحقاً من الإعدادات بالخارج', 'Change anytime in Settings'),
+                style: const TextStyle(fontSize: 11.5),
               ),
             ),
           ]),
         ),
+        actionsAlignment: MainAxisAlignment.spaceEvenly,
         actions: [
           TextButton(onPressed: () => Navigator.pop(dc), child: Text(t('cancel'))),
           FilledButton.icon(
-            icon: const Icon(Icons.save),
-            label: Text(tr('حفظ الآن', 'Save')),
-            onPressed: () async {
-              if (remember) {
-                AppState.setFileSaveMode(sourcePath, mode);
+            icon: const Icon(Icons.check),
+            label: Text(tr('متابعة', 'Continue')),
+            onPressed: () {
+              if (rememberAlways) {
+                AppState.setPdfSaveMode(chosen);
               }
-              if (mode == PdfSaveMode.same) {
-                Navigator.pop(dc, PdfSaveTarget(path: sourcePath, overwrite: true));
-              } else {
-                var fname = nameCtrl.text.trim();
-                if (fname.isEmpty) fname = '${base}_$suggestedSuffix';
-                if (!fname.toLowerCase().endsWith('.pdf')) fname = '$fname.pdf';
-                final targetDir = await Directory(srcDir).exists() ? srcDir : await outDirPath();
-                final copyPath = await uniquePath(targetDir, fname);
-                if (dc.mounted) {
-                  Navigator.pop(dc, PdfSaveTarget(path: copyPath, overwrite: false));
-                }
-              }
+              Navigator.pop(dc, chosen);
             },
           ),
         ],
       ),
     ),
   );
-  nameCtrl.dispose();
-  return chosen;
+}
+
+Future<PdfSaveTarget?> preparePdfEditSession(
+  BuildContext c,
+  String path,
+  String suggestedSuffix, {
+  PdfDocument? doc,
+  bool forcedViewOnly = false,
+}) async {
+  final vo = await isPdfViewOnly(path, doc: doc, forced: forcedViewOnly);
+  if (vo && c.mounted) {
+    final copyPath = await promptViewOnlyCreateCopy(c, path, doc: doc);
+    if (copyPath == null) return null;
+    return PdfSaveTarget(path: copyPath, overwrite: true);
+  }
+  if (!c.mounted) return null;
+  final mode = await resolveUpfrontEditMode(c, path);
+  if (mode == null) return null;
+  if (mode == PdfSaveMode.same) {
+    return PdfSaveTarget(path: path, overwrite: true);
+  }
+  final base = p.basenameWithoutExtension(path);
+  final srcDir = p.dirname(path);
+  final targetDir = await Directory(srcDir).exists() ? srcDir : await outDirPath();
+  final copyPath = await uniquePath(targetDir, '${base}_$suggestedSuffix.pdf');
+  return PdfSaveTarget(path: copyPath, overwrite: false);
 }
 
 Future<String> writePdfToTarget(Uint8List bytes, PdfSaveTarget target) async {
@@ -391,7 +492,7 @@ Future<List<String>> splitPdf(
 }
 
 Future<String?> unlockPdf(BuildContext c, String path) async {
-  final dest = await choosePdfSaveDestination(c, path, 'unlocked');
+  final dest = await preparePdfEditSession(c, path, 'unlocked');
   if (dest == null || !c.mounted) return null;
   return busy<String>(c, (st) async {
     final d = await openDoc(c, path);
@@ -405,10 +506,7 @@ Future<String?> unlockPdf(BuildContext c, String path) async {
   });
 }
 
-/// quality preset 0 low, 1 medium, 2 high
-Future<String?> compressPdf(BuildContext c, String path, int preset) async {
-  final dest = await choosePdfSaveDestination(c, path, 'compressed');
-  if (dest == null || !c.mounted) return null;
+Future<String?> compressPdf(BuildContext c, String path, int preset, PdfSaveTarget dest) async {
   final scale = [1.0, 1.5, 2.0][preset], q = [45, 65, 80][preset];
   return busy<String>(c, (st) async {
     final d = await openDoc(c, path);
@@ -482,9 +580,12 @@ Future<String?> _applyOverlayPerPage(
   });
 }
 
-Future<String?> watermarkPdfDialog(BuildContext c, String path) async {
+Future<String?> watermarkPdfDialog(BuildContext c, String path, {PdfDocument? doc, bool forcedViewOnly = false}) async {
+  final dest = await preparePdfEditSession(c, path, 'watermark', doc: doc, forcedViewOnly: forcedViewOnly);
+  if (dest == null || !c.mounted) return null;
+
   final tc = TextEditingController();
-  var pos = 0; // 0 diagonal center, 1 header, 2 footer
+  var pos = 0;
   var opacity = 0.25;
   Color col = Colors.red;
 
@@ -492,6 +593,7 @@ Future<String?> watermarkPdfDialog(BuildContext c, String path) async {
     context: c,
     builder: (dc) => StatefulBuilder(
       builder: (ctx, set) => AlertDialog(
+        icon: const ToolThumb(ThumbKind.watermark, size: 46),
         title: Text(tr('إضافة علامة مائية', 'Add watermark')),
         content: SingleChildScrollView(
           child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -505,33 +607,14 @@ Future<String?> watermarkPdfDialog(BuildContext c, String path) async {
             ),
             const SizedBox(height: 10),
             Wrap(spacing: 6, alignment: WrapAlignment.center, children: [
-              ChoiceChip(
-                label: Text(tr('مائل بالوسط', 'Diagonal')),
-                selected: pos == 0,
-                onSelected: (_) => set(() => pos = 0),
-              ),
-              ChoiceChip(
-                label: Text(tr('أعلى', 'Header')),
-                selected: pos == 1,
-                onSelected: (_) => set(() => pos = 1),
-              ),
-              ChoiceChip(
-                label: Text(tr('أسفل', 'Footer')),
-                selected: pos == 2,
-                onSelected: (_) => set(() => pos = 2),
-              ),
+              ChoiceChip(label: Text(tr('مائل بالوسط', 'Diagonal')), selected: pos == 0, onSelected: (_) => set(() => pos = 0)),
+              ChoiceChip(label: Text(tr('أعلى', 'Header')), selected: pos == 1, onSelected: (_) => set(() => pos = 1)),
+              ChoiceChip(label: Text(tr('أسفل', 'Footer')), selected: pos == 2, onSelected: (_) => set(() => pos = 2)),
             ]),
             const SizedBox(height: 8),
             Row(children: [
               Text(tr('الشفافية', 'Opacity')),
-              Expanded(
-                child: Slider(
-                  min: 0.1,
-                  max: 0.8,
-                  value: opacity,
-                  onChanged: (v) => set(() => opacity = v),
-                ),
-              ),
+              Expanded(child: Slider(min: 0.1, max: 0.8, value: opacity, onChanged: (v) => set(() => opacity = v))),
               Text('${(opacity * 100).round()}%'),
             ]),
             Row(mainAxisAlignment: MainAxisAlignment.center, children: [
@@ -561,21 +644,14 @@ Future<String?> watermarkPdfDialog(BuildContext c, String path) async {
   tc.dispose();
   if (ok != true || text.isEmpty || !c.mounted) return null;
 
-  final dest = await choosePdfSaveDestination(c, path, 'watermark');
-  if (dest == null || !c.mounted) return null;
-
-  final saved = await _applyOverlayPerPage(c, path, dest, (cv, s, _, _) {
+  final srcPath = dest.overwrite && dest.path != path ? dest.path : path;
+  final saved = await _applyOverlayPerPage(c, srcPath, dest, (cv, s, _, _) {
     final isRtl = RegExp(r'[\u0600-\u06FF]').hasMatch(text);
     final fs = pos == 0 ? s.width * 0.10 : s.width * 0.036;
     final tp = TextPainter(
       text: TextSpan(
         text: text,
-        style: TextStyle(
-          fontFamily: 'Tajawal',
-          fontSize: fs,
-          fontWeight: FontWeight.w800,
-          color: col.withValues(alpha: opacity),
-        ),
+        style: TextStyle(fontFamily: 'Tajawal', fontSize: fs, fontWeight: FontWeight.w800, color: col.withValues(alpha: opacity)),
       ),
       textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
     )..layout(maxWidth: s.width * 0.9);
@@ -595,45 +671,29 @@ Future<String?> watermarkPdfDialog(BuildContext c, String path) async {
   return saved;
 }
 
-Future<String?> pageNumbersDialog(BuildContext c, String path) async {
-  var withTotal = true; // "1 / N" vs "1"
-  var pos = 0; // 0 bottom center, 1 bottom right, 2 bottom left
+Future<String?> pageNumbersDialog(BuildContext c, String path, {PdfDocument? doc, bool forcedViewOnly = false}) async {
+  final dest = await preparePdfEditSession(c, path, 'numbered', doc: doc, forcedViewOnly: forcedViewOnly);
+  if (dest == null || !c.mounted) return null;
+
+  var withTotal = true;
+  var pos = 0;
 
   final ok = await showDialog<bool>(
     context: c,
     builder: (dc) => StatefulBuilder(
       builder: (ctx, set) => AlertDialog(
+        icon: const ToolThumb(ThumbKind.pageNumbers, size: 46),
         title: Text(tr('ترقيم الصفحات', 'Add page numbers')),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
           Wrap(spacing: 6, alignment: WrapAlignment.center, children: [
-            ChoiceChip(
-              label: const Text('1 / N'),
-              selected: withTotal,
-              onSelected: (_) => set(() => withTotal = true),
-            ),
-            ChoiceChip(
-              label: const Text('1, 2, 3'),
-              selected: !withTotal,
-              onSelected: (_) => set(() => withTotal = false),
-            ),
+            ChoiceChip(label: const Text('1 / N'), selected: withTotal, onSelected: (_) => set(() => withTotal = true)),
+            ChoiceChip(label: const Text('1, 2, 3'), selected: !withTotal, onSelected: (_) => set(() => withTotal = false)),
           ]),
           const SizedBox(height: 10),
           Wrap(spacing: 6, alignment: WrapAlignment.center, children: [
-            ChoiceChip(
-              label: Text(tr('وسط الأسفل', 'Center')),
-              selected: pos == 0,
-              onSelected: (_) => set(() => pos = 0),
-            ),
-            ChoiceChip(
-              label: Text(tr('يمين الأسفل', 'Right')),
-              selected: pos == 1,
-              onSelected: (_) => set(() => pos = 1),
-            ),
-            ChoiceChip(
-              label: Text(tr('يسار الأسفل', 'Left')),
-              selected: pos == 2,
-              onSelected: (_) => set(() => pos = 2),
-            ),
+            ChoiceChip(label: Text(tr('وسط الأسفل', 'Center')), selected: pos == 0, onSelected: (_) => set(() => pos = 0)),
+            ChoiceChip(label: Text(tr('يمين الأسفل', 'Right')), selected: pos == 1, onSelected: (_) => set(() => pos = 1)),
+            ChoiceChip(label: Text(tr('يسار الأسفل', 'Left')), selected: pos == 2, onSelected: (_) => set(() => pos = 2)),
           ]),
         ]),
         actions: [
@@ -645,21 +705,14 @@ Future<String?> pageNumbersDialog(BuildContext c, String path) async {
   );
   if (ok != true || !c.mounted) return null;
 
-  final dest = await choosePdfSaveDestination(c, path, 'numbered');
-  if (dest == null || !c.mounted) return null;
-
-  final saved = await _applyOverlayPerPage(c, path, dest, (cv, s, pn, total) {
+  final srcPath = dest.overwrite && dest.path != path ? dest.path : path;
+  final saved = await _applyOverlayPerPage(c, srcPath, dest, (cv, s, pn, total) {
     final label = withTotal ? '$pn / $total' : '$pn';
     final fs = s.width * 0.028;
     final tp = TextPainter(
       text: TextSpan(
         text: label,
-        style: TextStyle(
-          fontFamily: 'Tajawal',
-          fontSize: fs,
-          fontWeight: FontWeight.w800,
-          color: Colors.black87,
-        ),
+        style: TextStyle(fontFamily: 'Tajawal', fontSize: fs, fontWeight: FontWeight.w800, color: Colors.black87),
       ),
       textDirection: TextDirection.ltr,
     )..layout();
@@ -674,10 +727,7 @@ Future<String?> pageNumbersDialog(BuildContext c, String path) async {
       width: tp.width + fs * 0.8,
       height: tp.height + fs * 0.35,
     );
-    cv.drawRRect(
-      RRect.fromRectAndRadius(bg, const Radius.circular(6)),
-      Paint()..color = Colors.white.withValues(alpha: 0.78),
-    );
+    cv.drawRRect(RRect.fromRectAndRadius(bg, const Radius.circular(6)), Paint()..color = Colors.white.withValues(alpha: 0.78));
     tp.paint(cv, Offset(x, y));
   });
   if (saved != null && c.mounted) savedSnack(c, saved);
@@ -690,21 +740,13 @@ Future<void> extractTextDialog(BuildContext c, String path, {int? currentPage}) 
     final choice = await showDialog<bool>(
       context: c,
       builder: (dc) => AlertDialog(
+        icon: const ToolThumb(ThumbKind.extractText, size: 46),
         title: Text(tr('استخراج النص', 'Extract text')),
-        content: Text(tr(
-          'اختر نطاق استخراج النص من ملف PDF:',
-          'Choose which text to extract:',
-        )),
+        content: Text(tr('اختر نطاق استخراج النص من ملف PDF:', 'Choose which text to extract:')),
         actions: [
           TextButton(onPressed: () => Navigator.pop(dc, null), child: Text(t('cancel'))),
-          TextButton(
-            onPressed: () => Navigator.pop(dc, false),
-            child: Text(tr('كل الصفحات', 'All pages')),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dc, true),
-            child: Text(tr('الصفحة $currentPage فقط', 'Page $currentPage only')),
-          ),
+          TextButton(onPressed: () => Navigator.pop(dc, false), child: Text(tr('كل الصفحات', 'All pages'))),
+          FilledButton(onPressed: () => Navigator.pop(dc, true), child: Text(tr('الصفحة $currentPage فقط', 'Page $currentPage only'))),
         ],
       ),
     );
@@ -756,12 +798,7 @@ Future<void> extractTextDialog(BuildContext c, String path, {int? currentPage}) 
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             child: Row(children: [
-              Expanded(
-                child: Text(
-                  tr('النص المستخرج', 'Extracted text'),
-                  style: const TextStyle(fontSize: 17),
-                ),
-              ),
+              Expanded(child: Text(tr('النص المستخرج', 'Extracted text'), style: const TextStyle(fontSize: 17))),
               IconButton(
                 tooltip: tr('نسخ الكل', 'Copy all'),
                 icon: const Icon(Icons.copy),
@@ -775,7 +812,7 @@ Future<void> extractTextDialog(BuildContext c, String path, {int? currentPage}) 
                 icon: const Icon(Icons.save_alt),
                 onPressed: () async {
                   final saved = await saveBytes(
-                    Uint8List.fromList(text.codeUnits.map((e) => e).toList().isEmpty ? [] : _utf8(text)),
+                    Uint8List.fromList(utf8.encode(text)),
                     '${p.basenameWithoutExtension(path)}.txt',
                   );
                   if (b.mounted) {
@@ -798,14 +835,6 @@ Future<void> extractTextDialog(BuildContext c, String path, {int? currentPage}) 
     ),
   );
 }
-
-Uint8List _utf8(String s) => Uint8List.fromList(Uri.encodeComponent(s).isEmpty ? [] : _toUtf8Bytes(s));
-List<int> _toUtf8Bytes(String s) => s.runes.expand((r) {
-      if (r <= 0x7F) return [r];
-      if (r <= 0x7FF) return [0xC0 | (r >> 6), 0x80 | (r & 0x3F)];
-      if (r <= 0xFFFF) return [0xE0 | (r >> 12), 0x80 | ((r >> 6) & 0x3F), 0x80 | (r & 0x3F)];
-      return [0xF0 | (r >> 18), 0x80 | ((r >> 12) & 0x3F), 0x80 | ((r >> 6) & 0x3F), 0x80 | (r & 0x3F)];
-    }).toList();
 
 // ───────────────────────── File Picker ─────────────────────────
 
@@ -887,6 +916,7 @@ void splitDialog(BuildContext c, String path) {
     context: c,
     builder: (dc) => StatefulBuilder(
       builder: (_, set) => AlertDialog(
+        icon: const ToolThumb(ThumbKind.split, size: 46),
         title: Text(tr('تقسيم / استخراج صفحات', 'Split / Extract')),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
           TextField(
@@ -908,14 +938,6 @@ void splitDialog(BuildContext c, String path) {
           FilledButton(
             onPressed: () async {
               Navigator.pop(dc);
-              final ok = await confirmCmd(
-                c,
-                title: tr('تأكيد التقسيم', 'Confirm split'),
-                desc: tr('سيتم إنشاء ملفات PDF جديدة من الصفحات المحددة داخل مجلد View All.',
-                    'New PDF files will be created inside View All folder.'),
-                icon: Icons.call_split,
-              );
-              if (!ok || !c.mounted) return;
               final r = await busy(c, (st) => splitPdf(c, path, tc.text, each, st));
               if (r != null && r.isNotEmpty && c.mounted) savedSnack(c, r.last);
             },
@@ -927,11 +949,18 @@ void splitDialog(BuildContext c, String path) {
   );
 }
 
-void compressDialog(BuildContext c, String path) {
-  showDialog(
+Future<String?> compressDialog(BuildContext c, String path, {PdfDocument? doc, bool forcedViewOnly = false}) async {
+  final dest = await preparePdfEditSession(c, path, 'compressed', doc: doc, forcedViewOnly: forcedViewOnly);
+  if (dest == null || !c.mounted) return null;
+
+  final preset = await showDialog<int>(
     context: c,
     builder: (dc) => SimpleDialog(
-      title: Text(tr('ضغط حجم PDF', 'Compress PDF')),
+      title: Row(children: [
+        const ToolThumb(ThumbKind.compress, size: 36),
+        const SizedBox(width: 10),
+        Text(tr('ضغط حجم PDF', 'Compress PDF')),
+      ]),
       children: [
         for (final e in [
           (0, tr('ضغط عالي (أصغر حجم)', 'High compression (smallest)')),
@@ -939,66 +968,51 @@ void compressDialog(BuildContext c, String path) {
           (2, tr('ضغط منخفض (جودة عالية)', 'Low compression (high quality)')),
         ])
           SimpleDialogOption(
-            onPressed: () async {
-              Navigator.pop(dc);
-              final ok = await confirmCmd(
-                c,
-                title: tr('تنبيه قبل الضغط', 'Compression notice'),
-                desc: tr(
-                  'سيتم تحويل صفحات PDF إلى صور مضغوطة لتقليل الحجم (يفقد النص القابل للنسخ). سيتم سؤالك عن الحفظ في نفس الملف أو ملف جديد.',
-                  'Pages will be re-rendered as compressed images (text selection will be lost). You will choose same file or new copy.',
-                ),
-                icon: Icons.compress,
-              );
-              if (!ok || !c.mounted) return;
-              final before = File(path).lengthSync();
-              final r = await compressPdf(c, path, e.$1);
-              if (r != null && c.mounted) {
-                ScaffoldMessenger.of(c).showSnackBar(SnackBar(
-                  behavior: SnackBarBehavior.floating,
-                  content: Text('${fmtSize(before)} → ${fmtSize(File(r).lengthSync())}'),
-                  action: SnackBarAction(
-                    label: tr('فتح', 'Open'),
-                    onPressed: () => openFile(c, infoOf(r)),
-                  ),
-                ));
-              }
-            },
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: Text(e.$2),
-            ),
+            onPressed: () => Navigator.pop(dc, e.$1),
+            child: Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: Text(e.$2)),
           ),
       ],
     ),
   );
+  if (preset == null || !c.mounted) return null;
+
+  final srcPath = dest.overwrite && dest.path != path ? dest.path : path;
+  final before = File(srcPath).lengthSync();
+  final r = await compressPdf(c, srcPath, preset, dest);
+  if (r != null && c.mounted) {
+    ScaffoldMessenger.of(c).showSnackBar(SnackBar(
+      behavior: SnackBarBehavior.floating,
+      content: Text('${fmtSize(before)} → ${fmtSize(File(r).lengthSync())}'),
+      action: SnackBarAction(label: tr('فتح', 'Open'), onPressed: () => openFile(c, infoOf(r))),
+    ));
+  }
+  return r;
 }
 
-// ───────────────────────── PDF Tools Hub ─────────────────────────
+// ───────────────────────── Standalone PDF Tools Hub (Pick Tool → Pick File) ─────────────────────────
 
 class PdfToolsScreen extends StatelessWidget {
   const PdfToolsScreen({super.key});
 
   @override
   Widget build(BuildContext context) {
-    final tools = <(IconData, String, String, Future<void> Function(BuildContext))>[
+    final tools = <(ThumbKind, String, Future<void> Function(BuildContext))>[
       (
-        Icons.edit_note,
+        ThumbKind.annotate,
         tr('كتابة وتعليق وتوقيع', 'Annotate & Write'),
-        tr('إضافة نصوص عربية/إنجليزية، رسم، تظليل، تغطية، أشكال، توقيع وأختام مع تراجع/إعادة.',
-            'Add text, draw, highlight, whiteout, shapes, signature & stamps with undo/redo.'),
         (c) async {
           final l = await pick(c, FType.pdf);
           if (l != null && c.mounted) {
-            Navigator.push(c, MaterialPageRoute(builder: (_) => AnnotateScreen(l.first)));
+            Navigator.push(
+              c,
+              MaterialPageRoute(builder: (_) => PdfScreen(infoOf(l.first), startInEditMode: true)),
+            );
           }
         },
       ),
       (
-        Icons.reorder,
+        ThumbKind.organize,
         tr('ترتيب وتدوير وإضافة صفحات', 'Organize Pages'),
-        tr('إعادة ترتيب بالسحب، تدوير، تكرار، حذف، إضافة صفحة بيضاء أو إدراج صور مع تراجع/إعادة.',
-            'Reorder, rotate, duplicate, delete, insert blank A4 or images with undo/redo.'),
         (c) async {
           final l = await pick(c, FType.pdf);
           if (l != null && c.mounted) {
@@ -1007,10 +1021,8 @@ class PdfToolsScreen extends StatelessWidget {
         },
       ),
       (
-        Icons.merge_type,
-        tr('دمج PDF', 'Merge PDFs'),
-        tr('اختر ملفين أو أكثر لدمجهم بترتيب اختيارك في ملف واحد.',
-            'Pick 2 or more PDFs to merge in selected order.'),
+        ThumbKind.merge,
+        tr('دمج ملفات PDF', 'Merge PDFs'),
         (c) async {
           final l = await pick(c, FType.pdf, multi: true);
           if (l == null || l.length < 2 || !c.mounted) return;
@@ -1019,30 +1031,24 @@ class PdfToolsScreen extends StatelessWidget {
         },
       ),
       (
-        Icons.call_split,
-        tr('تقسيم / استخراج', 'Split / Extract'),
-        tr('استخراج صفحات محددة أو تقسيم كل صفحة لملف منفصل.',
-            'Extract page ranges or split every page into its own PDF.'),
+        ThumbKind.split,
+        tr('تقسيم / استخراج صفحات', 'Split / Extract'),
         (c) async {
           final l = await pick(c, FType.pdf);
           if (l != null && c.mounted) splitDialog(c, l.first);
         },
       ),
       (
-        Icons.compress,
-        tr('ضغط PDF', 'Compress PDF'),
-        tr('تقليل حجم ملف PDF مع اختيار درجة الضغط.',
-            'Reduce PDF file size with selectable quality preset.'),
+        ThumbKind.compress,
+        tr('ضغط حجم PDF', 'Compress PDF'),
         (c) async {
           final l = await pick(c, FType.pdf);
-          if (l != null && c.mounted) compressDialog(c, l.first);
+          if (l != null && c.mounted) await compressDialog(c, l.first);
         },
       ),
       (
-        Icons.image,
+        ThumbKind.pdfToImg,
         tr('PDF ← صور', 'PDF → Images'),
-        tr('عرض مصغّرات كل الصفحات واختيار الصفحات المطلوبة فقط مع المعاينة.',
-            'Browse page thumbnails, preview, and convert only selected pages.'),
         (c) async {
           final l = await pick(c, FType.pdf);
           if (l != null && c.mounted) {
@@ -1051,49 +1057,39 @@ class PdfToolsScreen extends StatelessWidget {
         },
       ),
       (
-        Icons.picture_as_pdf,
+        ThumbKind.imgToPdf,
         tr('صور ← PDF', 'Images → PDF'),
-        tr('اختيار الصور من شبكة مصغّرات مع المعاينة والترتيب والتدوير والتراجع/الإعادة.',
-            'Pick images visually with thumbnails, preview, reorder, rotate & undo/redo.'),
         (c) async {
           Navigator.push(c, MaterialPageRoute(builder: (_) => const ImagesToPdfScreen()));
         },
       ),
       (
-        Icons.branding_watermark,
+        ThumbKind.watermark,
         tr('علامة مائية', 'Watermark'),
-        tr('إضافة علامة مائية نصية مائلة أو أعلى/أسفل كل الصفحات.',
-            'Stamp text watermark across all pages.'),
         (c) async {
           final l = await pick(c, FType.pdf);
           if (l != null && c.mounted) await watermarkPdfDialog(c, l.first);
         },
       ),
       (
-        Icons.format_list_numbered,
+        ThumbKind.pageNumbers,
         tr('ترقيم الصفحات', 'Page Numbers'),
-        tr('إضافة رقم الصفحة تلقائياً أسفل كل صفحة.',
-            'Add automatic page numbers at the bottom of every page.'),
         (c) async {
           final l = await pick(c, FType.pdf);
           if (l != null && c.mounted) await pageNumbersDialog(c, l.first);
         },
       ),
       (
-        Icons.text_snippet,
+        ThumbKind.extractText,
         tr('استخراج ونسخ النص', 'Extract Text'),
-        tr('قراءة واستخراج النص من PDF لنسخه أو حفظه كملف TXT.',
-            'Extract selectable text to copy or save as a .txt file.'),
         (c) async {
           final l = await pick(c, FType.pdf);
           if (l != null && c.mounted) await extractTextDialog(c, l.first);
         },
       ),
       (
-        Icons.lock_open,
+        ThumbKind.unlock,
         tr('فك الحماية', 'Unlock PDF'),
-        tr('إزالة كلمة المرور بعد إدخالها وحفظ نسخة مفتوحة.',
-            'Remove password protection after entering the password.'),
         (c) async {
           final l = await pick(c, FType.pdf);
           if (l == null || !c.mounted) return;
@@ -1110,28 +1106,19 @@ class PdfToolsScreen extends StatelessWidget {
         padding: const EdgeInsets.all(12),
         mainAxisSpacing: 10,
         crossAxisSpacing: 10,
-        childAspectRatio: 1.12,
+        childAspectRatio: 1.05,
         children: [
           for (final x in tools)
             Card(
               elevation: 2,
               child: InkWell(
                 borderRadius: BorderRadius.circular(12),
-                onTap: () async {
-                  final ok = await confirmCmd(
-                    context,
-                    title: x.$2,
-                    desc: x.$3,
-                    icon: x.$1,
-                    confirmLabel: tr('فتح الأداة', 'Open tool'),
-                  );
-                  if (ok && context.mounted) await x.$4(context);
-                },
+                onTap: () => x.$3(context),
                 child: Padding(
-                  padding: const EdgeInsets.all(12),
+                  padding: const EdgeInsets.all(10),
                   child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                    Icon(x.$1, size: 38, color: Colors.red),
-                    const SizedBox(height: 8),
+                    ToolThumb(x.$1, size: 58),
+                    const SizedBox(height: 10),
                     Text(x.$2, textAlign: TextAlign.center, style: const TextStyle(fontSize: 13.5)),
                   ]),
                 ),

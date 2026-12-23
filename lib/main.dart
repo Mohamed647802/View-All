@@ -1,11 +1,16 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
 import 'core.dart';
+import 'image_convert.dart';
 import 'pdf_tools.dart';
+import 'tool_thumbs.dart';
 import 'viewers.dart';
+
+final navKey = GlobalKey<NavigatorState>();
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -42,13 +47,7 @@ ThemeData _buildTheme(Brightness brightness) {
       labelMedium: b(tt.labelMedium, FontWeight.w700),
       labelSmall: b(tt.labelSmall, FontWeight.w700),
     ),
-    appBarTheme: const AppBarTheme(
-      titleTextStyle: TextStyle(
-        fontFamily: 'Tajawal',
-        fontWeight: FontWeight.w800,
-        fontSize: 19,
-      ),
-    ).copyWith(
+    appBarTheme: AppBarTheme(
       titleTextStyle: TextStyle(
         fontFamily: 'Tajawal',
         fontWeight: FontWeight.w800,
@@ -63,7 +62,12 @@ ThemeData _buildTheme(Brightness brightness) {
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        textStyle: const TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 14.5),
+        textStyle: const TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 14),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        textStyle: const TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 13.5),
       ),
     ),
     textButtonTheme: TextButtonThemeData(
@@ -73,7 +77,7 @@ ThemeData _buildTheme(Brightness brightness) {
     ),
     elevatedButtonTheme: ElevatedButtonThemeData(
       style: ElevatedButton.styleFrom(
-        textStyle: const TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 14.5),
+        textStyle: const TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 14),
       ),
     ),
     listTileTheme: const ListTileThemeData(
@@ -119,6 +123,7 @@ class ViewAllApp extends StatelessWidget {
     return ListenableBuilder(
       listenable: Listenable.merge([AppState.theme, AppState.lang]),
       builder: (_, _) => MaterialApp(
+        navigatorKey: navKey,
         title: 'View All',
         debugShowCheckedModeBanner: false,
         themeMode: AppState.theme.value,
@@ -153,7 +158,7 @@ class _LockGateState extends State<LockGate> {
       final r = await LocalAuthentication().authenticate(localizedReason: 'View All');
       if (r && mounted) setState(() => ok = true);
     } catch (_) {
-      if (mounted) setState(() => ok = true); // no lock screen configured on device
+      if (mounted) setState(() => ok = true);
     }
   }
 
@@ -168,7 +173,6 @@ class _LockGateState extends State<LockGate> {
   }
 }
 
-/// Shared browsing location (so Back can go step by step).
 final curDir = ValueNotifier<String>(root);
 final tabIdx = ValueNotifier<int>(0);
 final catFilter = ValueNotifier<FType?>(null);
@@ -180,12 +184,39 @@ class Shell extends StatefulWidget {
 }
 
 class _ShellState extends State<Shell> with WidgetsBindingObserver {
+  static const _intentCh = MethodChannel('com.viewall/intent');
   bool granted = false;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _intentCh.setMethodCallHandler((call) async {
+      if (call.method == 'onOpenFile' && call.arguments is Map) {
+        _openIncoming(Map<dynamic, dynamic>.from(call.arguments as Map));
+      }
+    });
     _check();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _consumeInitialIntent());
+  }
+
+  Future<void> _consumeInitialIntent() async {
+    try {
+      final res = await _intentCh.invokeMethod<dynamic>('consumeInitialIntent');
+      if (res is Map) {
+        _openIncoming(Map<dynamic, dynamic>.from(res));
+      }
+    } catch (_) {}
+  }
+
+  void _openIncoming(Map<dynamic, dynamic> data) {
+    final path = data['path'] as String?;
+    final vo = data['viewOnly'] == true;
+    if (path == null || path.isEmpty) return;
+    final ctx = navKey.currentContext;
+    if (ctx != null && ctx.mounted) {
+      openFile(ctx, infoOf(path), forceViewOnly: vo);
+    }
   }
 
   @override
@@ -290,16 +321,7 @@ class FileTile extends StatelessWidget {
         builder: (_, l, _) => IconButton(
           icon: Icon(l.contains(f.path) ? Icons.star : Icons.star_border,
               color: l.contains(f.path) ? Colors.amber : null),
-          onPressed: () {
-            AppState.toggleFav(f.path);
-            notifyCmd(
-              context,
-              AppState.favs.value.contains(f.path)
-                  ? tr('تمت الإضافة للمفضلة', 'Added to favorites')
-                  : tr('تمت الإزالة من المفضلة', 'Removed from favorites'),
-              icon: Icons.star,
-            );
-          },
+          onPressed: () => AppState.toggleFav(f.path),
         ),
       ),
       onTap: () => openFile(context, f, siblings: siblings),
@@ -321,7 +343,6 @@ Widget sortButton() => ListenableBuilder(
           } else {
             AppState.setSort(SortBy.values.byName(v), AppState.asc.value);
           }
-          notifyCmd(c, tr('تم تحديث الترتيب', 'Sort order updated'), icon: Icons.sort);
         },
         itemBuilder: (_) => [
           for (final s in SortBy.values)
@@ -357,17 +378,11 @@ class HomeTab extends StatelessWidget {
           appBar: AppBar(title: const Text('View All'), actions: [
             sortButton(),
             IconButton(
-              tooltip: tr('أدوات PDF', 'PDF Tools'),
-              icon: const Icon(Icons.picture_as_pdf),
-              onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PdfToolsScreen())),
-            ),
-            IconButton(
-              tooltip: tr('تحديث القائمة', 'Refresh'),
+              tooltip: tr('تحديث', 'Refresh'),
               icon: const Icon(Icons.refresh),
               onPressed: () {
                 loadIndex();
-                notifyCmd(context, tr('جاري تحديث فهرس الملفات...', 'Refreshing file index...'),
-                    icon: Icons.refresh);
+                notifyCmd(context, tr('جاري تحديث قائمة الملفات...', 'Refreshing files...'), icon: Icons.refresh);
               },
             ),
             IconButton(
@@ -379,6 +394,60 @@ class HomeTab extends StatelessWidget {
           body: all == null
               ? const Center(child: CircularProgressIndicator())
               : ListView(children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                    child: Text(tr('الأدوات السريعة', 'Quick tools'), style: Theme.of(context).textTheme.titleMedium),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: Row(children: [
+                      Expanded(
+                        child: Card(
+                          elevation: 2,
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PdfToolsScreen())),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+                              child: Row(children: [
+                                const ToolThumb(ThumbKind.annotate, size: 46),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    tr('أدوات PDF\nالشاملة', 'PDF Tools\nHub'),
+                                    style: const TextStyle(fontSize: 13.5),
+                                  ),
+                                ),
+                              ]),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Card(
+                          elevation: 2,
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const ImageConvertScreen())),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+                              child: Row(children: [
+                                const ToolThumb(ThumbKind.imgConvert, size: 46),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    tr('تحويل صيغ\nالصور', 'Image\nConverter'),
+                                    style: const TextStyle(fontSize: 13.5),
+                                  ),
+                                ),
+                              ]),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ]),
+                  ),
                   Padding(
                     padding: const EdgeInsets.all(12),
                     child: Text(t('categories'), style: Theme.of(context).textTheme.titleMedium),
@@ -403,8 +472,7 @@ class HomeTab extends StatelessWidget {
                               Icon(iconOf(c), color: colorOf(c), size: 32),
                               const SizedBox(height: 4),
                               Text(t(c.name)),
-                              Text('${all.where((f) => f.type == c).length}',
-                                  style: Theme.of(context).textTheme.bodySmall),
+                              Text('${all.where((f) => f.type == c).length}', style: Theme.of(context).textTheme.bodySmall),
                             ]),
                           ),
                         ),
@@ -429,8 +497,7 @@ class Search extends SearchDelegate<void> {
   @override
   List<Widget> buildActions(BuildContext c) => [IconButton(icon: const Icon(Icons.clear), onPressed: () => query = '')];
   @override
-  Widget buildLeading(BuildContext c) =>
-      IconButton(icon: const Icon(Icons.arrow_back), onPressed: () => close(c, null));
+  Widget buildLeading(BuildContext c) => IconButton(icon: const Icon(Icons.arrow_back), onPressed: () => close(c, null));
   @override
   Widget buildResults(BuildContext c) => _res();
   @override
@@ -473,9 +540,7 @@ class FilesTab extends StatelessWidget {
         return Scaffold(
           appBar: AppBar(
             title: Text(curDir.value == root ? t('files') : p.basename(curDir.value)),
-            leading: curDir.value == root
-                ? null
-                : BackButton(onPressed: () => curDir.value = p.dirname(curDir.value)),
+            leading: curDir.value == root ? null : BackButton(onPressed: () => curDir.value = p.dirname(curDir.value)),
             actions: [sortButton()],
           ),
           body: ListView(children: [
@@ -511,9 +576,9 @@ class SettingsTab extends StatelessWidget {
   const SettingsTab({super.key});
 
   String _modeLabel(PdfSaveMode m) => switch (m) {
-        PdfSaveMode.ask => tr('سؤالي عند كل حفظ', 'Ask every time'),
-        PdfSaveMode.same => tr('في نفس الملف دائماً', 'Always overwrite same PDF'),
-        PdfSaveMode.copy => tr('إنشاء ملف جديد دائماً', 'Always create new PDF'),
+        PdfSaveMode.ask => tr('سؤالي في البداية عند التعديل (هذا الملف أم نسخة جديدة)', 'Ask at start of editing'),
+        PdfSaveMode.same => tr('التعديل في نفس الملف دائماً', 'Always edit the same PDF'),
+        PdfSaveMode.copy => tr('التعديل في نسخة جديدة دائماً', 'Always edit in a new copy'),
       };
 
   @override
@@ -535,6 +600,36 @@ class SettingsTab extends StatelessWidget {
         return Scaffold(
           appBar: AppBar(title: Text(t('settings'))),
           body: ListView(children: [
+            ListTile(
+              leading: Icon(Icons.edit_document, color: cs.primary),
+              title: Text(tr('خيار التعديل على ملفات PDF', 'PDF editing choice'), style: TextStyle(color: cs.primary)),
+            ),
+            RadioGroup<PdfSaveMode>(
+              groupValue: AppState.pdfSaveMode.value,
+              onChanged: (v) {
+                if (v == null) return;
+                AppState.setPdfSaveMode(v);
+                notifyCmd(context, _modeLabel(v), icon: Icons.save_as);
+              },
+              child: Column(children: [
+                RadioListTile<PdfSaveMode>(
+                  value: PdfSaveMode.ask,
+                  secondary: const ToolThumb(ThumbKind.thumbnails, size: 34),
+                  title: Text(_modeLabel(PdfSaveMode.ask), style: TextStyle(color: cs.onSurface)),
+                ),
+                RadioListTile<PdfSaveMode>(
+                  value: PdfSaveMode.same,
+                  secondary: const ToolThumb(ThumbKind.sameFile, size: 34),
+                  title: Text(_modeLabel(PdfSaveMode.same), style: TextStyle(color: cs.onSurface)),
+                ),
+                RadioListTile<PdfSaveMode>(
+                  value: PdfSaveMode.copy,
+                  secondary: const ToolThumb(ThumbKind.newCopy, size: 34),
+                  title: Text(_modeLabel(PdfSaveMode.copy), style: TextStyle(color: cs.onSurface)),
+                ),
+              ]),
+            ),
+            const Divider(),
             ListTile(title: Text(t('theme'), style: TextStyle(color: cs.primary))),
             RadioGroup<ThemeMode>(
               groupValue: AppState.theme.value,
@@ -571,112 +666,33 @@ class SettingsTab extends StatelessWidget {
               },
             ),
             SwitchListTile(
-              title: Text(tr('تنبيه وتأكيد قبل تنفيذ الأوامر', 'Alert & confirm before commands'),
-                  style: TextStyle(color: cs.onSurface)),
+              title: Text(tr('تنبيه وتأكيد قبل فتح الأدوات', 'Confirm before opening tools'), style: TextStyle(color: cs.onSurface)),
               subtitle: Text(
-                tr('يعرض شرحاً للأمر الذي اخترته قبل البدء به', 'Explains each command before running'),
+                tr('معطّل افتراضياً حتى تفتح الأدوات مباشرة بدون نوافذ مزعجة', 'Off by default for direct access'),
                 style: TextStyle(color: cs.onSurfaceVariant),
               ),
               value: AppState.confirmCommands.value,
-              onChanged: (v) {
-                AppState.setConfirmCommands(v);
-                notifyCmd(
-                  context,
-                  v
-                      ? tr('تم تفعيل التنبيه قبل كل أمر', 'Command alerts enabled')
-                      : tr('تم إيقاف التنبيه قبل الأوامر', 'Command alerts disabled'),
-                );
-              },
+              onChanged: (v) => AppState.setConfirmCommands(v),
             ),
-            const Divider(),
-            ListTile(
-              leading: Icon(Icons.save_as, color: cs.primary),
-              title: Text(tr('طريقة حفظ تعديلات PDF الافتراضية', 'Default PDF save behavior'),
-                  style: TextStyle(color: cs.primary)),
-            ),
-            RadioGroup<PdfSaveMode>(
-              groupValue: AppState.pdfSaveMode.value,
-              onChanged: (v) {
-                if (v == null) return;
-                AppState.setPdfSaveMode(v);
-                notifyCmd(context, _modeLabel(v), icon: Icons.save_as);
-              },
-              child: Column(children: [
-                for (final m in PdfSaveMode.values)
-                  RadioListTile<PdfSaveMode>(
-                    value: m,
-                    title: Text(_modeLabel(m), style: TextStyle(color: cs.onSurface)),
-                  ),
-              ]),
-            ),
-            const Divider(),
-            ListTile(
-              leading: Icon(Icons.rule_folder, color: cs.primary),
-              title: Text(
-                tr('اختيارات الحفظ المحفوظة لكل ملف (${savedEntries.length})',
-                    'Remembered per-file PDF rules (${savedEntries.length})'),
-                style: TextStyle(color: cs.primary),
-              ),
-              subtitle: Text(
-                tr('يمكنك تغيير أو حذف قرار أي ملف حفظته سابقاً',
-                    'Edit or remove any remembered file choice'),
-                style: TextStyle(color: cs.onSurfaceVariant),
-              ),
-            ),
-            if (savedEntries.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                child: Text(
-                  tr('لا توجد اختيارات محفوظة لملفات محددة بعد', 'No per-file rules saved yet'),
-                  style: TextStyle(color: cs.onSurfaceVariant),
+            if (savedEntries.isNotEmpty) ...[
+              const Divider(),
+              ListTile(
+                leading: Icon(Icons.rule_folder, color: cs.primary),
+                title: Text(
+                  tr('اختيارات الحفظ السابقة لكل ملف (${savedEntries.length})', 'Legacy per-file rules (${savedEntries.length})'),
+                  style: TextStyle(color: cs.primary),
                 ),
-              )
-            else ...[
+              ),
               for (final e in savedEntries)
                 ListTile(
                   leading: const Icon(Icons.picture_as_pdf, color: Colors.red),
-                  title: Text(p.basename(e.key), maxLines: 1, overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: cs.onSurface)),
+                  title: Text(p.basename(e.key), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: cs.onSurface)),
                   subtitle: Text(_modeLabel(e.value), style: TextStyle(color: cs.onSurfaceVariant)),
-                  trailing: PopupMenuButton<String>(
-                    onSelected: (act) {
-                      if (act == 'same') {
-                        AppState.setFileSaveMode(e.key, PdfSaveMode.same);
-                      } else if (act == 'copy') {
-                        AppState.setFileSaveMode(e.key, PdfSaveMode.copy);
-                      } else {
-                        AppState.setFileSaveMode(e.key, null);
-                      }
-                    },
-                    itemBuilder: (_) => [
-                      PopupMenuItem(value: 'same', child: Text(tr('في نفس الملف', 'Same file'))),
-                      PopupMenuItem(value: 'copy', child: Text(tr('ملف جديد', 'New copy'))),
-                      PopupMenuItem(value: 'clear', child: Text(tr('إزالة القاعدة (اسألني)', 'Remove (ask)'))),
-                    ],
+                  trailing: IconButton(
+                    icon: const Icon(Icons.delete_outline, color: Colors.red),
+                    onPressed: () => AppState.setFileSaveMode(e.key, null),
                   ),
                 ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                child: OutlinedButton.icon(
-                  icon: const Icon(Icons.delete_sweep, color: Colors.red),
-                  label: Text(
-                    tr('إعادة ضبط اختيارات كل الملفات', 'Reset all file choices'),
-                    style: const TextStyle(color: Colors.red),
-                  ),
-                  onPressed: () async {
-                    final ok = await confirmCmd(
-                      context,
-                      title: tr('إعادة ضبط الاختيارات', 'Reset choices'),
-                      desc: tr('سيعود التطبيق لسؤالك عند تعديل أي ملف PDF.',
-                          'The app will ask again for every PDF file.'),
-                      icon: Icons.restore,
-                      danger: true,
-                      confirmLabel: tr('إعادة ضبط', 'Reset'),
-                    );
-                    if (ok) AppState.clearAllFileSaveModes();
-                  },
-                ),
-              ),
             ],
             const SizedBox(height: 24),
           ]),

@@ -8,7 +8,7 @@ enum FType { pdf, image, video, audio, office, code, archive, book, apk, other }
 
 const _ext = <FType, List<String>>{
   FType.pdf: ['pdf'],
-  FType.image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'],
+  FType.image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'ico', 'tga'],
   FType.video: ['mp4', 'mkv', 'avi', 'mov', 'webm', '3gp'],
   FType.audio: ['mp3', 'wav', 'aac', 'm4a', 'ogg', 'flac'],
   FType.office: ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'],
@@ -141,7 +141,7 @@ class AppState {
   static final sortBy = ValueNotifier<SortBy>(SortBy.date);
   static final asc = ValueNotifier<bool>(false);
   static final pdfSaveMode = ValueNotifier<PdfSaveMode>(PdfSaveMode.ask);
-  static final confirmCommands = ValueNotifier<bool>(true);
+  static final confirmCommands = ValueNotifier<bool>(false);
   static final filePrefsRev = ValueNotifier<int>(0);
   static final fileRev = ValueNotifier<int>(0);
   static final _revs = <String, int>{};
@@ -159,7 +159,7 @@ class AppState {
     asc.value = prefs.getBool('asc') ?? false;
     final saveIdx = prefs.getInt('pdfSaveMode') ?? 0;
     pdfSaveMode.value = PdfSaveMode.values[saveIdx.clamp(0, PdfSaveMode.values.length - 1)];
-    confirmCommands.value = prefs.getBool('confirmCommands') ?? true;
+    confirmCommands.value = prefs.getBool('confirmCommands') ?? false;
   }
 
   static void setTheme(ThemeMode m) {
