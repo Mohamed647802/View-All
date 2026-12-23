@@ -5,6 +5,7 @@ import 'package:local_auth/local_auth.dart';
 import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
 import 'core.dart';
+import 'pdf_tools.dart';
 import 'viewers.dart';
 
 void main() async {
@@ -257,6 +258,7 @@ class HomeTab extends StatelessWidget {
         return Scaffold(
           appBar: AppBar(title: const Text('View All'), actions: [
             sortButton(),
+            IconButton(tooltip: 'PDF Tools', icon: const Icon(Icons.picture_as_pdf), onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PdfToolsScreen()))),
             IconButton(icon: const Icon(Icons.refresh), onPressed: loadIndex),
             IconButton(icon: const Icon(Icons.search), onPressed: () => showSearch(context: context, delegate: Search())),
           ]),
