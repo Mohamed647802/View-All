@@ -3,14 +3,20 @@ package com.viewall.view_all
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
 import android.media.AudioAttributes
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.os.StatFs
 import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -24,6 +30,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
@@ -35,8 +42,11 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private var intentChannel: MethodChannel? = null
     private var mediaChannel: MethodChannel? = null
     private var apkChannel: MethodChannel? = null
+    private var filesChannel: MethodChannel? = null
     private var initialIntentData: Map<String, Any>? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val thumbExecutor = Executors.newFixedThreadPool(2)
+    private val pdfThumbLock = Any()
     private var speakSeq = 0L
 
     private var mediaPlayer: MediaPlayer? = null
@@ -188,6 +198,33 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                 "install" -> {
                     val path = call.argument<String>("path") ?: ""
                     installApk(path, result)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        val fch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.viewall/files")
+        filesChannel = fch
+        fch.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getThumbnail" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val kind = call.argument<String>("kind") ?: ""
+                    val cacheKey = call.argument<String>("cacheKey") ?: ""
+                    generateThumbnail(path, kind, cacheKey, result)
+                }
+                "openWith" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val title = call.argument<String>("title")
+                    openWithExternal(path, title, result)
+                }
+                "mediaInfo" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    readMediaInfo(path, result)
+                }
+                "storageInfo" -> {
+                    val path = call.argument<String>("path")
+                    readStorageInfo(path, result)
                 }
                 else -> result.notImplemented()
             }
@@ -550,6 +587,301 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    // ───────────────────────── Files Manager, Thumbnails, Open-With ─────────────────────────
+
+    private fun mimeForExtension(extRaw: String): String {
+        val ext = extRaw.lowercase(Locale.ROOT).removePrefix(".")
+        val mapped = when (ext) {
+            "pdf" -> "application/pdf"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "bmp" -> "image/bmp"
+            "tif", "tiff" -> "image/tiff"
+            "ico" -> "image/x-icon"
+            "mp4" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "avi" -> "video/x-msvideo"
+            "mov" -> "video/quicktime"
+            "webm" -> "video/webm"
+            "3gp" -> "video/3gpp"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "aac" -> "audio/aac"
+            "m4a" -> "audio/mp4"
+            "ogg" -> "audio/ogg"
+            "flac" -> "audio/flac"
+            "doc" -> "application/msword"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "xls" -> "application/vnd.ms-excel"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "ppt" -> "application/vnd.ms-powerpoint"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            "rtf" -> "application/rtf"
+            "zip" -> "application/zip"
+            "rar" -> "application/vnd.rar"
+            "7z" -> "application/x-7z-compressed"
+            "tar" -> "application/x-tar"
+            "gz", "tgz" -> "application/gzip"
+            "epub" -> "application/epub+zip"
+            "apk" -> "application/vnd.android.package-archive"
+            "json" -> "application/json"
+            "xml" -> "application/xml"
+            "csv" -> "text/csv"
+            "html", "htm" -> "text/html"
+            "css" -> "text/css"
+            "js" -> "application/javascript"
+            "md" -> "text/markdown"
+            "txt", "log", "dart" -> "text/plain"
+            else -> ""
+        }
+        if (mapped.isNotEmpty()) return mapped
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+    }
+
+    private fun scaleBitmapMax(src: Bitmap, maxDim: Int): Bitmap {
+        val w = src.width
+        val h = src.height
+        if (w <= maxDim && h <= maxDim) return src
+        val ratio = maxDim.toFloat() / maxOf(w, h).coerceAtLeast(1)
+        val nw = (w * ratio).toInt().coerceAtLeast(1)
+        val nh = (h * ratio).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(src, nw, nh, true)
+    }
+
+    private fun generateThumbnail(
+        path: String,
+        kind: String,
+        cacheKey: String,
+        result: MethodChannel.Result
+    ) {
+        thumbExecutor.execute {
+            try {
+                if (path.isBlank() || cacheKey.isBlank()) {
+                    mainHandler.post { result.success(null) }
+                    return@execute
+                }
+                val file = File(path)
+                if (!file.exists()) {
+                    mainHandler.post { result.success(null) }
+                    return@execute
+                }
+                val thumbDir = File(cacheDir, "thumbs").apply { mkdirs() }
+                val safeKey = cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val ext = if (kind == "apk") "png" else "jpg"
+                val outFile = File(thumbDir, "$safeKey.$ext")
+                if (outFile.exists() && outFile.length() > 0L) {
+                    mainHandler.post { result.success(outFile.absolutePath) }
+                    return@execute
+                }
+
+                when (kind) {
+                    "pdf" -> {
+                        var pfd: ParcelFileDescriptor? = null
+                        var renderer: PdfRenderer? = null
+                        var page: PdfRenderer.Page? = null
+                        var bmp: Bitmap? = null
+                        try {
+                            synchronized(pdfThumbLock) {
+                                pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                                renderer = PdfRenderer(pfd!!)
+                                if (renderer!!.pageCount > 0) {
+                                    page = renderer!!.openPage(0)
+                                    val w = 160
+                                    val h = (160f * page!!.height / page!!.width.coerceAtLeast(1)).toInt().coerceIn(100, 260)
+                                    bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                    bmp!!.eraseColor(Color.WHITE)
+                                    page!!.render(bmp!!, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                    FileOutputStream(outFile).use { fos ->
+                                        bmp!!.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+                                    }
+                                    mainHandler.post { result.success(outFile.absolutePath) }
+                                } else {
+                                    mainHandler.post { result.success(null) }
+                                }
+                            }
+                        } catch (_: SecurityException) {
+                            mainHandler.post { result.success("LOCKED") }
+                        } catch (_: Exception) {
+                            mainHandler.post { result.success(null) }
+                        } finally {
+                            try { bmp?.recycle() } catch (_: Exception) {}
+                            try { page?.close() } catch (_: Exception) {}
+                            try { renderer?.close() } catch (_: Exception) {}
+                            try { pfd?.close() } catch (_: Exception) {}
+                        }
+                    }
+                    "video" -> {
+                        val mmr = MediaMetadataRetriever()
+                        var frame: Bitmap? = null
+                        var scaled: Bitmap? = null
+                        try {
+                            mmr.setDataSource(path)
+                            frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                                mmr.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 160)
+                            } else {
+                                mmr.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            }
+                            if (frame == null) {
+                                frame = mmr.getFrameAtTime(-1L)
+                            }
+                            if (frame != null) {
+                                scaled = scaleBitmapMax(frame, 180)
+                                FileOutputStream(outFile).use { fos ->
+                                    scaled!!.compress(Bitmap.CompressFormat.JPEG, 80, fos)
+                                }
+                                mainHandler.post { result.success(outFile.absolutePath) }
+                            } else {
+                                mainHandler.post { result.success(null) }
+                            }
+                        } catch (_: Exception) {
+                            mainHandler.post { result.success(null) }
+                        } finally {
+                            try {
+                                if (scaled != null && scaled !== frame) scaled.recycle()
+                                frame?.recycle()
+                            } catch (_: Exception) {}
+                            try { mmr.release() } catch (_: Exception) {}
+                        }
+                    }
+                    "audio" -> {
+                        val mmr = MediaMetadataRetriever()
+                        var bmp: Bitmap? = null
+                        var scaled: Bitmap? = null
+                        try {
+                            mmr.setDataSource(path)
+                            val art = mmr.embeddedPicture
+                            if (art != null && art.isNotEmpty()) {
+                                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                BitmapFactory.decodeByteArray(art, 0, art.size, opts)
+                                var sample = 1
+                                while (opts.outWidth / sample > 320 || opts.outHeight / sample > 320) sample *= 2
+                                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                                bmp = BitmapFactory.decodeByteArray(art, 0, art.size, decodeOpts)
+                                if (bmp != null) {
+                                    scaled = scaleBitmapMax(bmp, 160)
+                                    FileOutputStream(outFile).use { fos ->
+                                        scaled!!.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+                                    }
+                                    mainHandler.post { result.success(outFile.absolutePath) }
+                                    return@execute
+                                }
+                            }
+                            mainHandler.post { result.success(null) }
+                        } catch (_: Exception) {
+                            mainHandler.post { result.success(null) }
+                        } finally {
+                            try {
+                                if (scaled != null && scaled !== bmp) scaled.recycle()
+                                bmp?.recycle()
+                            } catch (_: Exception) {}
+                            try { mmr.release() } catch (_: Exception) {}
+                        }
+                    }
+                    "apk" -> {
+                        var bmp: Bitmap? = null
+                        try {
+                            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                packageManager.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(0L))
+                            } else {
+                                @Suppress("DEPRECATION")
+                                packageManager.getPackageArchiveInfo(path, 0)
+                            }
+                            val appInfo = pkgInfo?.applicationInfo
+                            if (appInfo != null) {
+                                appInfo.sourceDir = path
+                                appInfo.publicSourceDir = path
+                                val drawable = packageManager.getApplicationIcon(appInfo)
+                                bmp = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
+                                val canvas = Canvas(bmp!!)
+                                drawable.setBounds(0, 0, canvas.width, canvas.height)
+                                drawable.draw(canvas)
+                                FileOutputStream(outFile).use { fos ->
+                                    bmp!!.compress(Bitmap.CompressFormat.PNG, 92, fos)
+                                }
+                                mainHandler.post { result.success(outFile.absolutePath) }
+                            } else {
+                                mainHandler.post { result.success(null) }
+                            }
+                        } catch (_: Exception) {
+                            mainHandler.post { result.success(null) }
+                        } finally {
+                            try { bmp?.recycle() } catch (_: Exception) {}
+                        }
+                    }
+                    else -> mainHandler.post { result.success(null) }
+                }
+            } catch (_: Exception) {
+                mainHandler.post { result.success(null) }
+            }
+        }
+    }
+
+    private fun openWithExternal(path: String, title: String?, result: MethodChannel.Result) {
+        try {
+            val file = File(path)
+            if (!file.exists()) {
+                result.error("NOT_FOUND", "File not found", null)
+                return
+            }
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val mime = mimeForExtension(file.extension)
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(viewIntent, title ?: file.name).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(chooser)
+            result.success(true)
+        } catch (e: Exception) {
+            result.error("OPEN_WITH_ERR", e.message, null)
+        }
+    }
+
+    private fun readMediaInfo(path: String, result: MethodChannel.Result) {
+        thumbExecutor.execute {
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(path)
+                val dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                val w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                val h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                val artist = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST) ?: ""
+                val album = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM) ?: ""
+                val bitrate = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull() ?: 0L
+                mainHandler.post {
+                    result.success(
+                        mapOf(
+                            "durationMs" to dur,
+                            "width" to w,
+                            "height" to h,
+                            "artist" to artist,
+                            "album" to album,
+                            "bitrate" to bitrate
+                        )
+                    )
+                }
+            } catch (_: Exception) {
+                mainHandler.post { result.success(emptyMap<String, Any>()) }
+            } finally {
+                try { mmr.release() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun readStorageInfo(path: String?, result: MethodChannel.Result) {
+        try {
+            val target = if (!path.isNullOrBlank()) path else "/storage/emulated/0"
+            val stat = StatFs(target)
+            result.success(mapOf("totalBytes" to stat.totalBytes, "freeBytes" to stat.availableBytes))
+        } catch (e: Exception) {
+            result.error("STAT_ERR", e.message, null)
+        }
+    }
+
     // ───────────────────────── Text-To-Speech ─────────────────────────
 
     private fun ensureTts(action: () -> Unit) {
@@ -640,6 +972,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         releaseMedia()
+        thumbExecutor.shutdownNow()
         speakSeq++
         pendingSpeak = null
         tts?.stop()

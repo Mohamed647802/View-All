@@ -140,9 +140,48 @@ class _PdfScreenState extends State<PdfScreen> {
   bool _multiTouchScrolling = false;
   bool _didModifyInScale = false;
 
+  // Auto-hiding side scrollbar state (honors AppState.scrollbarAlways)
+  final _scrollBarActive = ValueNotifier<bool>(false);
+  Timer? _scrollBarTimer;
+  double? _lastCtrlY;
+  int? _lastCtrlPage;
+
+  @override
+  void initState() {
+    super.initState();
+    ctrl.addListener(_onCtrlScroll);
+  }
+
+  void _onCtrlScroll() {
+    if (!ctrl.isReady) return;
+    final y = ctrl.value.y;
+    final pn = ctrl.pageNumber;
+    if (_lastCtrlY == null) {
+      _lastCtrlY = y;
+      _lastCtrlPage = pn;
+      return;
+    }
+    if ((y - _lastCtrlY!).abs() > 1.2 || pn != _lastCtrlPage) {
+      _lastCtrlY = y;
+      _lastCtrlPage = pn;
+      _pingScrollbar();
+    }
+  }
+
+  void _pingScrollbar() {
+    if (!_scrollBarActive.value) _scrollBarActive.value = true;
+    _scrollBarTimer?.cancel();
+    _scrollBarTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (!_disposed) _scrollBarActive.value = false;
+    });
+  }
+
   @override
   void dispose() {
     _disposed = true;
+    ctrl.removeListener(_onCtrlScroll);
+    _scrollBarTimer?.cancel();
+    _scrollBarActive.dispose();
     _autoSaveTimer?.cancel();
     final bp = _basePdfPath;
     if (bp != null && !_autoSaving) {
@@ -1363,6 +1402,20 @@ class _PdfScreenState extends State<PdfScreen> {
                     },
                     viewerOverlayBuilder: (context, size, handleLinkTap) {
                       final totalPages = _doc?.pages.length ?? 0;
+                      Widget fadeWrap(Widget child) => ListenableBuilder(
+                            listenable: Listenable.merge([_scrollBarActive, AppState.scrollbarAlways]),
+                            builder: (_, _) {
+                              final show = AppState.scrollbarAlways.value || _scrollBarActive.value;
+                              return IgnorePointer(
+                                ignoring: !show,
+                                child: AnimatedOpacity(
+                                  opacity: show ? 1.0 : 0.0,
+                                  duration: const Duration(milliseconds: 220),
+                                  child: child,
+                                ),
+                              );
+                            },
+                          );
                       return [
                         if (totalPages > 1)
                           Positioned(
@@ -1370,8 +1423,8 @@ class _PdfScreenState extends State<PdfScreen> {
                             top: totalPages > 2 ? 36 : 12,
                             bottom: totalPages > 2 ? 36 : 12,
                             width: 3,
-                            child: IgnorePointer(
-                              child: Container(
+                            child: fadeWrap(
+                              Container(
                                 decoration: BoxDecoration(
                                   color: Colors.grey.withValues(alpha: 0.25),
                                   borderRadius: BorderRadius.circular(2),
@@ -1383,15 +1436,20 @@ class _PdfScreenState extends State<PdfScreen> {
                           Positioned(
                             right: 4,
                             top: 4,
-                            child: Material(
-                              color: Colors.black.withValues(alpha: 0.45),
-                              shape: const CircleBorder(),
-                              child: InkWell(
-                                customBorder: const CircleBorder(),
-                                onTap: () => ctrl.goToPage(pageNumber: 1),
-                                child: const Padding(
-                                  padding: EdgeInsets.all(5),
-                                  child: Icon(Icons.keyboard_arrow_up, color: Colors.white, size: 18),
+                            child: fadeWrap(
+                              Material(
+                                color: Colors.black.withValues(alpha: 0.5),
+                                shape: const CircleBorder(),
+                                child: InkWell(
+                                  customBorder: const CircleBorder(),
+                                  onTap: () {
+                                    _pingScrollbar();
+                                    ctrl.goToPage(pageNumber: 1);
+                                  },
+                                  child: const Padding(
+                                    padding: EdgeInsets.all(5),
+                                    child: Icon(Icons.keyboard_arrow_up, color: Colors.white, size: 18),
+                                  ),
                                 ),
                               ),
                             ),
@@ -1400,15 +1458,20 @@ class _PdfScreenState extends State<PdfScreen> {
                           Positioned(
                             right: 4,
                             bottom: 4,
-                            child: Material(
-                              color: Colors.black.withValues(alpha: 0.45),
-                              shape: const CircleBorder(),
-                              child: InkWell(
-                                customBorder: const CircleBorder(),
-                                onTap: () => ctrl.goToPage(pageNumber: totalPages),
-                                child: const Padding(
-                                  padding: EdgeInsets.all(5),
-                                  child: Icon(Icons.keyboard_arrow_down, color: Colors.white, size: 18),
+                            child: fadeWrap(
+                              Material(
+                                color: Colors.black.withValues(alpha: 0.5),
+                                shape: const CircleBorder(),
+                                child: InkWell(
+                                  customBorder: const CircleBorder(),
+                                  onTap: () {
+                                    _pingScrollbar();
+                                    ctrl.goToPage(pageNumber: totalPages);
+                                  },
+                                  child: const Padding(
+                                    padding: EdgeInsets.all(5),
+                                    child: Icon(Icons.keyboard_arrow_down, color: Colors.white, size: 18),
+                                  ),
                                 ),
                               ),
                             ),
@@ -1419,16 +1482,18 @@ class _PdfScreenState extends State<PdfScreen> {
                             orientation: ScrollbarOrientation.right,
                             margin: 3,
                             thumbSize: const Size(48, 30),
-                            thumbBuilder: (ctx, sz, pageNum, _) => Container(
-                              decoration: BoxDecoration(
-                                color: Colors.blue.withValues(alpha: 0.85),
-                                borderRadius: BorderRadius.circular(15),
-                                boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.28), blurRadius: 4)],
-                              ),
-                              alignment: Alignment.center,
-                              child: Text(
-                                '${pageNum ?? page}/$totalPages',
-                                style: const TextStyle(color: Colors.white, fontSize: 10.5),
+                            thumbBuilder: (ctx, sz, pageNum, _) => fadeWrap(
+                              Container(
+                                decoration: BoxDecoration(
+                                  color: Colors.blue.withValues(alpha: 0.88),
+                                  borderRadius: BorderRadius.circular(15),
+                                  boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.28), blurRadius: 4)],
+                                ),
+                                alignment: Alignment.center,
+                                child: Text(
+                                  '${pageNum ?? page}/$totalPages',
+                                  style: const TextStyle(color: Colors.white, fontSize: 10.5),
+                                ),
                               ),
                             ),
                           ),

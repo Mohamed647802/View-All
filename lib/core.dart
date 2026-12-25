@@ -143,6 +143,9 @@ class AppState {
   static final pdfSaveMode = ValueNotifier<PdfSaveMode>(PdfSaveMode.ask);
   static final autoSavePdf = ValueNotifier<bool>(true);
   static final confirmCommands = ValueNotifier<bool>(false);
+  static final scrollbarAlways = ValueNotifier<bool>(false);
+  static final filesGridView = ValueNotifier<bool>(false);
+  static final showHiddenFiles = ValueNotifier<bool>(false);
   static const defaultEditToolsOrder = <String>[
     'pan', 'select', 'text', 'pen', 'highlight', 'whiteout', 'eraser', 'shape', 'sign', 'stamp',
   ];
@@ -190,6 +193,9 @@ class AppState {
     pdfSaveMode.value = PdfSaveMode.values[saveIdx.clamp(0, PdfSaveMode.values.length - 1)];
     autoSavePdf.value = prefs.getBool('autoSavePdf') ?? true;
     confirmCommands.value = prefs.getBool('confirmCommands') ?? false;
+    scrollbarAlways.value = prefs.getBool('scrollbarAlways') ?? false;
+    filesGridView.value = prefs.getBool('filesGridView') ?? false;
+    showHiddenFiles.value = prefs.getBool('showHiddenFiles') ?? false;
     editToolsOrder.value = _normalizeOrder(prefs.getStringList('editToolsOrder'), defaultEditToolsOrder);
     pdfMenuOrder.value = _normalizeOrder(prefs.getStringList('pdfMenuOrder'), defaultPdfMenuOrder);
     pdfHubOrder.value = _normalizeOrder(prefs.getStringList('pdfHubOrder'), defaultPdfHubOrder);
@@ -230,6 +236,21 @@ class AppState {
   static void setConfirmCommands(bool v) {
     confirmCommands.value = v;
     prefs.setBool('confirmCommands', v);
+  }
+
+  static void setScrollbarAlways(bool v) {
+    scrollbarAlways.value = v;
+    prefs.setBool('scrollbarAlways', v);
+  }
+
+  static void setFilesGridView(bool v) {
+    filesGridView.value = v;
+    prefs.setBool('filesGridView', v);
+  }
+
+  static void setShowHiddenFiles(bool v) {
+    showHiddenFiles.value = v;
+    prefs.setBool('showHiddenFiles', v);
   }
 
   static void setEditToolsOrder(List<String> ids) {
@@ -426,3 +447,89 @@ Future<bool> confirmCmd(
   );
   return r == true;
 }
+
+String typeLabelOf(String path) {
+  final ext = p.extension(path).replaceFirst('.', '').toLowerCase();
+  return switch (ext) {
+    'pdf' => tr('مستند PDF', 'PDF Document'),
+    'doc' || 'docx' => tr('مستند Word', 'Word Document'),
+    'xls' || 'xlsx' => tr('جدول Excel', 'Excel Spreadsheet'),
+    'ppt' || 'pptx' => tr('عرض PowerPoint', 'PowerPoint Presentation'),
+    'rtf' => tr('مستند نص منسق RTF', 'Rich Text Document'),
+    'jpg' || 'jpeg' => tr('صورة JPEG', 'JPEG Image'),
+    'png' => tr('صورة PNG', 'PNG Image'),
+    'webp' => tr('صورة WebP', 'WebP Image'),
+    'gif' => tr('صورة متحركة GIF', 'GIF Image'),
+    'bmp' => tr('صورة BMP', 'BMP Image'),
+    'tif' || 'tiff' => tr('صورة TIFF', 'TIFF Image'),
+    'ico' => tr('أيقونة ICO', 'ICO Icon'),
+    'tga' => tr('صورة TGA', 'TGA Image'),
+    'mp4' || 'mkv' || 'avi' || 'mov' || 'webm' || '3gp' =>
+      '${tr('فيديو', 'Video')} (${ext.toUpperCase()})',
+    'mp3' || 'wav' || 'aac' || 'm4a' || 'ogg' || 'flac' =>
+      '${tr('ملف صوتي', 'Audio')} (${ext.toUpperCase()})',
+    'zip' || 'rar' || '7z' || 'tar' || 'gz' =>
+      '${tr('أرشيف مضغوط', 'Archive')} (${ext.toUpperCase()})',
+    'epub' => tr('كتاب إلكتروني EPUB', 'EPUB Book'),
+    'apk' => tr('تطبيق أندرويد APK', 'Android Package (APK)'),
+    'json' => tr('بيانات JSON', 'JSON File'),
+    'xml' => tr('ملف XML', 'XML File'),
+    'csv' => tr('جدول CSV', 'CSV Spreadsheet'),
+    'md' => tr('مستند Markdown', 'Markdown Document'),
+    'html' || 'htm' => tr('صفحة ويب HTML', 'HTML Page'),
+    'css' => tr('ملف تنسيق CSS', 'CSS Stylesheet'),
+    'js' => tr('كود JavaScript', 'JavaScript File'),
+    'dart' => tr('كود Dart', 'Dart Source'),
+    'txt' => tr('ملف نصي', 'Text File'),
+    'log' => tr('ملف سجل LOG', 'Log File'),
+    '' => tr('ملف', 'File'),
+    _ => '${tr('ملف', 'File')} ${ext.toUpperCase()}',
+  };
+}
+
+String fmtDateShort(DateTime d) {
+  final monthsAr = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+  final monthsEn = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  final h12 = d.hour % 12 == 0 ? 12 : d.hour % 12;
+  final ampm = d.hour < 12 ? (isAr ? 'ص' : 'am') : (isAr ? 'م' : 'pm');
+  final mm = d.minute.toString().padLeft(2, '0');
+  final mon = isAr ? monthsAr[(d.month - 1).clamp(0, 11)] : monthsEn[(d.month - 1).clamp(0, 11)];
+  return '${d.day} $mon $h12:$mm $ampm';
+}
+
+/// Reusable scrollbar with its own ScrollController (safe inside IndexedStack)
+/// honoring AppState.scrollbarAlways (auto-hide on scroll vs always visible).
+class AppScrollbar extends StatefulWidget {
+  final Widget Function(BuildContext context, ScrollController controller) builder;
+  const AppScrollbar({required this.builder, super.key});
+
+  @override
+  State<AppScrollbar> createState() => _AppScrollbarState();
+}
+
+class _AppScrollbarState extends State<AppScrollbar> {
+  final _ctrl = ScrollController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: AppState.scrollbarAlways,
+      builder: (_, always, _) => Scrollbar(
+        controller: _ctrl,
+        interactive: true,
+        thickness: 6,
+        radius: const Radius.circular(8),
+        thumbVisibility: always,
+        trackVisibility: always,
+        child: widget.builder(context, _ctrl),
+      ),
+    );
+  }
+}
+

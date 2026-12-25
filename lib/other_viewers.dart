@@ -553,37 +553,40 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
                           textDirection: RegExp(r'[\u0600-\u06FF]').hasMatch(text.length > 200 ? text.substring(0, 200) : text)
                               ? TextDirection.rtl
                               : TextDirection.ltr,
-                          child: ListView.builder(
-                            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
-                            itemCount: lines.length,
-                            itemBuilder: (_, i) {
-                              final line = lines[i];
-                              final hit = _query.isNotEmpty && line.toLowerCase().contains(_query);
-                              return Container(
-                                color: hit ? Colors.amber.withValues(alpha: 0.35) : null,
-                                padding: const EdgeInsets.symmetric(vertical: 1.5),
-                                child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                                  if (_lineNumbers)
-                                    SizedBox(
-                                      width: 42,
-                                      child: Text(
-                                        '${i + 1}',
-                                        style: TextStyle(
-                                          fontFamily: 'monospace',
-                                          fontSize: _fontSize - 2,
-                                          color: Colors.grey,
+                          child: AppScrollbar(
+                            builder: (_, sc) => ListView.builder(
+                              controller: sc,
+                              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
+                              itemCount: lines.length,
+                              itemBuilder: (_, i) {
+                                final line = lines[i];
+                                final hit = _query.isNotEmpty && line.toLowerCase().contains(_query);
+                                return Container(
+                                  color: hit ? Colors.amber.withValues(alpha: 0.35) : null,
+                                  padding: const EdgeInsets.symmetric(vertical: 1.5),
+                                  child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                    if (_lineNumbers)
+                                      SizedBox(
+                                        width: 42,
+                                        child: Text(
+                                          '${i + 1}',
+                                          style: TextStyle(
+                                            fontFamily: 'monospace',
+                                            fontSize: _fontSize - 2,
+                                            color: Colors.grey,
+                                          ),
                                         ),
                                       ),
+                                    Expanded(
+                                      child: SelectableText(
+                                        line.isEmpty ? ' ' : line,
+                                        style: TextStyle(fontFamily: _ext == 'txt' || _ext == 'md' ? 'Tajawal' : 'monospace', fontSize: _fontSize),
+                                      ),
                                     ),
-                                  Expanded(
-                                    child: SelectableText(
-                                      line.isEmpty ? ' ' : line,
-                                      style: TextStyle(fontFamily: _ext == 'txt' || _ext == 'md' ? 'Tajawal' : 'monospace', fontSize: _fontSize),
-                                    ),
-                                  ),
-                                ]),
-                              );
-                            },
+                                  ]),
+                                );
+                              },
+                            ),
                           ),
                         ),
     );
@@ -818,21 +821,24 @@ class _ArchiveViewerScreenState extends State<ArchiveViewerScreen> {
                   ? Center(child: Text(_error!))
                   : _entries.isEmpty
                       ? Center(child: Text(t('empty')))
-                      : ListView.builder(
-                          itemCount: _entries.length,
-                          itemBuilder: (_, i) {
-                            final e = _entries[i];
-                            final ft = e.isFile ? typeOf(e.name) : FType.other;
-                            return ListTile(
-                              leading: Icon(
-                                e.isFile ? iconOf(ft) : Icons.folder,
-                                color: e.isFile ? colorOf(ft) : Colors.amber,
-                              ),
-                              title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                              subtitle: e.isFile ? Text(fmtSize(e.size)) : null,
-                              onTap: e.isFile ? () => _openEntry(e) : null,
-                            );
-                          },
+                      : AppScrollbar(
+                          builder: (_, sc) => ListView.builder(
+                            controller: sc,
+                            itemCount: _entries.length,
+                            itemBuilder: (_, i) {
+                              final e = _entries[i];
+                              final ft = e.isFile ? typeOf(e.name) : FType.other;
+                              return ListTile(
+                                leading: Icon(
+                                  e.isFile ? iconOf(ft) : Icons.folder,
+                                  color: e.isFile ? colorOf(ft) : Colors.amber,
+                                ),
+                                title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                subtitle: e.isFile ? Text(fmtSize(e.size)) : null,
+                                onTap: e.isFile ? () => _openEntry(e) : null,
+                              );
+                            },
+                          ),
                         ),
     );
   }
@@ -1087,24 +1093,29 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
       ],
     );
     if (_pcLayout) {
-      return SingleChildScrollView(
-        padding: const EdgeInsets.all(14),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Container(
-            width: 720,
-            padding: const EdgeInsets.all(36),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(4),
-              boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.16), blurRadius: 12)],
+      return AppScrollbar(
+        builder: (_, sc) => SingleChildScrollView(
+          controller: sc,
+          padding: const EdgeInsets.all(14),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Container(
+              width: 720,
+              padding: const EdgeInsets.all(36),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(4),
+                boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.16), blurRadius: 12)],
+              ),
+              child: content,
             ),
-            child: content,
           ),
         ),
       );
     }
-    return SingleChildScrollView(padding: const EdgeInsets.all(16), child: content);
+    return AppScrollbar(
+      builder: (_, sc) => SingleChildScrollView(controller: sc, padding: const EdgeInsets.all(16), child: content),
+    );
   }
 
   Widget _renderXlsx(_OfficeData d) {
@@ -1121,28 +1132,31 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
             for (final s in d.sheets)
               s.rows.isEmpty
                   ? Center(child: Text(t('empty')))
-                  : SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: SingleChildScrollView(
+                  : AppScrollbar(
+                      builder: (_, sc) => SingleChildScrollView(
+                        controller: sc,
                         padding: const EdgeInsets.all(8),
-                        child: Table(
-                          defaultColumnWidth: const IntrinsicColumnWidth(),
-                          border: TableBorder.all(color: Colors.grey.shade400),
-                          children: [
-                            for (var rIdx = 0; rIdx < s.rows.length; rIdx++)
-                              TableRow(
-                                decoration: rIdx == 0
-                                    ? BoxDecoration(color: Colors.blue.withValues(alpha: 0.16))
-                                    : null,
-                                children: [
-                                  for (final cell in s.rows[rIdx])
-                                    Padding(
-                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                      child: Text(cell, style: const TextStyle(fontSize: 13)),
-                                    ),
-                                ],
-                              ),
-                          ],
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Table(
+                            defaultColumnWidth: const IntrinsicColumnWidth(),
+                            border: TableBorder.all(color: Colors.grey.shade400),
+                            children: [
+                              for (var rIdx = 0; rIdx < s.rows.length; rIdx++)
+                                TableRow(
+                                  decoration: rIdx == 0
+                                      ? BoxDecoration(color: Colors.blue.withValues(alpha: 0.16))
+                                      : null,
+                                  children: [
+                                    for (final cell in s.rows[rIdx])
+                                      Padding(
+                                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                        child: Text(cell, style: const TextStyle(fontSize: 13)),
+                                      ),
+                                  ],
+                                ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -1154,50 +1168,53 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
 
   Widget _renderPptx(_OfficeData d) {
     if (d.slides.isEmpty) return Center(child: Text(t('empty')));
-    return ListView.builder(
-      padding: const EdgeInsets.all(12),
-      itemCount: d.slides.length,
-      itemBuilder: (_, i) {
-        final paras = d.slides[i];
-        return Card(
-          elevation: 3,
-          margin: const EdgeInsets.only(bottom: 14),
-          color: _pcLayout ? Colors.white : null,
-          child: _pcLayout
-              ? AspectRatio(
-                  aspectRatio: 16 / 9,
-                  child: Padding(
-                    padding: const EdgeInsets.all(18),
-                    child: SingleChildScrollView(
-                      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                        Text('${tr('شريحة', 'Slide')} ${i + 1}', style: const TextStyle(color: Colors.blue, fontSize: 12)),
-                        const SizedBox(height: 6),
+    return AppScrollbar(
+      builder: (_, sc) => ListView.builder(
+        controller: sc,
+        padding: const EdgeInsets.all(12),
+        itemCount: d.slides.length,
+        itemBuilder: (_, i) {
+          final paras = d.slides[i];
+          return Card(
+            elevation: 3,
+            margin: const EdgeInsets.only(bottom: 14),
+            color: _pcLayout ? Colors.white : null,
+            child: _pcLayout
+                ? AspectRatio(
+                    aspectRatio: 16 / 9,
+                    child: Padding(
+                      padding: const EdgeInsets.all(18),
+                      child: SingleChildScrollView(
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                          Text('${tr('شريحة', 'Slide')} ${i + 1}', style: const TextStyle(color: Colors.blue, fontSize: 12)),
+                          const SizedBox(height: 6),
+                          for (final txt in paras)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 6),
+                              child: SelectableText(txt, style: const TextStyle(color: Colors.black87, fontSize: 15)),
+                            ),
+                        ]),
+                      ),
+                    ),
+                  )
+                : Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                      Text('${tr('شريحة', 'Slide')} ${i + 1}', style: const TextStyle(color: Colors.blue, fontSize: 12)),
+                      const Divider(),
+                      if (paras.isEmpty)
+                        Text(tr('(شريحة صور أو فارغة)', '(Image/empty slide)'), style: const TextStyle(color: Colors.grey))
+                      else
                         for (final txt in paras)
                           Padding(
                             padding: const EdgeInsets.only(bottom: 6),
-                            child: SelectableText(txt, style: const TextStyle(color: Colors.black87, fontSize: 15)),
+                            child: SelectableText(txt, style: const TextStyle(fontSize: 14.5, height: 1.45)),
                           ),
-                      ]),
-                    ),
+                    ]),
                   ),
-                )
-              : Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                    Text('${tr('شريحة', 'Slide')} ${i + 1}', style: const TextStyle(color: Colors.blue, fontSize: 12)),
-                    const Divider(),
-                    if (paras.isEmpty)
-                      Text(tr('(شريحة صور أو فارغة)', '(Image/empty slide)'), style: const TextStyle(color: Colors.grey))
-                    else
-                      for (final txt in paras)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 6),
-                          child: SelectableText(txt, style: const TextStyle(fontSize: 14.5, height: 1.45)),
-                        ),
-                  ]),
-                ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 
@@ -1229,9 +1246,12 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
                       'pptx' => _renderPptx(d),
                       _ => d.legacyText.isEmpty
                           ? Center(child: Text(tr('تعذّر قراءة هذا التنسيق القديم، يمكنك مشاركته', 'Cannot parse legacy file')))
-                          : SingleChildScrollView(
-                              padding: const EdgeInsets.all(14),
-                              child: SelectableText(d.legacyText, style: const TextStyle(fontSize: 14, height: 1.45)),
+                          : AppScrollbar(
+                              builder: (_, sc) => SingleChildScrollView(
+                                controller: sc,
+                                padding: const EdgeInsets.all(14),
+                                child: SelectableText(d.legacyText, style: const TextStyle(fontSize: 14, height: 1.45)),
+                              ),
                             ),
                     },
     );
@@ -1370,12 +1390,15 @@ class _EpubViewerScreenState extends State<EpubViewerScreen> {
               ? Center(child: Text(_error!))
               : ch == null
                   ? Center(child: Text(t('empty')))
-                  : SingleChildScrollView(
-                      padding: const EdgeInsets.all(18),
-                      child: SelectableText(
-                        ch.text,
-                        textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
-                        style: TextStyle(fontFamily: 'Amiri', fontSize: _fontSize, height: 1.7, color: _fg),
+                  : AppScrollbar(
+                      builder: (_, sc) => SingleChildScrollView(
+                        controller: sc,
+                        padding: const EdgeInsets.all(18),
+                        child: SelectableText(
+                          ch.text,
+                          textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
+                          style: TextStyle(fontFamily: 'Amiri', fontSize: _fontSize, height: 1.7, color: _fg),
+                        ),
                       ),
                     ),
       bottomNavigationBar: _chapters.length > 1
