@@ -995,6 +995,286 @@ Future<String?> compressDialog(BuildContext c, String path, {PdfDocument? doc, b
   return r;
 }
 
+// ───────────────────────── Add Page Dialog (Templates & Full Settings) ─────────────────────────
+
+enum _PageTpl { blank, ruled, grid, dotted, fromImage }
+
+Future<(String, int)?> addPageToPdfDialog(
+  BuildContext c,
+  String path, {
+  PdfDocument? doc,
+  int currentPage = 1,
+  bool forcedViewOnly = false,
+  PdfSaveTarget? existingTarget,
+}) async {
+  var tpl = _PageTpl.blank;
+  var sizeKey = doc != null ? 'match' : 'a4';
+  var landscape = false;
+  var paperColor = Colors.white;
+  var count = 1;
+  var insertWhere = 'after'; // after | before | start | end
+
+  final ok = await showDialog<bool>(
+    context: c,
+    builder: (dc) => StatefulBuilder(
+      builder: (ctx, set) => AlertDialog(
+        icon: const ToolThumb(ThumbKind.addPage, size: 46),
+        title: Text(tr('إضافة صفحة جديدة', 'Add new page')),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Text(tr('نوع الصفحة', 'Page template'), style: const TextStyle(fontSize: 12.5)),
+            const SizedBox(height: 6),
+            Wrap(spacing: 6, runSpacing: 6, children: [
+              for (final e in [
+                (_PageTpl.blank, tr('بيضاء', 'Blank')),
+                (_PageTpl.ruled, tr('مسطّرة', 'Lined')),
+                (_PageTpl.grid, tr('مربعات', 'Grid')),
+                (_PageTpl.dotted, tr('منقّطة', 'Dotted')),
+                (_PageTpl.fromImage, tr('من صورة', 'From image')),
+              ])
+                ChoiceChip(
+                  label: Text(e.$2, style: const TextStyle(fontSize: 12)),
+                  selected: tpl == e.$1,
+                  onSelected: (_) => set(() => tpl = e.$1),
+                ),
+            ]),
+            if (tpl != _PageTpl.fromImage) ...[
+              const SizedBox(height: 12),
+              Text(tr('مقاس الصفحة', 'Page size'), style: const TextStyle(fontSize: 12.5)),
+              const SizedBox(height: 6),
+              Wrap(spacing: 6, runSpacing: 6, children: [
+                if (doc != null)
+                  ChoiceChip(label: Text(tr('نفس الحالي', 'Match current'), style: const TextStyle(fontSize: 12)), selected: sizeKey == 'match', onSelected: (_) => set(() => sizeKey = 'match')),
+                for (final sk in [('a4', 'A4'), ('letter', 'Letter'), ('a3', 'A3'), ('a5', 'A5')])
+                  ChoiceChip(label: Text(sk.$2, style: const TextStyle(fontSize: 12)), selected: sizeKey == sk.$1, onSelected: (_) => set(() => sizeKey = sk.$1)),
+              ]),
+              const SizedBox(height: 10),
+              Text(tr('الاتجاه', 'Orientation'), style: const TextStyle(fontSize: 12.5)),
+              const SizedBox(height: 6),
+              Row(children: [
+                Expanded(
+                  child: ChoiceChip(
+                    avatar: const Icon(Icons.crop_portrait, size: 17),
+                    label: Text(tr('طولي', 'Portrait')),
+                    selected: !landscape,
+                    onSelected: (_) => set(() => landscape = false),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: ChoiceChip(
+                    avatar: const Icon(Icons.crop_landscape, size: 17),
+                    label: Text(tr('عرضي', 'Landscape')),
+                    selected: landscape,
+                    onSelected: (_) => set(() => landscape = true),
+                  ),
+                ),
+              ]),
+              const SizedBox(height: 10),
+              Text(tr('لون الورقة', 'Paper color'), style: const TextStyle(fontSize: 12.5)),
+              const SizedBox(height: 6),
+              Wrap(spacing: 8, children: [
+                for (final col in [
+                  Colors.white,
+                  const Color(0xFFFDF8E4),
+                  const Color(0xFFFFF9C4),
+                  const Color(0xFFF1F3F4),
+                  const Color(0xFF1E242B),
+                ])
+                  GestureDetector(
+                    onTap: () => set(() => paperColor = col),
+                    child: Container(
+                      width: 30,
+                      height: 30,
+                      decoration: BoxDecoration(
+                        color: col,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: paperColor == col ? Colors.blue : Colors.grey,
+                          width: paperColor == col ? 3 : 1.2,
+                        ),
+                      ),
+                    ),
+                  ),
+              ]),
+              const SizedBox(height: 10),
+              Row(children: [
+                Text(tr('عدد الصفحات', 'Page count')),
+                const Spacer(),
+                IconButton(
+                  icon: const Icon(Icons.remove_circle_outline),
+                  onPressed: count > 1 ? () => set(() => count--) : null,
+                ),
+                Text('$count', style: const TextStyle(fontSize: 15)),
+                IconButton(
+                  icon: const Icon(Icons.add_circle_outline),
+                  onPressed: count < 20 ? () => set(() => count++) : null,
+                ),
+              ]),
+            ],
+            const SizedBox(height: 10),
+            Text(tr('مكان الإدراج', 'Insert position'), style: const TextStyle(fontSize: 12.5)),
+            const SizedBox(height: 6),
+            Wrap(spacing: 6, runSpacing: 6, children: [
+              for (final ip in [
+                ('after', tr('بعد الصفحة $currentPage', 'After p.$currentPage')),
+                ('before', tr('قبل الصفحة $currentPage', 'Before p.$currentPage')),
+                ('start', tr('في البداية', 'At start')),
+                ('end', tr('في النهاية', 'At end')),
+              ])
+                ChoiceChip(
+                  label: Text(ip.$2, style: const TextStyle(fontSize: 11.5)),
+                  selected: insertWhere == ip.$1,
+                  onSelected: (_) => set(() => insertWhere = ip.$1),
+                ),
+            ]),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dc, false), child: Text(t('cancel'))),
+          FilledButton.icon(
+            icon: const Icon(Icons.add),
+            label: Text(tr('إضافة', 'Add')),
+            onPressed: () => Navigator.pop(dc, true),
+          ),
+        ],
+      ),
+    ),
+  );
+  if (ok != true || !c.mounted) return null;
+
+  List<String>? pickedImgs;
+  if (tpl == _PageTpl.fromImage) {
+    pickedImgs = await Navigator.push<List<String>>(
+      c,
+      MaterialPageRoute(builder: (_) => const ImageGridPickerScreen(multi: true)),
+    );
+    if (pickedImgs == null || pickedImgs.isEmpty || !c.mounted) return null;
+  }
+
+  final dest = existingTarget ??
+      await preparePdfEditSession(c, path, 'pages', doc: doc, forcedViewOnly: forcedViewOnly);
+  if (dest == null || !c.mounted) return null;
+
+  final srcPath = dest.overwrite && File(dest.path).existsSync() ? dest.path : path;
+  final result = await busy<(String, int)>(c, (st) async {
+    st(tr('جاري إضافة الصفحات...', 'Adding pages...'));
+    final d = await openDoc(c, srcPath);
+    if (d == null) throw 'cannot open';
+    final extras = <PdfDocument>[];
+    try {
+      final total = d.pages.length;
+      final curIdx = (currentPage - 1).clamp(0, math.max(0, total - 1)).toInt();
+      final insertIdx = switch (insertWhere) {
+        'start' => 0,
+        'end' => total,
+        'before' => curIdx,
+        _ => (curIdx + 1).clamp(0, total).toInt(),
+      };
+
+      if (tpl == _PageTpl.fromImage && pickedImgs != null) {
+        for (var i = 0; i < pickedImgs.length; i++) {
+          st('${i + 1}/${pickedImgs.length}');
+          final raw = await File(pickedImgs[i]).readAsBytes();
+          final r = await compute(_encodePickedImgForPage, raw);
+          if (r == null) continue;
+          extras.add(await jpegPage(r.$1, r.$2, r.$3, 'addimg_${DateTime.now().microsecondsSinceEpoch}_$i'));
+        }
+      } else {
+        double pw, ph;
+        if (sizeKey == 'match' && total > 0) {
+          final mp = d.pages[curIdx];
+          pw = mp.width;
+          ph = mp.height;
+        } else {
+          final base = switch (sizeKey) {
+            'letter' => (612.0, 792.0),
+            'a3' => (842.0, 1191.0),
+            'a5' => (420.0, 595.0),
+            _ => (595.0, 842.0),
+          };
+          pw = base.$1;
+          ph = base.$2;
+        }
+        final isCurrentlyLand = pw > ph;
+        if (landscape != isCurrentlyLand) {
+          final tmp = pw;
+          pw = ph;
+          ph = tmp;
+        }
+        final scale = math.min(2.2, 1600 / math.max(pw, ph));
+        final pxW = (pw * scale).round().clamp(300, 2200).toInt();
+        final pxH = (ph * scale).round().clamp(300, 2200).toInt();
+        final rec = ui.PictureRecorder();
+        final cv = Canvas(rec);
+        cv.drawRect(Rect.fromLTWH(0, 0, pxW.toDouble(), pxH.toDouble()), Paint()..color = paperColor);
+        final isDark = paperColor.computeLuminance() < 0.3;
+        final lineCol = isDark ? Colors.white.withValues(alpha: 0.18) : Colors.blueGrey.withValues(alpha: 0.28);
+        final lp = Paint()..color = lineCol..strokeWidth = 1.6;
+        final step = pxW / 18.0;
+        if (tpl == _PageTpl.ruled) {
+          for (var y = step * 1.6; y < pxH - step * 0.8; y += step * 0.85) {
+            cv.drawLine(Offset(step * 0.7, y), Offset(pxW - step * 0.7, y), lp);
+          }
+          cv.drawLine(
+            Offset(pxW - step * 1.4, step * 0.6),
+            Offset(pxW - step * 1.4, pxH - step * 0.6),
+            Paint()..color = Colors.red.withValues(alpha: isDark ? 0.32 : 0.24)..strokeWidth = 1.8,
+          );
+        } else if (tpl == _PageTpl.grid) {
+          for (var x = step; x < pxW; x += step) {
+            cv.drawLine(Offset(x, 0), Offset(x, pxH.toDouble()), lp);
+          }
+          for (var y = step; y < pxH; y += step) {
+            cv.drawLine(Offset(0, y), Offset(pxW.toDouble(), y), lp);
+          }
+        } else if (tpl == _PageTpl.dotted) {
+          final dp = Paint()..color = lineCol.withValues(alpha: isDark ? 0.42 : 0.55);
+          for (var x = step; x < pxW; x += step) {
+            for (var y = step; y < pxH; y += step) {
+              cv.drawCircle(Offset(x, y), 2.3, dp);
+            }
+          }
+        }
+        final im = await rec.endRecording().toImage(pxW, pxH);
+        final bd = (await im.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+        final jpg = await compute(_encJpg, [bd.buffer.asUint8List(), pxW, pxH, 86, img.ChannelOrder.rgba]);
+        im.dispose();
+        for (var i = 0; i < count; i++) {
+          extras.add(await jpegPage(jpg, pw, ph, 'addpg_${DateTime.now().microsecondsSinceEpoch}_$i'));
+        }
+      }
+
+      if (extras.isEmpty) throw 'no pages created';
+      final mergedPages = [...d.pages];
+      mergedPages.insertAll(insertIdx, extras.map((x) => x.pages.first));
+      final out = await PdfDocument.createNew(sourceName: 'addpg_out_${DateTime.now().microsecondsSinceEpoch}.pdf');
+      out.pages = mergedPages;
+      final bytes = await out.encodePdf();
+      out.dispose();
+      final saved = await writePdfToTarget(bytes, dest);
+      return (saved, insertIdx + 1);
+    } finally {
+      for (final x in extras) {
+        x.dispose();
+      }
+      d.dispose();
+    }
+  });
+  if (result != null && c.mounted) {
+    notifyCmd(c, tr('تمت إضافة الصفحة بنجاح', 'Page(s) added'), icon: Icons.note_add);
+  }
+  return result;
+}
+
+(Uint8List, double, double)? _encodePickedImgForPage(Uint8List raw) {
+  var im = img.decodeImage(raw);
+  if (im == null) return null;
+  im = img.bakeOrientation(im).convert(numChannels: 3);
+  final k = 595.0 / im.width;
+  return (Uint8List.fromList(img.encodeJpg(im, quality: 86)), 595.0, im.height * k);
+}
+
 // ───────────────────────── Standalone PDF Tools Hub (Pick Tool → Pick File) ─────────────────────────
 
 class PdfToolsScreen extends StatelessWidget {
@@ -1011,6 +1291,32 @@ class PdfToolsScreen extends StatelessWidget {
                 c,
                 MaterialPageRoute(builder: (_) => PdfScreen(infoOf(l.first), startInEditMode: true)),
               );
+            }
+          },
+        ),
+        'add_img': (
+          ThumbKind.addImage,
+          tr('إضافة صورة على PDF', 'Add Image to PDF'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              Navigator.push(
+                c,
+                MaterialPageRoute(
+                  builder: (_) => PdfScreen(infoOf(l.first), startInEditMode: true, initialAction: 'add_img'),
+                ),
+              );
+            }
+          },
+        ),
+        'add_page': (
+          ThumbKind.addPage,
+          tr('إضافة صفحة جديدة لـ PDF', 'Add Page to PDF'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              final res = await addPageToPdfDialog(c, l.first);
+              if (res != null && c.mounted) savedSnack(c, res.$1);
             }
           },
         ),
@@ -1109,52 +1415,74 @@ class PdfToolsScreen extends StatelessWidget {
       isScrollControlled: true,
       builder: (b) => SafeArea(
         child: SizedBox(
-          height: MediaQuery.of(b).size.height * 0.72,
-          child: ValueListenableBuilder<List<String>>(
-            valueListenable: AppState.pdfHubOrder,
-            builder: (_, order, _) => Column(children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
-                child: Row(children: [
-                  Expanded(child: Text(tr('ترتيب أدوات PDF', 'Reorder PDF tools'), style: const TextStyle(fontSize: 17))),
-                  TextButton.icon(
-                    icon: const Icon(Icons.restore, size: 18),
-                    label: Text(tr('استعادة', 'Reset')),
-                    onPressed: AppState.resetPdfHubOrder,
-                  ),
-                  IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
-                ]),
-              ),
-              const Divider(height: 1),
-              Expanded(
-                child: ClipRect(
-                  child: ReorderableListView.builder(
-                    padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
-                    itemCount: order.length,
-                    onReorder: (oldIdx, newIdx) {
-                      final next = [...order];
-                      if (newIdx > oldIdx) newIdx--;
-                      final item = next.removeAt(oldIdx);
-                      next.insert(newIdx, item);
-                      AppState.setPdfHubOrder(next);
-                    },
-                    itemBuilder: (_, i) {
-                      final id = order[i];
-                      final e = map[id]!;
-                      return Card(
-                        key: ValueKey('hub_$id'),
-                        margin: const EdgeInsets.only(bottom: 6),
-                        child: ListTile(
-                          leading: ToolThumb(e.$1, size: 40),
-                          title: Text(e.$2),
-                          trailing: const Icon(Icons.drag_handle),
-                        ),
-                      );
-                    },
+          height: MediaQuery.of(b).size.height * 0.76,
+          child: ListenableBuilder(
+            listenable: Listenable.merge([AppState.pdfHubOrder, AppState.hiddenPdfHubTools]),
+            builder: (_, _) {
+              final order = AppState.pdfHubOrder.value;
+              final hidden = AppState.hiddenPdfHubTools.value;
+              return Column(children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                  child: Row(children: [
+                    Expanded(
+                      child: Text(
+                        tr('ترتيب وإظهار/إخفاء أدوات PDF', 'Reorder & hide PDF tools'),
+                        style: const TextStyle(fontSize: 16.5),
+                      ),
+                    ),
+                    TextButton.icon(
+                      icon: const Icon(Icons.restore, size: 18),
+                      label: Text(tr('إظهار الكل', 'Reset all')),
+                      onPressed: AppState.resetPdfHubOrder,
+                    ),
+                    IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
+                  ]),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: ClipRect(
+                    child: ReorderableListView.builder(
+                      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
+                      itemCount: order.length,
+                      onReorder: (oldIdx, newIdx) {
+                        final next = [...order];
+                        if (newIdx > oldIdx) newIdx--;
+                        final item = next.removeAt(oldIdx);
+                        next.insert(newIdx, item);
+                        AppState.setPdfHubOrder(next);
+                      },
+                      itemBuilder: (_, i) {
+                        final id = order[i];
+                        final e = map[id]!;
+                        final isVis = !hidden.contains(id);
+                        return Card(
+                          key: ValueKey('hub_$id'),
+                          margin: const EdgeInsets.only(bottom: 6),
+                          child: ListTile(
+                            leading: Opacity(
+                              opacity: isVis ? 1.0 : 0.35,
+                              child: ToolThumb(e.$1, size: 40),
+                            ),
+                            title: Text(
+                              e.$2,
+                              style: TextStyle(color: isVis ? null : Colors.grey),
+                            ),
+                            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                              Switch(
+                                value: isVis,
+                                onChanged: (_) => AppState.toggleHiddenPdfHubTool(id),
+                              ),
+                              const Icon(Icons.drag_handle),
+                            ]),
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ),
-              ),
-            ]),
+              ]);
+            },
           ),
         ),
       ),
@@ -1164,28 +1492,32 @@ class PdfToolsScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final map = _buildToolsMap();
+    final cols = adaptiveCols(MediaQuery.sizeOf(context).width, tileWidth: 185, min: 2, max: 4);
     return Scaffold(
       appBar: AppBar(
         title: Text(tr('أدوات PDF الشاملة', 'PDF Tools')),
         actions: [
-          IconButton(
-            tooltip: tr('ترتيب الأدوات', 'Reorder tools'),
-            icon: const Icon(Icons.swap_vert),
+          TextButton.icon(
+            icon: const Icon(Icons.tune),
+            label: Text(tr('ترتيب وإخفاء', 'Customize')),
             onPressed: () => _showReorderSheet(context, map),
           ),
         ],
       ),
-      body: ValueListenableBuilder<List<String>>(
-        valueListenable: AppState.pdfHubOrder,
-        builder: (_, order, _) => GridView.count(
-          crossAxisCount: 2,
-          padding: const EdgeInsets.all(12),
-          mainAxisSpacing: 10,
-          crossAxisSpacing: 10,
-          childAspectRatio: 1.05,
-          children: [
-            for (final id in order)
-              if (map.containsKey(id))
+      body: ListenableBuilder(
+        listenable: Listenable.merge([AppState.pdfHubOrder, AppState.hiddenPdfHubTools]),
+        builder: (_, _) {
+          final order = AppState.pdfHubOrder.value;
+          final hidden = AppState.hiddenPdfHubTools.value;
+          final vis = order.where((id) => map.containsKey(id) && !hidden.contains(id)).toList();
+          return GridView.count(
+            crossAxisCount: cols,
+            padding: const EdgeInsets.all(12),
+            mainAxisSpacing: 10,
+            crossAxisSpacing: 10,
+            childAspectRatio: 1.05,
+            children: [
+              for (final id in vis)
                 Card(
                   elevation: 2,
                   child: InkWell(
@@ -1196,13 +1528,22 @@ class PdfToolsScreen extends StatelessWidget {
                       child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
                         ToolThumb(map[id]!.$1, size: 58),
                         const SizedBox(height: 10),
-                        Text(map[id]!.$2, textAlign: TextAlign.center, style: const TextStyle(fontSize: 13.5)),
+                        Flexible(
+                          child: Text(
+                            map[id]!.$2,
+                            textAlign: TextAlign.center,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 13.5),
+                          ),
+                        ),
                       ]),
                     ),
                   ),
                 ),
-          ],
-        ),
+            ],
+          );
+        },
       ),
     );
   }

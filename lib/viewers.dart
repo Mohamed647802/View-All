@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:pdfrx/pdfrx.dart';
 import 'package:photo_view/photo_view.dart';
 import 'package:path/path.dart' as p;
@@ -21,12 +22,18 @@ void openFile(
   List<FInfo>? siblings,
   bool forceViewOnly = false,
   bool startInEditMode = false,
+  String? initialAction,
 }) {
   AppState.addRecent(f.path);
   Widget w;
   switch (f.type) {
     case FType.pdf:
-      w = PdfScreen(f, forceViewOnly: forceViewOnly, startInEditMode: startInEditMode);
+      w = PdfScreen(
+        f,
+        forceViewOnly: forceViewOnly,
+        startInEditMode: startInEditMode,
+        initialAction: initialAction,
+      );
     case FType.image:
       final imgs = (siblings ?? [f]).where((x) => x.type == FType.image).toList();
       w = ImageScreen(imgs, imgs.indexWhere((x) => x.path == f.path).clamp(0, 9999));
@@ -55,11 +62,18 @@ void shareFile(String path) =>
 class _PageAnnPainter extends CustomPainter {
   final List<AnnItem> items;
   final int? selectedId;
-  _PageAnnPainter(this.items, this.selectedId);
+  final VoidCallback? onAsyncAssetLoaded;
+  _PageAnnPainter(this.items, this.selectedId, {this.onAsyncAssetLoaded});
 
   @override
   void paint(Canvas canvas, Size size) {
-    paintAnnotations(canvas, size, items, selectedId: selectedId);
+    paintAnnotations(
+      canvas,
+      size,
+      items,
+      selectedId: selectedId,
+      onAsyncAssetLoaded: onAsyncAssetLoaded,
+    );
   }
 
   @override
@@ -70,10 +84,12 @@ class PdfScreen extends StatefulWidget {
   final FInfo f;
   final bool startInEditMode;
   final bool forceViewOnly;
+  final String? initialAction;
   const PdfScreen(
     this.f, {
     this.startInEditMode = false,
     this.forceViewOnly = false,
+    this.initialAction,
     super.key,
   });
 
@@ -95,6 +111,7 @@ class _PdfScreenState extends State<PdfScreen> {
   bool isViewOnly = false;
   bool _checkedViewOnly = false;
   bool _didAutoStartEdit = false;
+  bool _immersiveFullscreen = false;
 
   PdfDocument? _doc;
   bool night = false, searching = false, showTtsBar = false;
@@ -152,6 +169,12 @@ class _PdfScreenState extends State<PdfScreen> {
     ctrl.addListener(_onCtrlScroll);
   }
 
+  void _setFullscreen(bool v) {
+    if (_immersiveFullscreen == v) return;
+    setState(() => _immersiveFullscreen = v);
+    SystemChrome.setEnabledSystemUIMode(v ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge);
+  }
+
   void _onCtrlScroll() {
     if (!ctrl.isReady) return;
     final y = ctrl.value.y;
@@ -179,6 +202,7 @@ class _PdfScreenState extends State<PdfScreen> {
   @override
   void dispose() {
     _disposed = true;
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     ctrl.removeListener(_onCtrlScroll);
     _scrollBarTimer?.cancel();
     _scrollBarActive.dispose();
@@ -384,10 +408,14 @@ class _PdfScreenState extends State<PdfScreen> {
       isViewOnly = vo;
       _checkedViewOnly = true;
     });
-    if (widget.startInEditMode && !_didAutoStartEdit) {
+    if ((widget.startInEditMode || widget.initialAction == 'add_img') && !_didAutoStartEdit) {
       _didAutoStartEdit = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !editing) _toggleEditMode();
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted) return;
+        if (!editing) await _toggleEditMode();
+        if (mounted && widget.initialAction == 'add_img' && editing) {
+          await _handleAddImageTap();
+        }
       });
     }
   }
@@ -547,7 +575,7 @@ class _PdfScreenState extends State<PdfScreen> {
   }
 
   Future<void> _tool(String v) async {
-    if (const {'organize', 'watermark', 'numbers', 'split', 'compress', 'images', 'unlock', 'share'}.contains(v)) {
+    if (const {'organize', 'watermark', 'numbers', 'split', 'compress', 'images', 'unlock', 'share', 'add_page'}.contains(v)) {
       await _flushAutoSaveAndBump();
       if (!mounted) return;
     }
@@ -555,6 +583,14 @@ class _PdfScreenState extends State<PdfScreen> {
     switch (v) {
       case 'annotate':
         await _toggleEditMode();
+      case 'add_img':
+        if (!editing) {
+          await _toggleEditMode();
+          if (!mounted || !editing) return;
+        }
+        await _handleAddImageTap();
+      case 'add_page':
+        await _handleAddPageTap();
       case 'organize':
         final saved = await Navigator.push<String>(
           context,
@@ -609,6 +645,8 @@ class _PdfScreenState extends State<PdfScreen> {
     final marked = bookmarks.contains(page);
     final map = <String, (ThumbKind, String, String)>{
       'annotate': (ThumbKind.annotate, tr('كتابة وتعليق وتوقيع', 'Write & annotate'), tr('تعديل مباشر داخل صفحات الملف', 'Edit inline on pages')),
+      'add_img': (ThumbKind.addImage, tr('إضافة صورة على الصفحة', 'Add image on page'), tr('حجم وتدوير وشفافية وإطار وموضع', 'Size, rotate, opacity, border')),
+      'add_page': (ThumbKind.addPage, tr('إضافة صفحة جديدة', 'Add new page'), tr('بيضاء/مسطّرة/مربعات/منقّطة/صورة', 'Blank/lined/grid/dotted/image')),
       'organize': (ThumbKind.organize, tr('ترتيب وتدوير وحذف الصفحات', 'Organize pages'), tr('سحب، تدوير، تكرار، إضافة بيضاء/صور', 'Reorder, rotate, insert')),
       'extract': (ThumbKind.extractText, tr('استخراج ونسخ النص', 'Extract text'), tr('نسخ النص أو حفظه TXT', 'Copy or save as .txt')),
       'watermark': (ThumbKind.watermark, tr('علامة مائية', 'Watermark'), tr('ختم نص مائل أو أعلى/أسفل', 'Diagonal/header/footer stamp')),
@@ -627,62 +665,116 @@ class _PdfScreenState extends State<PdfScreen> {
       'tools': (ThumbKind.merge, tr('كل أدوات PDF الشاملة', 'All PDF Tools'), tr('فتح قسم الأدوات المستقل', 'Standalone tools hub')),
     };
 
+    var manageMode = false;
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      builder: (b) => SafeArea(
-        child: SizedBox(
-          height: MediaQuery.of(b).size.height * 0.78,
-          child: ValueListenableBuilder<List<String>>(
-            valueListenable: AppState.pdfMenuOrder,
-            builder: (_, order, _) => Column(children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
-                child: Row(children: [
-                  Expanded(child: Text(tr('أدوات وخيارات PDF', 'PDF tools & options'), style: const TextStyle(fontSize: 17))),
-                  TextButton.icon(
-                    icon: const Icon(Icons.restore, size: 18),
-                    label: Text(tr('استعادة', 'Reset')),
-                    onPressed: AppState.resetPdfMenuOrder,
-                  ),
-                  IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
-                ]),
-              ),
-              const Divider(height: 1),
-              Expanded(
-                child: ClipRect(
-                  child: ReorderableListView.builder(
-                    padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
-                    itemCount: order.length,
-                    onReorder: (oldIdx, newIdx) {
-                      final next = [...order];
-                      if (newIdx > oldIdx) newIdx--;
-                      final item = next.removeAt(oldIdx);
-                      next.insert(newIdx, item);
-                      AppState.setPdfMenuOrder(next);
-                    },
-                    itemBuilder: (_, i) {
-                      final id = order[i];
-                      final e = map[id]!;
-                      return Card(
-                        key: ValueKey('menu_$id'),
-                        margin: const EdgeInsets.only(bottom: 5),
-                        child: ListTile(
-                          leading: ToolThumb(e.$1, size: 44),
-                          title: Text(e.$2),
-                          subtitle: Text(e.$3, maxLines: 1, overflow: TextOverflow.ellipsis),
-                          trailing: const Icon(Icons.drag_handle),
-                          onTap: () {
-                            Navigator.pop(b);
-                            _tool(id);
-                          },
+      builder: (b) => StatefulBuilder(
+        builder: (sbCtx, setSheet) => SafeArea(
+          child: SizedBox(
+            height: MediaQuery.of(sbCtx).size.height * 0.80,
+            child: ListenableBuilder(
+              listenable: Listenable.merge([AppState.pdfMenuOrder, AppState.hiddenPdfMenuTools]),
+              builder: (_, _) {
+                final order = AppState.pdfMenuOrder.value;
+                final hidden = AppState.hiddenPdfMenuTools.value;
+                final shownIds = manageMode ? order : order.where((id) => !hidden.contains(id)).toList();
+                return Column(children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 12, 6, 8),
+                    child: Row(children: [
+                      Expanded(
+                        child: Text(
+                          manageMode ? tr('ترتيب وإظهار/إخفاء', 'Reorder & hide') : tr('أدوات وخيارات PDF', 'PDF tools & options'),
+                          style: const TextStyle(fontSize: 16.5),
                         ),
-                      );
-                    },
+                      ),
+                      FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          minimumSize: const Size(0, 34),
+                        ),
+                        icon: Icon(manageMode ? Icons.check : Icons.tune, size: 17),
+                        label: Text(manageMode ? tr('تم', 'Done') : tr('ترتيب وإخفاء', 'Order / Hide'),
+                            style: const TextStyle(fontSize: 12)),
+                        onPressed: () => setSheet(() => manageMode = !manageMode),
+                      ),
+                      IconButton(
+                        tooltip: tr('استعادة وإظهار الكل', 'Reset & show all'),
+                        icon: const Icon(Icons.restore),
+                        onPressed: AppState.resetPdfMenuOrder,
+                      ),
+                      IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
+                    ]),
                   ),
-                ),
-              ),
-            ]),
+                  if (manageMode)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                      child: Text(
+                        tr('اسحب لإعادة الترتيب أو استخدم المفتاح لإخفاء/إظهار أي أداة — يُحفظ تلقائياً.',
+                            'Drag to reorder and toggle switch to hide or show tools. Saved automatically.'),
+                        style: const TextStyle(fontSize: 11.5, color: Colors.grey),
+                      ),
+                    ),
+                  const Divider(height: 1),
+                  Expanded(
+                    child: ClipRect(
+                      child: ReorderableListView.builder(
+                        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
+                        itemCount: shownIds.length,
+                        onReorder: (oldIdx, newIdx) {
+                          if (manageMode) {
+                            final next = [...order];
+                            if (newIdx > oldIdx) newIdx--;
+                            final item = next.removeAt(oldIdx);
+                            next.insert(newIdx, item);
+                            AppState.setPdfMenuOrder(next);
+                          } else {
+                            final full = [...order];
+                            final movedId = shownIds[oldIdx];
+                            final oldFullIdx = full.indexOf(movedId);
+                            var targetIdx = newIdx >= shownIds.length ? full.length : full.indexOf(shownIds[newIdx]);
+                            full.removeAt(oldFullIdx);
+                            if (oldFullIdx < targetIdx) targetIdx--;
+                            full.insert(targetIdx.clamp(0, full.length).toInt(), movedId);
+                            AppState.setPdfMenuOrder(full);
+                          }
+                        },
+                        itemBuilder: (_, i) {
+                          final id = shownIds[i];
+                          final e = map[id]!;
+                          final isVis = !hidden.contains(id);
+                          return Card(
+                            key: ValueKey('menu_$id'),
+                            margin: const EdgeInsets.only(bottom: 5),
+                            child: ListTile(
+                              leading: Opacity(opacity: isVis ? 1.0 : 0.35, child: ToolThumb(e.$1, size: 44)),
+                              title: Text(e.$2, style: TextStyle(color: isVis ? null : Colors.grey)),
+                              subtitle: Text(e.$3, maxLines: 1, overflow: TextOverflow.ellipsis),
+                              trailing: manageMode
+                                  ? Row(mainAxisSize: MainAxisSize.min, children: [
+                                      Switch(
+                                        value: isVis,
+                                        onChanged: (_) => AppState.toggleHiddenPdfMenuTool(id),
+                                      ),
+                                      const Icon(Icons.drag_handle),
+                                    ])
+                                  : const Icon(Icons.drag_handle),
+                              onTap: manageMode
+                                  ? () => AppState.toggleHiddenPdfMenuTool(id)
+                                  : () {
+                                      Navigator.pop(b);
+                                      _tool(id);
+                                    },
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ]);
+              },
+            ),
           ),
         ),
       ),
@@ -711,8 +803,8 @@ class _PdfScreenState extends State<PdfScreen> {
                   return TabBarView(children: [
                     GridView.builder(
                       padding: const EdgeInsets.all(8),
-                      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: 3,
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: adaptiveCols(MediaQuery.sizeOf(c).width, tileWidth: 125, min: 3, max: 6),
                         childAspectRatio: .62,
                         crossAxisSpacing: 8,
                         mainAxisSpacing: 8,
@@ -807,7 +899,175 @@ class _PdfScreenState extends State<PdfScreen> {
   Offset _norm(Offset local, Size s) =>
       Offset((local.dx / s.width).clamp(0.0, 1.0), (local.dy / s.height).clamp(0.0, 1.0));
 
+  Future<void> _openExistingNote(int pageIdx, AnnItem item) async {
+    final updated = await showNoteEditorSheet(context, existing: item.note);
+    if (updated == null || !mounted) return;
+    _pushUndo();
+    item.note = updated;
+    item.color = updated.cardColor;
+    _repaint();
+    _scheduleAutoSave();
+  }
+
+  Future<void> _placeNoteAtCenter() async {
+    final created = await showNoteEditorSheet(context);
+    if (created == null || !mounted) return;
+    final pageIdx = (page - 1).clamp(0, math.max(0, (_doc?.pages.length ?? 1) - 1)).toInt();
+    _pushUndo();
+    final item = AnnItem(
+      id: nextAnnId(),
+      type: AnnType.note,
+      color: created.cardColor,
+      pos: const Offset(0.5, 0.5),
+      note: created,
+    );
+    setState(() {
+      _listOf(pageIdx).add(item);
+      selectedId = item.id;
+      selectedPageIdx = pageIdx;
+      tool = EditTool.select;
+    });
+    _repaint();
+    _scheduleAutoSave();
+  }
+
+  Future<void> _handleAddImageTap() async {
+    final created = await showAddImageSettingsDialog(context);
+    if (created == null || !mounted) return;
+    final pageIdx = (page - 1).clamp(0, math.max(0, (_doc?.pages.length ?? 1) - 1)).toInt();
+    _pushUndo();
+    setState(() {
+      _listOf(pageIdx).add(created);
+      selectedId = created.id;
+      selectedPageIdx = pageIdx;
+      tool = EditTool.select;
+    });
+    _repaint();
+    _scheduleAutoSave();
+  }
+
+  Future<void> _handleAddPageTap() async {
+    await _flushAutoSaveAndBump();
+    if (!mounted) return;
+    final path = _sessionCopyPath ?? curFile.path;
+    final target = (_sessionMode != null && !isViewOnly) ? await _resolveSessionTarget() : null;
+    if (!mounted) return;
+    final res = await addPageToPdfDialog(
+      context,
+      path,
+      doc: _doc,
+      currentPage: page,
+      forcedViewOnly: _curForcedViewOnly,
+      existingTarget: target,
+    );
+    if (res == null || !mounted) return;
+    _applySavedPath(res.$1);
+    final jumpPage = res.$2;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && ctrl.isReady) {
+        ctrl.goToPage(pageNumber: jumpPage);
+      }
+    });
+  }
+
+  Future<void> _editSelectedNoteOrImage() async {
+    final sel = _selectedItem;
+    final pi = selectedPageIdx;
+    if (sel == null || pi == null) return;
+    if (sel.type == AnnType.note) {
+      await _openExistingNote(pi, sel);
+    } else if (sel.type == AnnType.image) {
+      final edited = await showAddImageSettingsDialog(context, existing: sel);
+      if (edited != null && mounted) {
+        _pushUndo();
+        final list = _listOf(pi);
+        final idx = list.indexWhere((x) => x.id == sel.id);
+        if (idx >= 0) list[idx] = edited;
+        _repaint();
+        _scheduleAutoSave();
+      }
+    }
+  }
+
+  void _rotateSelectedImage() {
+    final sel = _selectedItem;
+    if (sel == null || sel.type != AnnType.image) return;
+    _pushUndo();
+    sel.quarterTurns = (sel.quarterTurns + 1) % 4;
+    _repaint();
+    _scheduleAutoSave();
+  }
+
+  void _showBarDockSheet() {
+    Widget dockRow(String title, BarDock current, ValueChanged<BarDock> onPick) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(title, style: const TextStyle(fontSize: 14)),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              for (final d in [
+                (BarDock.top, Icons.border_top_rounded, tr('أعلى', 'Top')),
+                (BarDock.bottom, Icons.border_bottom_rounded, tr('أسفل', 'Bottom')),
+                (BarDock.right, Icons.border_right_rounded, tr('اليمين', 'Right')),
+                (BarDock.left, Icons.border_left_rounded, tr('اليسار', 'Left')),
+              ])
+                ChoiceChip(
+                  avatar: Icon(d.$2, size: 18),
+                  label: Text(d.$3),
+                  selected: current == d.$1,
+                  onSelected: (_) => onPick(d.$1),
+                ),
+            ]),
+          ],
+        );
+
+    showModalBottomSheet(
+      context: context,
+      builder: (b) => SafeArea(
+        child: ListenableBuilder(
+          listenable: Listenable.merge([AppState.pdfBarDock, AppState.editBarDock]),
+          builder: (_, _) => Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Row(children: [
+                const Icon(Icons.open_with_rounded, color: Colors.blue),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(tr('تغيير مكان الأشرطة في PDF', 'PDF bar positions'), style: const TextStyle(fontSize: 16.5)),
+                ),
+                IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
+              ]),
+              const Divider(),
+              dockRow(
+                tr('مكان شريط التحكم الرئيسي (تعديل / تراجع / حفظ / أدوات)', 'Main action bar position'),
+                AppState.pdfBarDock.value,
+                (d) {
+                  AppState.setPdfBarDock(d);
+                  notifyCmd(b, tr('تم نقل شريط التحكم الرئيسي', 'Main bar moved'), icon: Icons.open_with_rounded);
+                },
+              ),
+              const SizedBox(height: 16),
+              dockRow(
+                tr('مكان شريط أدوات التعديل (قلم / نص / ملاحظة / ...)', 'Editing toolbar position'),
+                AppState.editBarDock.value,
+                (d) {
+                  AppState.setEditBarDock(d);
+                  notifyCmd(b, tr('تم نقل شريط أدوات التعديل', 'Editing bar moved'), icon: Icons.open_with_rounded);
+                },
+              ),
+              const SizedBox(height: 8),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _handlePageTap(int pageIdx, TapUpDetails d, Size s) async {
+    if (_immersiveFullscreen) {
+      _setFullscreen(false);
+      return;
+    }
     final n = _norm(d.localPosition, s);
     final list = _listOf(pageIdx);
     if (tool == EditTool.text) {
@@ -818,6 +1078,26 @@ class _PdfScreenState extends State<PdfScreen> {
         setState(() {
           _listOf(pageIdx).add(created);
           selectedId = created.id;
+          selectedPageIdx = pageIdx;
+          tool = EditTool.select;
+        });
+        _repaint();
+        _scheduleAutoSave();
+      }
+    } else if (tool == EditTool.note) {
+      final created = await showNoteEditorSheet(context);
+      if (created != null && mounted) {
+        _pushUndo();
+        final item = AnnItem(
+          id: nextAnnId(),
+          type: AnnType.note,
+          color: created.cardColor,
+          pos: n,
+          note: created,
+        );
+        setState(() {
+          _listOf(pageIdx).add(item);
+          selectedId = item.id;
           selectedPageIdx = pageIdx;
           tool = EditTool.select;
         });
@@ -848,6 +1128,14 @@ class _PdfScreenState extends State<PdfScreen> {
       _scheduleAutoSave();
     } else if (tool == EditTool.select) {
       final hit = hitTestAnnotation(list, n, s);
+      if (hit != null && hit.type == AnnType.note && selectedId == hit.id && selectedPageIdx == pageIdx) {
+        await _openExistingNote(pageIdx, hit);
+        return;
+      }
+      if (hit == null && selectedId == null && AppState.tapPdfFullscreen.value) {
+        _setFullscreen(true);
+        return;
+      }
       setState(() {
         selectedId = hit?.id;
         selectedPageIdx = hit == null ? null : pageIdx;
@@ -872,7 +1160,13 @@ class _PdfScreenState extends State<PdfScreen> {
       _multiTouchScrolling = true;
       return;
     }
-    if (tool == EditTool.pan || tool == EditTool.text || tool == EditTool.sign || tool == EditTool.stamp) {
+    if (tool == EditTool.pan ||
+        tool == EditTool.text ||
+        tool == EditTool.sign ||
+        tool == EditTool.stamp ||
+        tool == EditTool.note ||
+        tool == EditTool.addImg ||
+        tool == EditTool.addPage) {
       return;
     }
     final n = _norm(d.localFocalPoint, s);
@@ -998,7 +1292,11 @@ class _PdfScreenState extends State<PdfScreen> {
       final delta = n - _dragLastNorm!;
       _dragLastNorm = n;
       _didModifyInScale = true;
-      if (act.type == AnnType.text || act.type == AnnType.stamp || act.type == AnnType.sign) {
+      if (act.type == AnnType.text ||
+          act.type == AnnType.stamp ||
+          act.type == AnnType.sign ||
+          act.type == AnnType.image ||
+          act.type == AnnType.note) {
         act.pos = Offset((act.pos.dx + delta.dx).clamp(0.0, 1.0), (act.pos.dy + delta.dy).clamp(0.0, 1.0));
       } else {
         for (var i = 0; i < act.pts.length; i++) {
@@ -1168,120 +1466,362 @@ class _PdfScreenState extends State<PdfScreen> {
     );
   }
 
-  Widget _mainActionBar() {
+  Widget _mainActionBar({bool vertical = false, BarDock dock = BarDock.top}) {
     final cs = Theme.of(context).colorScheme;
     final canSave = _dirty || _hasUnflushedAutoSave || _autoSaveError;
+
+    if (vertical) {
+      Widget vBtn(IconData icon, String label, VoidCallback? onTap, {Color? bg, Color? fg}) => Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2.5, horizontal: 4),
+            child: Material(
+              color: bg ?? cs.surface,
+              borderRadius: BorderRadius.circular(12),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: onTap,
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 3),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: bg != null ? bg.withValues(alpha: 0.7) : cs.outlineVariant,
+                    ),
+                  ),
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    Icon(icon, size: 19, color: fg ?? (onTap == null ? Colors.grey : cs.onSurface)),
+                    const SizedBox(height: 1),
+                    Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 9.5, color: fg ?? (onTap == null ? Colors.grey : cs.onSurface)),
+                    ),
+                  ]),
+                ),
+              ),
+            ),
+          );
+
+      return Container(
+        width: 72,
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerLow,
+          border: Border(
+            right: dock == BarDock.left ? BorderSide(color: cs.outlineVariant) : BorderSide.none,
+            left: dock == BarDock.right ? BorderSide(color: cs.outlineVariant) : BorderSide.none,
+          ),
+        ),
+        child: SafeArea(
+          top: false,
+          bottom: false,
+          left: dock == BarDock.left,
+          right: dock == BarDock.right,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Column(children: [
+              vBtn(
+                editing ? Icons.check : Icons.edit,
+                editing ? tr('قراءة', 'Done') : tr('تعديل', 'Edit'),
+                _toggleEditMode,
+                bg: editing ? Colors.green.shade700 : Colors.blue,
+                fg: Colors.white,
+              ),
+              vBtn(Icons.undo, tr('تراجع', 'Undo'), _undoStack.isEmpty ? null : _undo),
+              vBtn(Icons.redo, tr('إعادة', 'Redo'), _redoStack.isEmpty ? null : _redo),
+              vBtn(
+                _autoSaveError ? Icons.error_outline : Icons.save,
+                tr('حفظ', 'Save'),
+                canSave ? _saveEdits : null,
+                bg: canSave ? Colors.orange.shade800 : null,
+                fg: canSave ? Colors.white : null,
+              ),
+              ValueListenableBuilder<bool>(
+                valueListenable: AppState.autoSavePdf,
+                builder: (_, autoOn, _) => vBtn(
+                  _autoSaveError
+                      ? Icons.sync_problem
+                      : autoOn
+                          ? Icons.cloud_done
+                          : Icons.cloud_off,
+                  autoOn ? tr('تلقائي ✓', 'Auto ✓') : tr('تلقائي', 'Auto'),
+                  () {
+                    final next = !autoOn;
+                    AppState.setAutoSavePdf(next);
+                    if (next && (_dirty || _hasUnflushedAutoSave)) _scheduleAutoSave();
+                  },
+                  fg: _autoSaveError
+                      ? Colors.red
+                      : autoOn
+                          ? Colors.green.shade700
+                          : Colors.grey,
+                ),
+              ),
+              vBtn(Icons.apps, tr('أدوات', 'Tools'), _showVisualToolsSheet),
+              vBtn(Icons.open_with_rounded, tr('مكان', 'Dock'), _showBarDockSheet, fg: cs.primary),
+            ]),
+          ),
+        ),
+      );
+    }
+
     return Container(
       width: double.infinity,
       decoration: BoxDecoration(
         color: cs.surfaceContainerLow,
-        border: Border(bottom: BorderSide(color: cs.outlineVariant)),
+        border: Border(
+          bottom: dock == BarDock.top ? BorderSide(color: cs.outlineVariant) : BorderSide.none,
+          top: dock == BarDock.bottom ? BorderSide(color: cs.outlineVariant) : BorderSide.none,
+        ),
       ),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-        child: Row(children: [
-          FilledButton.icon(
-            style: FilledButton.styleFrom(
-              backgroundColor: editing ? Colors.green.shade700 : Colors.blue,
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              minimumSize: const Size(0, 36),
-            ),
-            icon: Icon(editing ? Icons.check : Icons.edit, size: 18),
-            label: Text(editing ? tr('قراءة', 'Done') : tr('تعديل', 'Edit')),
-            onPressed: _toggleEditMode,
-          ),
-          const SizedBox(width: 6),
-          OutlinedButton.icon(
-            style: OutlinedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              minimumSize: const Size(0, 36),
-            ),
-            icon: const Icon(Icons.undo, size: 18),
-            label: Text(tr('تراجع', 'Undo')),
-            onPressed: _undoStack.isEmpty ? null : _undo,
-          ),
-          const SizedBox(width: 6),
-          OutlinedButton.icon(
-            style: OutlinedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              minimumSize: const Size(0, 36),
-            ),
-            icon: const Icon(Icons.redo, size: 18),
-            label: Text(tr('إعادة', 'Redo')),
-            onPressed: _redoStack.isEmpty ? null : _redo,
-          ),
-          const SizedBox(width: 6),
-          FilledButton.icon(
-            style: FilledButton.styleFrom(
-              backgroundColor: canSave ? Colors.orange.shade800 : null,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              minimumSize: const Size(0, 36),
-            ),
-            icon: Icon(_autoSaveError ? Icons.error_outline : Icons.save, size: 18),
-            label: Text(tr('حفظ', 'Save')),
-            onPressed: canSave ? _saveEdits : null,
-          ),
-          const SizedBox(width: 6),
-          ValueListenableBuilder<bool>(
-            valueListenable: AppState.autoSavePdf,
-            builder: (_, autoOn, _) => FilterChip(
-              visualDensity: VisualDensity.compact,
-              selected: autoOn,
-              showCheckmark: false,
-              avatar: _autoSaving
-                  ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
-                  : Icon(
-                      _autoSaveError
-                          ? Icons.sync_problem
-                          : autoOn
-                              ? Icons.cloud_done
-                              : Icons.cloud_off,
-                      size: 16,
-                      color: _autoSaveError
-                          ? Colors.red
-                          : autoOn
-                              ? Colors.green.shade700
-                              : Colors.grey,
-                    ),
-              label: Text(
-                _autoSaving
-                    ? tr('حفظ...', 'Saving...')
-                    : autoOn
-                        ? tr('حفظ تلقائي ✓', 'Auto-save ✓')
-                        : tr('حفظ تلقائي', 'Auto-save'),
-                style: const TextStyle(fontSize: 11.5),
+      child: SafeArea(
+        top: false,
+        bottom: dock == BarDock.bottom && !editing && !showTtsBar,
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          child: Row(children: [
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: editing ? Colors.green.shade700 : Colors.blue,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                minimumSize: const Size(0, 36),
               ),
-              onSelected: (v) {
-                AppState.setAutoSavePdf(v);
-                if (v && (_dirty || _hasUnflushedAutoSave)) {
-                  _scheduleAutoSave();
-                }
-                notifyCmd(
-                  context,
-                  v
-                      ? tr('تم تفعيل الحفظ التلقائي بعد كل تعديل', 'Auto-save enabled')
-                      : tr('تم إيقاف الحفظ التلقائي (الحفظ اليدوي)', 'Auto-save turned off'),
-                  icon: v ? Icons.cloud_done : Icons.cloud_off,
-                );
-              },
+              icon: Icon(editing ? Icons.check : Icons.edit, size: 18),
+              label: Text(editing ? tr('قراءة', 'Done') : tr('تعديل', 'Edit')),
+              onPressed: _toggleEditMode,
             ),
-          ),
-          const SizedBox(width: 6),
-          FilledButton.tonalIcon(
-            style: FilledButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              minimumSize: const Size(0, 36),
+            const SizedBox(width: 6),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                minimumSize: const Size(0, 36),
+              ),
+              icon: const Icon(Icons.undo, size: 18),
+              label: Text(tr('تراجع', 'Undo')),
+              onPressed: _undoStack.isEmpty ? null : _undo,
             ),
-            icon: const Icon(Icons.apps, size: 18),
-            label: Text(tr('أدوات', 'Tools')),
-            onPressed: _showVisualToolsSheet,
-          ),
-        ]),
+            const SizedBox(width: 6),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                minimumSize: const Size(0, 36),
+              ),
+              icon: const Icon(Icons.redo, size: 18),
+              label: Text(tr('إعادة', 'Redo')),
+              onPressed: _redoStack.isEmpty ? null : _redo,
+            ),
+            const SizedBox(width: 6),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: canSave ? Colors.orange.shade800 : null,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                minimumSize: const Size(0, 36),
+              ),
+              icon: Icon(_autoSaveError ? Icons.error_outline : Icons.save, size: 18),
+              label: Text(tr('حفظ', 'Save')),
+              onPressed: canSave ? _saveEdits : null,
+            ),
+            const SizedBox(width: 6),
+            ValueListenableBuilder<bool>(
+              valueListenable: AppState.autoSavePdf,
+              builder: (_, autoOn, _) => FilterChip(
+                visualDensity: VisualDensity.compact,
+                selected: autoOn,
+                showCheckmark: false,
+                avatar: _autoSaving
+                    ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                    : Icon(
+                        _autoSaveError
+                            ? Icons.sync_problem
+                            : autoOn
+                                ? Icons.cloud_done
+                                : Icons.cloud_off,
+                        size: 16,
+                        color: _autoSaveError
+                            ? Colors.red
+                            : autoOn
+                                ? Colors.green.shade700
+                                : Colors.grey,
+                      ),
+                label: Text(
+                  _autoSaving
+                      ? tr('حفظ...', 'Saving...')
+                      : autoOn
+                          ? tr('حفظ تلقائي ✓', 'Auto-save ✓')
+                          : tr('حفظ تلقائي', 'Auto-save'),
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+                onSelected: (v) {
+                  AppState.setAutoSavePdf(v);
+                  if (v && (_dirty || _hasUnflushedAutoSave)) {
+                    _scheduleAutoSave();
+                  }
+                  notifyCmd(
+                    context,
+                    v
+                        ? tr('تم تفعيل الحفظ التلقائي بعد كل تعديل', 'Auto-save enabled')
+                        : tr('تم إيقاف الحفظ التلقائي (الحفظ اليدوي)', 'Auto-save turned off'),
+                    icon: v ? Icons.cloud_done : Icons.cloud_off,
+                  );
+                },
+              ),
+            ),
+            const SizedBox(width: 6),
+            FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                minimumSize: const Size(0, 36),
+              ),
+              icon: const Icon(Icons.apps, size: 18),
+              label: Text(tr('أدوات', 'Tools')),
+              onPressed: _showVisualToolsSheet,
+            ),
+            const SizedBox(width: 4),
+            IconButton(
+              tooltip: tr('تغيير مكان الشريط (فوق / تحت / يمين / يسار)', 'Move bar position'),
+              icon: Icon(Icons.open_with_rounded, size: 20, color: cs.primary),
+              onPressed: _showBarDockSheet,
+            ),
+          ]),
+        ),
       ),
     );
   }
+
+  InlineEditBottomPanel _buildEditPanel(BarDock dock, bool curPageHasEdits) => InlineEditBottomPanel(
+        tool: tool,
+        shapeKind: shapeKind,
+        shapeFilled: shapeFilled,
+        highlightStraight: highlightStraight,
+        color: color,
+        highlightColor: highlightColor,
+        whiteoutColor: whiteoutColor,
+        strokeW: strokeW,
+        highlightW: highlightW,
+        opacity: opacity,
+        selectedItem: _selectedItem,
+        curPageHasEdits: curPageHasEdits,
+        dock: dock,
+        onSelectTool: (tl) => setState(() {
+          tool = tl;
+          if (tl != EditTool.select) {
+            selectedId = null;
+            selectedPageIdx = null;
+          }
+          _repaint();
+        }),
+        onShapeKind: (sk) => setState(() => shapeKind = sk),
+        onShapeFilled: (v) => setState(() => shapeFilled = v),
+        onHighlightStraight: (v) => setState(() => highlightStraight = v),
+        onColor: (c) => setState(() => color = c),
+        onHighlightColor: (c) => setState(() => highlightColor = c),
+        onWhiteoutColor: (c) => setState(() => whiteoutColor = c),
+        onStrokeW: (v) => setState(() => strokeW = v),
+        onHighlightW: (v) => setState(() => highlightW = v),
+        onOpacity: (v) => setState(() => opacity = v),
+        onSignTap: _onSignBtnTap,
+        onNewSignature: _onNewSignature,
+        onSigColor: (c) => setState(() => lastSigColor = c),
+        onStampTap: _onStampBtnTap,
+        onStampPreset: _placeStamp,
+        onCustomStamp: _onCustomStamp,
+        onAddImageTap: _handleAddImageTap,
+        onAddPageTap: _handleAddPageTap,
+        onPlaceNoteCenter: _placeNoteAtCenter,
+        onEditSelectedNoteOrImage: _editSelectedNoteOrImage,
+        onRotateSelectedImage: _rotateSelectedImage,
+        onChangeDock: _showBarDockSheet,
+        onClearPage: _onClearCurPage,
+        onEditSelectedText: () async {
+          final sel = _selectedItem;
+          final pi = selectedPageIdx;
+          if (sel == null || pi == null) return;
+          final edited = await showTextAnnotationDialog(context, existing: sel);
+          if (edited != null && mounted) {
+            _pushUndo();
+            final list = _listOf(pi);
+            final idx = list.indexWhere((x) => x.id == sel.id);
+            if (idx >= 0) list[idx] = edited;
+            _repaint();
+            _scheduleAutoSave();
+          }
+        },
+        onFontSelected: (fam) {
+          final sel = _selectedItem;
+          if (sel == null) return;
+          _pushUndo();
+          sel.fontFamily = fam;
+          _repaint();
+          _scheduleAutoSave();
+        },
+        onScaleSelected: (delta) {
+          final sel = _selectedItem;
+          if (sel == null) return;
+          _pushUndo();
+          sel.scale = (sel.scale + delta).clamp(0.4, 3.0);
+          _repaint();
+          _scheduleAutoSave();
+        },
+        onColorSelected: (c) {
+          final sel = _selectedItem;
+          if (sel == null) return;
+          _pushUndo();
+          sel.color = c;
+          _repaint();
+          _scheduleAutoSave();
+        },
+        onDuplicateSelected: () {
+          final sel = _selectedItem;
+          final pi = selectedPageIdx;
+          if (sel == null || pi == null) return;
+          _pushUndo();
+          final dup = AnnItem(
+            id: nextAnnId(),
+            type: sel.type,
+            pts: sel.pts.map((q) => Offset((q.dx + 0.03).clamp(0, 1), (q.dy + 0.03).clamp(0, 1))).toList(),
+            color: sel.color,
+            bgColor: sel.bgColor,
+            strokeW: sel.strokeW,
+            opacity: sel.opacity,
+            text: sel.text,
+            fontFamily: sel.fontFamily,
+            fontSize: sel.fontSize,
+            bold: sel.bold,
+            italic: sel.italic,
+            underline: sel.underline,
+            filled: sel.filled,
+            align: sel.align,
+            pos: Offset((sel.pos.dx + 0.04).clamp(0, 1), (sel.pos.dy + 0.04).clamp(0, 1)),
+            scale: sel.scale,
+            sig: sel.sig?.map((st) => List<Offset>.from(st)).toList(),
+            imagePath: sel.imagePath,
+            imgAspect: sel.imgAspect,
+            quarterTurns: sel.quarterTurns,
+            borderRadius: sel.borderRadius,
+            hasBorder: sel.hasBorder,
+            note: sel.note?.clone(),
+          );
+          _listOf(pi).add(dup);
+          setState(() => selectedId = dup.id);
+          _repaint();
+          _scheduleAutoSave();
+        },
+        onDeleteSelected: () {
+          final sel = _selectedItem;
+          final pi = selectedPageIdx;
+          if (sel == null || pi == null) return;
+          _pushUndo();
+          _listOf(pi).removeWhere((x) => x.id == sel.id);
+          setState(() {
+            selectedId = null;
+            selectedPageIdx = null;
+          });
+          _repaint();
+          _scheduleAutoSave();
+        },
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -1289,379 +1829,337 @@ class _PdfScreenState extends State<PdfScreen> {
     final curPageHasEdits = (pagesItems[(page - 1).clamp(0, 99999)]?.isNotEmpty ?? false);
     final needFlushOnPop = _autoSaving || _hasUnflushedAutoSave || _autoSavedOnce || (_dirty && AppState.autoSavePdf.value);
     final needPromptOnPop = _dirty && !AppState.autoSavePdf.value;
-    return PopScope(
-      canPop: !needFlushOnPop && !needPromptOnPop,
-      onPopInvokedWithResult: (didPop, _) async {
-        if (didPop) return;
-        if (AppState.autoSavePdf.value || !needPromptOnPop) {
-          await _flushAutoSaveAndBump();
-          if (context.mounted) Navigator.pop(context);
-          return;
-        }
-        final leave = await confirmCmd(
-          context,
-          title: tr('تعديلات غير محفوظة', 'Unsaved edits'),
-          desc: tr('لديك تعديلات لم تُحفظ بعد. هل تريد الخروج بدون حفظ؟', 'Leave without saving?'),
-          icon: Icons.warning_amber_rounded,
-          force: true,
-          danger: true,
-          confirmLabel: tr('خروج', 'Leave'),
-        );
-        if (leave && context.mounted) {
-          if (_autoSavedOnce) {
-            AppState.bumpFileRev(_sessionCopyPath ?? curFile.path);
-            loadIndex();
-          }
-          if (context.mounted) Navigator.pop(context);
-        }
-      },
-      child: Scaffold(
-        appBar: AppBar(
-          title: searching
-              ? TextField(
-                  controller: qc,
-                  autofocus: true,
-                  decoration: InputDecoration(hintText: t('search'), border: InputBorder.none),
-                  onSubmitted: (v) => v.isEmpty ? searcher.resetTextSearch() : searcher.startTextSearch(v),
-                )
-              : Row(children: [
-                  Expanded(
-                    child: Text(
-                      '${curFile.name}  ($page${total != null ? '/$total' : ''})',
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (_checkedViewOnly && isViewOnly)
-                    Container(
-                      margin: const EdgeInsets.symmetric(horizontal: 4),
-                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: Colors.amber.shade800,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        tr('للعرض فقط', 'View only'),
-                        style: const TextStyle(color: Colors.white, fontSize: 10.5),
-                      ),
-                    ),
-                ]),
-          leading: searching
-              ? IconButton(
-                  icon: const Icon(Icons.arrow_back),
-                  onPressed: () {
-                    searcher.resetTextSearch();
-                    setState(() => searching = false);
-                  },
-                )
-              : null,
-          actions: searching
-              ? [
-                  if (searcher.matches.isNotEmpty)
-                    Center(child: Text('${(searcher.currentIndex ?? -1) + 1}/${searcher.matches.length}')),
-                  IconButton(icon: const Icon(Icons.keyboard_arrow_up), onPressed: () => searcher.goToPrevMatch()),
-                  IconButton(icon: const Icon(Icons.keyboard_arrow_down), onPressed: () => searcher.goToNextMatch()),
-                ]
-              : [
-                  IconButton(tooltip: t('search'), icon: const Icon(Icons.search), onPressed: () => setState(() => searching = true)),
-                  IconButton(
-                    tooltip: tr('الصفحات والفهرس', 'Thumbnails & outline'),
-                    icon: const Icon(Icons.view_sidebar),
-                    onPressed: _panel,
-                  ),
-                  IconButton(
-                    tooltip: tr('قراءة صوتية', 'Read aloud'),
-                    icon: Icon(showTtsBar ? Icons.stop_circle : Icons.record_voice_over),
-                    onPressed: _toggleTts,
-                  ),
-                ],
-        ),
-        body: Column(children: [
-          _mainActionBar(),
-          Expanded(
-            child: ValueListenableBuilder<int>(
-              valueListenable: AppState.fileRev,
-              builder: (_, _, _) {
-                final rev = AppState.revOf(curFile.path);
-                Widget viewer = PdfViewer(
-                  _docRef(),
-                  key: ValueKey('${curFile.path}:$rev'),
-                  controller: ctrl,
-                  initialPageNumber: page.clamp(1, 99999),
-                  params: PdfViewerParams(
-                    pagePaintCallbacks: [searcher.pageTextMatchPaintCallback],
-                    onDocumentChanged: (d) {
-                      _doc = d;
-                      if (d != null) _detectViewOnly(d);
-                    },
-                    onPageChanged: (n) {
-                      if (n != null) {
-                        page = n;
-                        AppState.saveLastPage(curFile.path, n);
-                        if (mounted) setState(() {});
-                      }
-                    },
-                    viewerOverlayBuilder: (context, size, handleLinkTap) {
-                      final totalPages = _doc?.pages.length ?? 0;
-                      Widget fadeWrap(Widget child) => ListenableBuilder(
-                            listenable: Listenable.merge([_scrollBarActive, AppState.scrollbarAlways]),
-                            builder: (_, _) {
-                              final show = AppState.scrollbarAlways.value || _scrollBarActive.value;
-                              return IgnorePointer(
-                                ignoring: !show,
-                                child: AnimatedOpacity(
-                                  opacity: show ? 1.0 : 0.0,
-                                  duration: const Duration(milliseconds: 220),
-                                  child: child,
-                                ),
-                              );
-                            },
-                          );
-                      return [
-                        if (totalPages > 1)
-                          Positioned(
-                            right: 12,
-                            top: totalPages > 2 ? 36 : 12,
-                            bottom: totalPages > 2 ? 36 : 12,
-                            width: 3,
-                            child: fadeWrap(
+    return ListenableBuilder(
+      listenable: Listenable.merge([AppState.pdfBarDock, AppState.editBarDock]),
+      builder: (_, _) {
+        final pdfDock = AppState.pdfBarDock.value;
+        final editDock = AppState.editBarDock.value;
+        final editPanel = editing ? _buildEditPanel(editDock, curPageHasEdits) : null;
+        final sideContext = editing && editPanel != null && (editDock == BarDock.left || editDock == BarDock.right);
+
+        return PopScope(
+          canPop: !needFlushOnPop && !needPromptOnPop,
+          onPopInvokedWithResult: (didPop, _) async {
+            if (didPop) return;
+            if (AppState.autoSavePdf.value || !needPromptOnPop) {
+              await _flushAutoSaveAndBump();
+              if (context.mounted) Navigator.pop(context);
+              return;
+            }
+            final leave = await confirmCmd(
+              context,
+              title: tr('تعديلات غير محفوظة', 'Unsaved edits'),
+              desc: tr('لديك تعديلات لم تُحفظ بعد. هل تريد الخروج بدون حفظ؟', 'Leave without saving?'),
+              icon: Icons.warning_amber_rounded,
+              force: true,
+              danger: true,
+              confirmLabel: tr('خروج', 'Leave'),
+            );
+            if (leave && context.mounted) {
+              if (_autoSavedOnce) {
+                AppState.bumpFileRev(_sessionCopyPath ?? curFile.path);
+                loadIndex();
+              }
+              if (context.mounted) Navigator.pop(context);
+            }
+          },
+          child: Scaffold(
+            appBar: _immersiveFullscreen
+                ? null
+                : AppBar(
+                    title: searching
+                        ? TextField(
+                            controller: qc,
+                            autofocus: true,
+                            decoration: InputDecoration(hintText: t('search'), border: InputBorder.none),
+                            onSubmitted: (v) => v.isEmpty ? searcher.resetTextSearch() : searcher.startTextSearch(v),
+                          )
+                        : Row(children: [
+                            Expanded(
+                              child: Text(
+                                '${curFile.name}  ($page${total != null ? '/$total' : ''})',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            if (_checkedViewOnly && isViewOnly)
                               Container(
+                                margin: const EdgeInsets.symmetric(horizontal: 4),
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                                 decoration: BoxDecoration(
-                                  color: Colors.grey.withValues(alpha: 0.25),
-                                  borderRadius: BorderRadius.circular(2),
+                                  color: Colors.amber.shade800,
+                                  borderRadius: BorderRadius.circular(8),
                                 ),
-                              ),
-                            ),
-                          ),
-                        if (totalPages > 2)
-                          Positioned(
-                            right: 4,
-                            top: 4,
-                            child: fadeWrap(
-                              Material(
-                                color: Colors.black.withValues(alpha: 0.5),
-                                shape: const CircleBorder(),
-                                child: InkWell(
-                                  customBorder: const CircleBorder(),
-                                  onTap: () {
-                                    _pingScrollbar();
-                                    ctrl.goToPage(pageNumber: 1);
-                                  },
-                                  child: const Padding(
-                                    padding: EdgeInsets.all(5),
-                                    child: Icon(Icons.keyboard_arrow_up, color: Colors.white, size: 18),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        if (totalPages > 2)
-                          Positioned(
-                            right: 4,
-                            bottom: 4,
-                            child: fadeWrap(
-                              Material(
-                                color: Colors.black.withValues(alpha: 0.5),
-                                shape: const CircleBorder(),
-                                child: InkWell(
-                                  customBorder: const CircleBorder(),
-                                  onTap: () {
-                                    _pingScrollbar();
-                                    ctrl.goToPage(pageNumber: totalPages);
-                                  },
-                                  child: const Padding(
-                                    padding: EdgeInsets.all(5),
-                                    child: Icon(Icons.keyboard_arrow_down, color: Colors.white, size: 18),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        if (totalPages > 1)
-                          PdfViewerScrollThumb(
-                            controller: ctrl,
-                            orientation: ScrollbarOrientation.right,
-                            margin: 3,
-                            thumbSize: const Size(48, 30),
-                            thumbBuilder: (ctx, sz, pageNum, _) => fadeWrap(
-                              Container(
-                                decoration: BoxDecoration(
-                                  color: Colors.blue.withValues(alpha: 0.88),
-                                  borderRadius: BorderRadius.circular(15),
-                                  boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.28), blurRadius: 4)],
-                                ),
-                                alignment: Alignment.center,
                                 child: Text(
-                                  '${pageNum ?? page}/$totalPages',
+                                  tr('للعرض فقط', 'View only'),
                                   style: const TextStyle(color: Colors.white, fontSize: 10.5),
                                 ),
                               ),
+                          ]),
+                    leading: searching
+                        ? IconButton(
+                            icon: const Icon(Icons.arrow_back),
+                            onPressed: () {
+                              searcher.resetTextSearch();
+                              setState(() => searching = false);
+                            },
+                          )
+                        : null,
+                    actions: searching
+                        ? [
+                            if (searcher.matches.isNotEmpty)
+                              Center(child: Text('${(searcher.currentIndex ?? -1) + 1}/${searcher.matches.length}')),
+                            IconButton(icon: const Icon(Icons.keyboard_arrow_up), onPressed: () => searcher.goToPrevMatch()),
+                            IconButton(icon: const Icon(Icons.keyboard_arrow_down), onPressed: () => searcher.goToNextMatch()),
+                          ]
+                        : [
+                            IconButton(tooltip: t('search'), icon: const Icon(Icons.search), onPressed: () => setState(() => searching = true)),
+                            IconButton(
+                              tooltip: tr('الصفحات والفهرس', 'Thumbnails & outline'),
+                              icon: const Icon(Icons.view_sidebar),
+                              onPressed: _panel,
+                            ),
+                            IconButton(
+                              tooltip: tr('قراءة صوتية', 'Read aloud'),
+                              icon: Icon(showTtsBar ? Icons.stop_circle : Icons.record_voice_over),
+                              onPressed: _toggleTts,
+                            ),
+                          ],
+                  ),
+            body: Column(children: [
+              if (!_immersiveFullscreen && pdfDock == BarDock.top) _mainActionBar(dock: BarDock.top),
+              if (!_immersiveFullscreen && editPanel != null && editDock == BarDock.top) editPanel,
+              Expanded(
+                child: Row(
+                  textDirection: TextDirection.ltr,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (!_immersiveFullscreen && pdfDock == BarDock.left)
+                      _mainActionBar(vertical: true, dock: BarDock.left),
+                    if (!_immersiveFullscreen && editPanel != null && editDock == BarDock.left) editPanel,
+                    Expanded(
+                      child: Column(children: [
+                        Expanded(
+                          child: ValueListenableBuilder<int>(
+                            valueListenable: AppState.fileRev,
+                            builder: (_, _, _) {
+                              final rev = AppState.revOf(curFile.path);
+                              Widget viewer = PdfViewer(
+                                _docRef(),
+                                key: ValueKey('${curFile.path}:$rev'),
+                                controller: ctrl,
+                                initialPageNumber: page.clamp(1, 99999),
+                                params: PdfViewerParams(
+                                  pagePaintCallbacks: [searcher.pageTextMatchPaintCallback],
+                                  onGeneralTap: (ctx, controller, details) {
+                                    if (details.type != PdfViewerGeneralTapType.tap) return false;
+                                    if (details.tapOn == PdfViewerPart.selectedText) return false;
+                                    if (_immersiveFullscreen) {
+                                      _setFullscreen(false);
+                                      return true;
+                                    }
+                                    if (controller.isReady) {
+                                      final rects = controller.layout.pageLayouts;
+                                      final dp = details.documentPosition;
+                                      for (var i = 0; i < rects.length; i++) {
+                                        final r = rects[i];
+                                        if (r.contains(dp)) {
+                                          final norm = Offset(
+                                            ((dp.dx - r.left) / r.width).clamp(0.0, 1.0),
+                                            ((dp.dy - r.top) / r.height).clamp(0.0, 1.0),
+                                          );
+                                          final hit = hitTestAnnotation(pagesItems[i] ?? const [], norm, r.size);
+                                          if (hit != null && hit.type == AnnType.note) {
+                                            _openExistingNote(i, hit);
+                                            return true;
+                                          }
+                                          break;
+                                        }
+                                      }
+                                    }
+                                    if (AppState.tapPdfFullscreen.value && (!editing || tool == EditTool.pan)) {
+                                      _setFullscreen(true);
+                                    }
+                                    return false;
+                                  },
+                                  onDocumentChanged: (d) {
+                                    _doc = d;
+                                    if (d != null) _detectViewOnly(d);
+                                  },
+                                  onPageChanged: (n) {
+                                    if (n != null) {
+                                      page = n;
+                                      AppState.saveLastPage(curFile.path, n);
+                                      if (mounted) setState(() {});
+                                    }
+                                  },
+                                  viewerOverlayBuilder: (context, size, handleLinkTap) {
+                                    final totalPages = _doc?.pages.length ?? 0;
+                                    Widget fadeWrap(Widget child) => ListenableBuilder(
+                                          listenable: Listenable.merge([_scrollBarActive, AppState.scrollbarAlways]),
+                                          builder: (_, _) {
+                                            final show = AppState.scrollbarAlways.value || _scrollBarActive.value;
+                                            return IgnorePointer(
+                                              ignoring: !show,
+                                              child: AnimatedOpacity(
+                                                opacity: show ? 1.0 : 0.0,
+                                                duration: const Duration(milliseconds: 220),
+                                                child: child,
+                                              ),
+                                            );
+                                          },
+                                        );
+                                    return [
+                                      if (totalPages > 1)
+                                        Positioned(
+                                          right: 12,
+                                          top: totalPages > 2 ? 36 : 12,
+                                          bottom: totalPages > 2 ? 36 : 12,
+                                          width: 3,
+                                          child: fadeWrap(
+                                            Container(
+                                              decoration: BoxDecoration(
+                                                color: Colors.grey.withValues(alpha: 0.25),
+                                                borderRadius: BorderRadius.circular(2),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      if (totalPages > 2)
+                                        Positioned(
+                                          right: 4,
+                                          top: 4,
+                                          child: fadeWrap(
+                                            Material(
+                                              color: Colors.black.withValues(alpha: 0.5),
+                                              shape: const CircleBorder(),
+                                              child: InkWell(
+                                                customBorder: const CircleBorder(),
+                                                onTap: () {
+                                                  _pingScrollbar();
+                                                  ctrl.goToPage(pageNumber: 1);
+                                                },
+                                                child: const Padding(
+                                                  padding: EdgeInsets.all(5),
+                                                  child: Icon(Icons.keyboard_arrow_up, color: Colors.white, size: 18),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      if (totalPages > 2)
+                                        Positioned(
+                                          right: 4,
+                                          bottom: 4,
+                                          child: fadeWrap(
+                                            Material(
+                                              color: Colors.black.withValues(alpha: 0.5),
+                                              shape: const CircleBorder(),
+                                              child: InkWell(
+                                                customBorder: const CircleBorder(),
+                                                onTap: () {
+                                                  _pingScrollbar();
+                                                  ctrl.goToPage(pageNumber: totalPages);
+                                                },
+                                                child: const Padding(
+                                                  padding: EdgeInsets.all(5),
+                                                  child: Icon(Icons.keyboard_arrow_down, color: Colors.white, size: 18),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      if (totalPages > 1)
+                                        PdfViewerScrollThumb(
+                                          controller: ctrl,
+                                          orientation: ScrollbarOrientation.right,
+                                          margin: 3,
+                                          thumbSize: const Size(48, 30),
+                                          thumbBuilder: (ctx, sz, pageNum, _) => fadeWrap(
+                                            Container(
+                                              decoration: BoxDecoration(
+                                                color: Colors.blue.withValues(alpha: 0.88),
+                                                borderRadius: BorderRadius.circular(15),
+                                                boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.28), blurRadius: 4)],
+                                              ),
+                                              alignment: Alignment.center,
+                                              child: Text(
+                                                '${pageNum ?? page}/$totalPages',
+                                                style: const TextStyle(color: Colors.white, fontSize: 10.5),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                    ];
+                                  },
+                                  pageOverlaysBuilder: (ctx, pageRect, pdfPage) {
+                                    final pageIdx = pdfPage.pageNumber - 1;
+                                    final paintWidget = ValueListenableBuilder<int>(
+                                      valueListenable: _paintRev,
+                                      builder: (_, _, _) => CustomPaint(
+                                        painter: _PageAnnPainter(
+                                          pagesItems[pageIdx] ?? const [],
+                                          selectedPageIdx == pageIdx ? selectedId : null,
+                                          onAsyncAssetLoaded: _repaint,
+                                        ),
+                                        size: Size(pageRect.width, pageRect.height),
+                                      ),
+                                    );
+                                    if (!editing || tool == EditTool.pan) {
+                                      return [IgnorePointer(child: paintWidget)];
+                                    }
+                                    return [
+                                      GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
+                                        onTapUp: (d) => _handlePageTap(pageIdx, d, pageRect.size),
+                                        onScaleStart: (d) => _handleScaleStart(pageIdx, d, pageRect.size),
+                                        onScaleUpdate: (d) => _handleScaleUpdate(pageIdx, d, pageRect.size),
+                                        onScaleEnd: _handleScaleEnd,
+                                        child: paintWidget,
+                                      ),
+                                    ];
+                                  },
+                                ),
+                              );
+                              if (night) {
+                                viewer = ColorFiltered(
+                                  colorFilter: const ColorFilter.matrix([
+                                    -1, 0, 0, 0, 255, 0, -1, 0, 0, 255, 0, 0, -1, 0, 255, 0, 0, 0, 1, 0,
+                                  ]),
+                                  child: viewer,
+                                );
+                              }
+                              return viewer;
+                            },
+                          ),
+                        ),
+                        if (!_immersiveFullscreen && sideContext)
+                          Container(
+                            width: double.infinity,
+                            decoration: BoxDecoration(
+                              color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                              border: Border(top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant)),
+                            ),
+                            child: SafeArea(
+                              top: false,
+                              bottom: pdfDock != BarDock.bottom && !showTtsBar,
+                              child: editPanel.buildContextOptions(context),
                             ),
                           ),
-                      ];
-                    },
-                    pageOverlaysBuilder: (ctx, pageRect, pdfPage) {
-                      final pageIdx = pdfPage.pageNumber - 1;
-                      final paintWidget = ValueListenableBuilder<int>(
-                        valueListenable: _paintRev,
-                        builder: (_, _, _) => CustomPaint(
-                          painter: _PageAnnPainter(
-                            pagesItems[pageIdx] ?? const [],
-                            selectedPageIdx == pageIdx ? selectedId : null,
-                          ),
-                          size: Size(pageRect.width, pageRect.height),
-                        ),
-                      );
-                      if (!editing || tool == EditTool.pan) {
-                        return [IgnorePointer(child: paintWidget)];
-                      }
-                      return [
-                        GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTapUp: (d) => _handlePageTap(pageIdx, d, pageRect.size),
-                          onScaleStart: (d) => _handleScaleStart(pageIdx, d, pageRect.size),
-                          onScaleUpdate: (d) => _handleScaleUpdate(pageIdx, d, pageRect.size),
-                          onScaleEnd: _handleScaleEnd,
-                          child: paintWidget,
-                        ),
-                      ];
-                    },
-                  ),
-                );
-                if (night) {
-                  viewer = ColorFiltered(
-                    colorFilter: const ColorFilter.matrix([
-                      -1, 0, 0, 0, 255, 0, -1, 0, 0, 255, 0, 0, -1, 0, 255, 0, 0, 0, 1, 0,
-                    ]),
-                    child: viewer,
-                  );
-                }
-                return viewer;
-              },
-            ),
+                      ]),
+                    ),
+                    if (!_immersiveFullscreen && editPanel != null && editDock == BarDock.right) editPanel,
+                    if (!_immersiveFullscreen && pdfDock == BarDock.right)
+                      _mainActionBar(vertical: true, dock: BarDock.right),
+                  ],
+                ),
+              ),
+              if (!_immersiveFullscreen && editPanel != null && editDock == BarDock.bottom) editPanel,
+              if (!_immersiveFullscreen && pdfDock == BarDock.bottom) _mainActionBar(dock: BarDock.bottom),
+              if (!_immersiveFullscreen && showTtsBar) _ttsControlBar(),
+            ]),
           ),
-          if (editing)
-            InlineEditBottomPanel(
-              tool: tool,
-              shapeKind: shapeKind,
-              shapeFilled: shapeFilled,
-              highlightStraight: highlightStraight,
-              color: color,
-              highlightColor: highlightColor,
-              whiteoutColor: whiteoutColor,
-              strokeW: strokeW,
-              highlightW: highlightW,
-              opacity: opacity,
-              selectedItem: _selectedItem,
-              curPageHasEdits: curPageHasEdits,
-              onSelectTool: (tl) => setState(() {
-                tool = tl;
-                if (tl != EditTool.select) {
-                  selectedId = null;
-                  selectedPageIdx = null;
-                }
-                _repaint();
-              }),
-              onShapeKind: (sk) => setState(() => shapeKind = sk),
-              onShapeFilled: (v) => setState(() => shapeFilled = v),
-              onHighlightStraight: (v) => setState(() => highlightStraight = v),
-              onColor: (c) => setState(() => color = c),
-              onHighlightColor: (c) => setState(() => highlightColor = c),
-              onWhiteoutColor: (c) => setState(() => whiteoutColor = c),
-              onStrokeW: (v) => setState(() => strokeW = v),
-              onHighlightW: (v) => setState(() => highlightW = v),
-              onOpacity: (v) => setState(() => opacity = v),
-              onSignTap: _onSignBtnTap,
-              onNewSignature: _onNewSignature,
-              onSigColor: (c) => setState(() => lastSigColor = c),
-              onStampTap: _onStampBtnTap,
-              onStampPreset: _placeStamp,
-              onCustomStamp: _onCustomStamp,
-              onClearPage: _onClearCurPage,
-              onEditSelectedText: () async {
-                final sel = _selectedItem;
-                final pi = selectedPageIdx;
-                if (sel == null || pi == null) return;
-                final edited = await showTextAnnotationDialog(context, existing: sel);
-                if (edited != null && mounted) {
-                  _pushUndo();
-                  final list = _listOf(pi);
-                  final idx = list.indexWhere((x) => x.id == sel.id);
-                  if (idx >= 0) list[idx] = edited;
-                  _repaint();
-                  _scheduleAutoSave();
-                }
-              },
-              onFontSelected: (fam) {
-                final sel = _selectedItem;
-                if (sel == null) return;
-                _pushUndo();
-                sel.fontFamily = fam;
-                _repaint();
-                _scheduleAutoSave();
-              },
-              onScaleSelected: (delta) {
-                final sel = _selectedItem;
-                if (sel == null) return;
-                _pushUndo();
-                sel.scale = (sel.scale + delta).clamp(0.4, 3.0);
-                _repaint();
-                _scheduleAutoSave();
-              },
-              onColorSelected: (c) {
-                final sel = _selectedItem;
-                if (sel == null) return;
-                _pushUndo();
-                sel.color = c;
-                _repaint();
-                _scheduleAutoSave();
-              },
-              onDuplicateSelected: () {
-                final sel = _selectedItem;
-                final pi = selectedPageIdx;
-                if (sel == null || pi == null) return;
-                _pushUndo();
-                final dup = AnnItem(
-                  id: nextAnnId(),
-                  type: sel.type,
-                  pts: sel.pts.map((q) => Offset((q.dx + 0.03).clamp(0, 1), (q.dy + 0.03).clamp(0, 1))).toList(),
-                  color: sel.color,
-                  bgColor: sel.bgColor,
-                  strokeW: sel.strokeW,
-                  opacity: sel.opacity,
-                  text: sel.text,
-                  fontFamily: sel.fontFamily,
-                  fontSize: sel.fontSize,
-                  bold: sel.bold,
-                  italic: sel.italic,
-                  underline: sel.underline,
-                  filled: sel.filled,
-                  align: sel.align,
-                  pos: Offset((sel.pos.dx + 0.04).clamp(0, 1), (sel.pos.dy + 0.04).clamp(0, 1)),
-                  scale: sel.scale,
-                  sig: sel.sig?.map((st) => List<Offset>.from(st)).toList(),
-                );
-                _listOf(pi).add(dup);
-                setState(() => selectedId = dup.id);
-                _repaint();
-                _scheduleAutoSave();
-              },
-              onDeleteSelected: () {
-                final sel = _selectedItem;
-                final pi = selectedPageIdx;
-                if (sel == null || pi == null) return;
-                _pushUndo();
-                _listOf(pi).removeWhere((x) => x.id == sel.id);
-                setState(() {
-                  selectedId = null;
-                  selectedPageIdx = null;
-                });
-                _repaint();
-                _scheduleAutoSave();
-              },
-            ),
-          if (showTtsBar) _ttsControlBar(),
-        ]),
-      ),
+        );
+      },
     );
   }
 }

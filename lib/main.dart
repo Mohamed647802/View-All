@@ -62,6 +62,20 @@ ThemeData _buildTheme(Brightness brightness) {
         const TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 12),
       ),
     ),
+    navigationRailTheme: NavigationRailThemeData(
+      selectedLabelTextStyle: TextStyle(
+        fontFamily: 'Tajawal',
+        fontWeight: FontWeight.w800,
+        fontSize: 12,
+        color: base.colorScheme.primary,
+      ),
+      unselectedLabelTextStyle: TextStyle(
+        fontFamily: 'Tajawal',
+        fontWeight: FontWeight.w700,
+        fontSize: 11.5,
+        color: base.colorScheme.onSurfaceVariant,
+      ),
+    ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         textStyle: const TextStyle(fontFamily: 'Tajawal', fontWeight: FontWeight.w800, fontSize: 14),
@@ -123,7 +137,7 @@ class ViewAllApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([AppState.theme, AppState.lang]),
+      listenable: Listenable.merge([AppState.theme, AppState.lang, AppState.fontScale]),
       builder: (_, _) => MaterialApp(
         navigatorKey: navKey,
         title: 'View All',
@@ -131,9 +145,14 @@ class ViewAllApp extends StatelessWidget {
         themeMode: AppState.theme.value,
         theme: _buildTheme(Brightness.light),
         darkTheme: _buildTheme(Brightness.dark),
-        builder: (c, w) => Directionality(
-          textDirection: AppState.lang.value == 'ar' ? TextDirection.rtl : TextDirection.ltr,
-          child: w!,
+        builder: (c, w) => MediaQuery(
+          data: MediaQuery.of(c).copyWith(
+            textScaler: TextScaler.linear(AppState.fontScale.value),
+          ),
+          child: Directionality(
+            textDirection: AppState.lang.value == 'ar' ? TextDirection.rtl : TextDirection.ltr,
+            child: w!,
+          ),
         ),
         home: const LockGate(),
       ),
@@ -178,6 +197,67 @@ class _LockGateState extends State<LockGate> {
 final curDir = ValueNotifier<String>(root);
 final tabIdx = ValueNotifier<int>(0);
 final catFilter = ValueNotifier<FType?>(null);
+final catFolderFilter = ValueNotifier<String?>(null);
+
+Future<void> showThumbSizeSheet(BuildContext context) async {
+  await showModalBottomSheet(
+    context: context,
+    builder: (b) => SafeArea(
+      child: ValueListenableBuilder<double>(
+        valueListenable: AppState.thumbSize,
+        builder: (_, sz, _) => Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Row(children: [
+              const Icon(Icons.photo_size_select_large, color: Colors.blue),
+              const SizedBox(width: 8),
+              Expanded(child: Text(tr('حجم الصورة المصغّرة للملفات', 'File thumbnail size'), style: const TextStyle(fontSize: 16))),
+              TextButton.icon(
+                icon: const Icon(Icons.restore, size: 17),
+                label: Text(tr('الأصلي', 'Reset')),
+                onPressed: AppState.resetThumbSize,
+              ),
+            ]),
+            const SizedBox(height: 10),
+            Center(
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                FolderThumbnail(size: sz, radius: (sz * 0.2).clamp(8, 18)),
+                const SizedBox(width: 14),
+                FileThumbnail(infoOf('/__preview__.pdf'), size: sz, radius: (sz * 0.2).clamp(8, 18)),
+              ]),
+            ),
+            const SizedBox(height: 10),
+            Row(children: [
+              Text('${sz.round()} px'),
+              Expanded(
+                child: Slider(
+                  min: 44,
+                  max: 104,
+                  divisions: 12,
+                  value: sz.clamp(44.0, 104.0),
+                  onChanged: AppState.setThumbSize,
+                ),
+              ),
+            ]),
+            Wrap(spacing: 8, alignment: WrapAlignment.center, children: [
+              for (final pr in [
+                (tr('صغير', 'Small'), 48.0),
+                (tr('متوسط', 'Medium'), 62.0),
+                (tr('كبير', 'Large'), 78.0),
+                (tr('كبير جداً', 'X-Large'), 96.0),
+              ])
+                ChoiceChip(
+                  label: Text(pr.$1),
+                  selected: (sz - pr.$2).abs() < 4,
+                  onSelected: (_) => AppState.setThumbSize(pr.$2),
+                ),
+            ]),
+          ]),
+        ),
+      ),
+    ),
+  );
+}
 
 class Shell extends StatefulWidget {
   const Shell({super.key});
@@ -187,6 +267,7 @@ class Shell extends StatefulWidget {
 
 class _ShellState extends State<Shell> with WidgetsBindingObserver {
   static const _intentCh = MethodChannel('com.viewall/intent');
+  static const _filesCh = MethodChannel('com.viewall/files');
   bool granted = false;
   Map<dynamic, dynamic>? _pendingIncoming;
   bool _openingPending = false;
@@ -198,6 +279,27 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     _intentCh.setMethodCallHandler((call) async {
       if (call.method == 'onOpenFile' && call.arguments is Map) {
         _openIncoming(Map<dynamic, dynamic>.from(call.arguments as Map));
+      }
+    });
+    _filesCh.setMethodCallHandler((call) async {
+      if (call.method == 'onVolumesChanged' && granted) {
+        final prevCount = storageVolumes.value.length;
+        await refreshVolumes();
+        await loadIndex(silent: true);
+        if (!Directory(curDir.value).existsSync()) {
+          curDir.value = storageVolumes.value.first.path;
+        }
+        final nextCount = storageVolumes.value.length;
+        final ctx = navKey.currentContext;
+        if (ctx != null && ctx.mounted && nextCount != prevCount) {
+          notifyCmd(
+            ctx,
+            nextCount > prevCount
+                ? tr('تم التعرف على وحدة تخزين خارجية جديدة (SD/USB)', 'New external storage detected (SD/USB)')
+                : tr('تم فصل وحدة تخزين خارجية', 'External storage removed'),
+            icon: Icons.usb_rounded,
+          );
+        }
       }
     });
     _check();
@@ -262,9 +364,9 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     if (g && !granted) loadIndex();
     if (mounted) setState(() => granted = g);
     if (g && _pendingIncoming != null && mounted) {
-      final p = _pendingIncoming!;
+      final pData = _pendingIncoming!;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _openIncoming(p);
+        if (mounted) _openIncoming(pData);
       });
     }
   }
@@ -280,64 +382,109 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     if (!granted) {
       return Scaffold(
         body: Center(
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            const Icon(Icons.folder_open, size: 72),
-            const SizedBox(height: 12),
-            Text(t('perm')),
-            const SizedBox(height: 12),
-            FilledButton(onPressed: _ask, child: Text(t('grant'))),
-          ]),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Icon(Icons.folder_open, size: 72),
+              const SizedBox(height: 12),
+              Text(t('perm'), textAlign: TextAlign.center),
+              const SizedBox(height: 12),
+              FilledButton(onPressed: _ask, child: Text(t('grant'))),
+            ]),
+          ),
         ),
       );
     }
     return ListenableBuilder(
-      listenable: Listenable.merge([tabIdx, curDir, AppState.lang, catFilter]),
+      listenable: Listenable.merge([tabIdx, curDir, AppState.lang, catFilter, catFolderFilter, storageVolumes]),
       builder: (_, _) {
-        final canStep = tabIdx.value != 0 || curDir.value != root || catFilter.value != null;
+        final atVolRoot = isVolumeRoot(curDir.value);
+        final canStep = tabIdx.value != 0 || !atVolRoot || catFilter.value != null || catFolderFilter.value != null;
+        final wide = isWideScreen(context);
+        final bodyStack = const IndexedStack(
+          children: [HomeTab(), FilesTab(), FavsTab(), SettingsTab()],
+        );
         return PopScope(
           canPop: !canStep,
           onPopInvokedWithResult: (didPop, _) {
             if (didPop) return;
-            if (tabIdx.value == 1 && curDir.value != root) {
+            if (tabIdx.value == 1 && catFilter.value == null && !atVolRoot) {
               curDir.value = p.dirname(curDir.value);
+            } else if (catFilter.value != null && catFolderFilter.value != null) {
+              catFolderFilter.value = null;
             } else if (catFilter.value != null) {
               catFilter.value = null;
+              catFolderFilter.value = null;
               if (tabIdx.value == 1) tabIdx.value = 0;
             } else {
               tabIdx.value = 0;
-              curDir.value = root;
             }
           },
-          child: Scaffold(
-            body: IndexedStack(
-              index: tabIdx.value,
-              children: const [HomeTab(), FilesTab(), FavsTab(), SettingsTab()],
-            ),
-            bottomNavigationBar: NavigationBar(
-              selectedIndex: tabIdx.value,
-              onDestinationSelected: (i) => tabIdx.value = i,
-              destinations: [
-                NavigationDestination(icon: const Icon(Icons.home), label: t('home')),
-                NavigationDestination(icon: const Icon(Icons.folder), label: t('files')),
-                NavigationDestination(icon: const Icon(Icons.star), label: t('favs')),
-                NavigationDestination(icon: const Icon(Icons.settings), label: t('settings')),
-              ],
-            ),
-          ),
+          child: wide
+              ? Scaffold(
+                  body: SafeArea(
+                    child: Row(children: [
+                      NavigationRail(
+                        selectedIndex: tabIdx.value,
+                        onDestinationSelected: (i) => tabIdx.value = i,
+                        labelType: NavigationRailLabelType.all,
+                        leading: Padding(
+                          padding: const EdgeInsets.only(top: 6, bottom: 10),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(10),
+                            child: Image.asset('assets/app_icon.png', width: 38, height: 38),
+                          ),
+                        ),
+                        destinations: [
+                          NavigationRailDestination(icon: const Icon(Icons.home), label: Text(t('home'))),
+                          NavigationRailDestination(icon: const Icon(Icons.folder), label: Text(t('files'))),
+                          NavigationRailDestination(icon: const Icon(Icons.star), label: Text(t('favs'))),
+                          NavigationRailDestination(icon: const Icon(Icons.settings), label: Text(t('settings'))),
+                        ],
+                      ),
+                      const VerticalDivider(width: 1),
+                      Expanded(
+                        child: IndexedStack(
+                          index: tabIdx.value,
+                          children: bodyStack.children,
+                        ),
+                      ),
+                    ]),
+                  ),
+                )
+              : Scaffold(
+                  body: IndexedStack(
+                    index: tabIdx.value,
+                    children: bodyStack.children,
+                  ),
+                  bottomNavigationBar: NavigationBar(
+                    selectedIndex: tabIdx.value,
+                    onDestinationSelected: (i) => tabIdx.value = i,
+                    destinations: [
+                      NavigationDestination(icon: const Icon(Icons.home), label: t('home')),
+                      NavigationDestination(icon: const Icon(Icons.folder), label: t('files')),
+                      NavigationDestination(icon: const Icon(Icons.star), label: t('favs')),
+                      NavigationDestination(icon: const Icon(Icons.settings), label: t('settings')),
+                    ],
+                  ),
+                ),
         );
       },
     );
   }
 }
 
+/// Official-style file row with TRUE dynamic thumbnail size (not capped by ListTile).
 class FileTile extends StatelessWidget {
   final FInfo f;
   final List<FInfo> siblings;
   final bool selected;
   final bool selectionMode;
   final bool showOpenLocation;
+  final String? subtitleExtra;
   final VoidCallback? onSelectToggle;
   final VoidCallback? onLongPressSelect;
+  final VoidCallback? onStartSelect;
 
   const FileTile(
     this.f,
@@ -345,103 +492,123 @@ class FileTile extends StatelessWidget {
     this.selected = false,
     this.selectionMode = false,
     this.showOpenLocation = false,
+    this.subtitleExtra,
     this.onSelectToggle,
     this.onLongPressSelect,
+    this.onStartSelect,
     super.key,
   });
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return ListTile(
-      selected: selected,
-      selectedTileColor: cs.primaryContainer.withValues(alpha: 0.45),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
-      leading: SizedBox(
-        width: 48,
-        height: 48,
-        child: Stack(children: [
-          FileThumbnail(f, size: 48, radius: 10),
-          if (selectionMode)
-            Positioned.fill(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: selected ? cs.primary.withValues(alpha: 0.35) : Colors.black.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: selected ? cs.primary : Colors.white70, width: 2),
-                ),
-                child: Align(
-                  alignment: Alignment.topRight,
-                  child: Padding(
-                    padding: const EdgeInsets.all(2),
-                    child: Icon(
-                      selected ? Icons.check_circle : Icons.radio_button_unchecked,
-                      color: selected ? Colors.white : Colors.white70,
-                      size: 18,
+    return ValueListenableBuilder<double>(
+      valueListenable: AppState.thumbSize,
+      builder: (_, thumbSz, _) {
+        final rad = (thumbSz * 0.19).clamp(8.0, 16.0);
+        return Material(
+          color: selected ? cs.primaryContainer.withValues(alpha: 0.48) : Colors.transparent,
+          child: InkWell(
+            onTap: selectionMode ? onSelectToggle : () => openFile(context, f, siblings: siblings),
+            onLongPress: onLongPressSelect ??
+                () => showFileOrFolderActionsSheet(
+                      context,
+                      File(f.path),
+                      siblings: siblings,
+                      showOpenLocation: showOpenLocation,
+                      onStartSelect: onStartSelect,
                     ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
+                SizedBox(
+                  width: thumbSz,
+                  height: thumbSz,
+                  child: Stack(children: [
+                    FileThumbnail(f, size: thumbSz, radius: rad),
+                    if (selectionMode)
+                      Positioned.fill(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: selected ? cs.primary.withValues(alpha: 0.35) : Colors.black.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(rad),
+                            border: Border.all(color: selected ? cs.primary : Colors.white70, width: 2.2),
+                          ),
+                          child: Align(
+                            alignment: Alignment.topRight,
+                            child: Padding(
+                              padding: const EdgeInsets.all(3),
+                              child: Icon(
+                                selected ? Icons.check_circle : Icons.radio_button_unchecked,
+                                color: selected ? Colors.white : Colors.white70,
+                                size: (thumbSz * 0.34).clamp(18.0, 26.0),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ]),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(children: [
+                        Expanded(
+                          child: Text(
+                            f.name,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: cs.onSurface, fontSize: 14.5, height: 1.25),
+                          ),
+                        ),
+                        ValueListenableBuilder<List<String>>(
+                          valueListenable: AppState.favs,
+                          builder: (_, l, _) => l.contains(f.path)
+                              ? const Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 4),
+                                  child: Icon(Icons.star_rounded, color: Colors.amber, size: 17),
+                                )
+                              : const SizedBox.shrink(),
+                        ),
+                      ]),
+                      const SizedBox(height: 3),
+                      Row(children: [
+                        Expanded(
+                          child: Text(
+                            subtitleExtra ?? fmtDateShort(f.modified),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          fmtSize(f.size),
+                          style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5),
+                        ),
+                      ]),
+                    ],
                   ),
                 ),
-              ),
-            ),
-        ]),
-      ),
-      title: Row(children: [
-        Expanded(
-          child: Text(
-            f.name,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(color: cs.onSurface, fontSize: 14.5, height: 1.25),
-          ),
-        ),
-        ValueListenableBuilder<List<String>>(
-          valueListenable: AppState.favs,
-          builder: (_, l, _) => l.contains(f.path)
-              ? const Padding(
-                  padding: EdgeInsets.only(right: 4, left: 4),
-                  child: Icon(Icons.star_rounded, color: Colors.amber, size: 16),
-                )
-              : const SizedBox.shrink(),
-        ),
-      ]),
-      subtitle: Padding(
-        padding: const EdgeInsets.only(top: 2),
-        child: Row(children: [
-          Expanded(
-            child: Text(
-              fmtDateShort(f.modified),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5),
+                if (!selectionMode)
+                  IconButton(
+                    icon: Icon(Icons.more_vert, color: cs.onSurfaceVariant),
+                    onPressed: () => showFileOrFolderActionsSheet(
+                      context,
+                      File(f.path),
+                      siblings: siblings,
+                      showOpenLocation: showOpenLocation,
+                      onStartSelect: onStartSelect,
+                    ),
+                  ),
+              ]),
             ),
           ),
-          Text(
-            fmtSize(f.size),
-            style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5),
-          ),
-        ]),
-      ),
-      trailing: selectionMode
-          ? null
-          : IconButton(
-              icon: Icon(Icons.more_vert, color: cs.onSurfaceVariant),
-              onPressed: () => showFileOrFolderActionsSheet(
-                context,
-                File(f.path),
-                siblings: siblings,
-                showOpenLocation: showOpenLocation,
-              ),
-            ),
-      onTap: selectionMode
-          ? onSelectToggle
-          : () => openFile(context, f, siblings: siblings),
-      onLongPress: onLongPressSelect ??
-          () => showFileOrFolderActionsSheet(
-                context,
-                File(f.path),
-                siblings: siblings,
-                showOpenLocation: showOpenLocation,
-              ),
+        );
+      },
     );
   }
 }
@@ -469,22 +636,312 @@ Widget sortButton() => ListenableBuilder(
       ),
     );
 
+/// Universal multi-selectable file list/grid used in Categories, Favorites, Search, and Home.
+class SelectableFileList extends StatefulWidget {
+  final List<FInfo> files;
+  final bool showOpenLocation;
+  final bool showTopSelectHeader;
+  final bool allowGrid;
+  final bool shrinkWrap;
+  final ScrollPhysics? physics;
+  final Widget? topBanner;
+  final ValueChanged<bool>? onSelectionModeChanged;
+  final int externalSelectTrigger;
+
+  const SelectableFileList(
+    this.files, {
+    this.showOpenLocation = true,
+    this.showTopSelectHeader = true,
+    this.allowGrid = true,
+    this.shrinkWrap = false,
+    this.physics,
+    this.topBanner,
+    this.onSelectionModeChanged,
+    this.externalSelectTrigger = 0,
+    super.key,
+  });
+
+  @override
+  State<SelectableFileList> createState() => _SelectableFileListState();
+}
+
+class _SelectableFileListState extends State<SelectableFileList> {
+  final Set<String> _selected = {};
+  bool _manualSelecting = false;
+  bool get _selecting => _manualSelecting || _selected.isNotEmpty;
+
+  @override
+  void didUpdateWidget(covariant SelectableFileList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.externalSelectTrigger != oldWidget.externalSelectTrigger) {
+      _toggleSelectionMode();
+    }
+    final valid = widget.files.map((e) => e.path).toSet();
+    _selected.removeWhere((x) => !valid.contains(x));
+  }
+
+  void _toggleSelectionMode() {
+    setState(() {
+      if (_selecting) {
+        _manualSelecting = false;
+        _selected.clear();
+      } else {
+        _manualSelecting = true;
+      }
+    });
+    widget.onSelectionModeChanged?.call(_selecting);
+  }
+
+  void _toggle(String path) {
+    setState(() {
+      if (!_selected.remove(path)) _selected.add(path);
+      if (_selected.isEmpty) _manualSelecting = false;
+    });
+    widget.onSelectionModeChanged?.call(_selecting);
+  }
+
+  void _clear() {
+    setState(() {
+      _selected.clear();
+      _manualSelecting = false;
+    });
+    widget.onSelectionModeChanged?.call(false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.files.isEmpty) return Center(child: Text(t('empty')));
+    final cs = Theme.of(context).colorScheme;
+    final s = sorted(widget.files);
+
+    return ListenableBuilder(
+      listenable: Listenable.merge([AppState.filesGridView, AppState.thumbSize]),
+      builder: (_, _) {
+        final isGrid = widget.allowGrid && AppState.filesGridView.value && !widget.shrinkWrap;
+        final thumbSz = AppState.thumbSize.value;
+
+        Widget headerBar() {
+          if (_selecting) {
+            final allSel = _selected.length == s.length;
+            return Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: cs.primaryContainer.withValues(alpha: 0.7),
+                border: Border(bottom: BorderSide(color: cs.outlineVariant)),
+              ),
+              child: Row(children: [
+                IconButton(icon: const Icon(Icons.close, size: 20), onPressed: _clear),
+                Expanded(
+                  child: Text(
+                    '${_selected.length} ${tr('محدد', 'selected')}',
+                    style: const TextStyle(fontSize: 13.5),
+                  ),
+                ),
+                TextButton.icon(
+                  icon: Icon(allSel ? Icons.deselect : Icons.select_all, size: 18),
+                  label: Text(allSel ? tr('إلغاء الكل', 'None') : tr('الكل', 'All')),
+                  onPressed: () => setState(() {
+                    if (allSel) {
+                      _selected.clear();
+                    } else {
+                      _selected
+                        ..clear()
+                        ..addAll(s.map((e) => e.path));
+                    }
+                  }),
+                ),
+              ]),
+            );
+          }
+          if (!widget.showTopSelectHeader) return const SizedBox.shrink();
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 8, 2),
+            child: Row(children: [
+              Expanded(
+                child: Text(
+                  '${s.length} ${tr('ملف', 'file(s)')}',
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ),
+              TextButton.icon(
+                style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                icon: const Icon(Icons.checklist_rtl_rounded, size: 18),
+                label: Text(tr('تحديد', 'Select'), style: const TextStyle(fontSize: 12.5)),
+                onPressed: _toggleSelectionMode,
+              ),
+            ]),
+          );
+        }
+
+        if (widget.shrinkWrap) {
+          return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            if (_selecting || widget.showTopSelectHeader) headerBar(),
+            if (isWideScreen(context))
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                padding: EdgeInsets.zero,
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  mainAxisExtent: (thumbSz + 24).clamp(74, 140),
+                ),
+                itemCount: s.length,
+                itemBuilder: (_, i) {
+                  final f = s[i];
+                  return FileTile(
+                    f,
+                    s,
+                    selected: _selected.contains(f.path),
+                    selectionMode: _selecting,
+                    showOpenLocation: widget.showOpenLocation,
+                    onSelectToggle: () => _toggle(f.path),
+                    onLongPressSelect: () => _toggle(f.path),
+                    onStartSelect: () => _toggle(f.path),
+                  );
+                },
+              )
+            else
+              for (final f in s)
+                FileTile(
+                  f,
+                  s,
+                  selected: _selected.contains(f.path),
+                  selectionMode: _selecting,
+                  showOpenLocation: widget.showOpenLocation,
+                  onSelectToggle: () => _toggle(f.path),
+                  onLongPressSelect: () => _toggle(f.path),
+                  onStartSelect: () => _toggle(f.path),
+                ),
+            if (_selecting)
+              MultiSelectActionBar(paths: _selected.toList(), onClearSelection: _clear),
+          ]);
+        }
+
+        return Column(children: [
+          ?widget.topBanner,
+          headerBar(),
+          Expanded(
+            child: AppScrollbar(
+              builder: (_, sc) {
+                if (isGrid) {
+                  final cols = adaptiveCols(
+                    MediaQuery.sizeOf(context).width - (isWideScreen(context) ? 90 : 0),
+                    tileWidth: (thumbSz + 58).clamp(108, 175),
+                    min: 2,
+                    max: 7,
+                  );
+                  return GridView.builder(
+                    controller: sc,
+                    padding: const EdgeInsets.all(10),
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: cols,
+                      childAspectRatio: 0.78,
+                      crossAxisSpacing: 8,
+                      mainAxisSpacing: 8,
+                    ),
+                    itemCount: s.length,
+                    itemBuilder: (_, i) {
+                      final f = s[i];
+                      final sel = _selected.contains(f.path);
+                      final gThumb = (thumbSz * 1.15).clamp(54.0, 128.0);
+                      return Card(
+                        margin: EdgeInsets.zero,
+                        color: sel ? cs.primaryContainer : null,
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: _selecting ? () => _toggle(f.path) : () => openFile(context, f, siblings: s),
+                          onLongPress: () => _toggle(f.path),
+                          child: Stack(children: [
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(6, 8, 6, 6),
+                              child: Column(children: [
+                                Expanded(child: Center(child: FileThumbnail(f, size: gThumb, radius: 12))),
+                                const SizedBox(height: 5),
+                                Text(
+                                  f.name,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(fontSize: 11.5, height: 1.15),
+                                ),
+                                Text(
+                                  fmtSize(f.size),
+                                  style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant),
+                                ),
+                              ]),
+                            ),
+                            if (_selecting)
+                              Positioned(
+                                top: 4,
+                                right: 4,
+                                child: Icon(
+                                  sel ? Icons.check_circle : Icons.radio_button_unchecked,
+                                  color: sel ? cs.primary : Colors.grey,
+                                  size: 22,
+                                ),
+                              )
+                            else
+                              Positioned(
+                                top: 0,
+                                left: 0,
+                                child: SizedBox(
+                                  width: 28,
+                                  height: 28,
+                                  child: IconButton(
+                                    padding: EdgeInsets.zero,
+                                    icon: Icon(Icons.more_vert, size: 17, color: cs.onSurfaceVariant),
+                                    onPressed: () => showFileOrFolderActionsSheet(
+                                      context,
+                                      File(f.path),
+                                      siblings: s,
+                                      showOpenLocation: widget.showOpenLocation,
+                                      onStartSelect: () => _toggle(f.path),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ]),
+                        ),
+                      );
+                    },
+                  );
+                }
+                return ListView.builder(
+                  controller: sc,
+                  physics: widget.physics,
+                  itemCount: s.length,
+                  itemBuilder: (_, i) {
+                    final f = s[i];
+                    return FileTile(
+                      f,
+                      s,
+                      selected: _selected.contains(f.path),
+                      selectionMode: _selecting,
+                      showOpenLocation: widget.showOpenLocation,
+                      onSelectToggle: () => _toggle(f.path),
+                      onLongPressSelect: () => _toggle(f.path),
+                      onStartSelect: () => _toggle(f.path),
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+          if (_selecting)
+            MultiSelectActionBar(paths: _selected.toList(), onClearSelection: _clear),
+        ]);
+      },
+    );
+  }
+}
+
 class FileList extends StatelessWidget {
   final List<FInfo> files;
   final bool showOpenLocation;
   const FileList(this.files, {this.showOpenLocation = true, super.key});
   @override
-  Widget build(BuildContext context) {
-    if (files.isEmpty) return Center(child: Text(t('empty')));
-    final s = sorted(files);
-    return AppScrollbar(
-      builder: (_, sc) => ListView.builder(
-        controller: sc,
-        itemCount: s.length,
-        itemBuilder: (_, i) => FileTile(s[i], s, showOpenLocation: showOpenLocation),
-      ),
-    );
-  }
+  Widget build(BuildContext context) =>
+      SelectableFileList(files, showOpenLocation: showOpenLocation);
 }
 
 class HomeTab extends StatelessWidget {
@@ -492,11 +949,23 @@ class HomeTab extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([index, AppState.recents, AppState.lang, AppState.sortBy, AppState.asc, fileManagerRev]),
+      listenable: Listenable.merge([
+        index,
+        AppState.recents,
+        AppState.lang,
+        AppState.sortBy,
+        AppState.asc,
+        storageVolumes,
+        fileManagerRev,
+      ]),
       builder: (_, _) {
         final all = index.value;
         final cats = FType.values.where((e) => e != FType.other).toList();
         final rec = AppState.recents.value.where((x) => File(x).existsSync()).map(infoOf).toList();
+        final vols = storageVolumes.value;
+        final extVols = vols.where((v) => !v.isPrimary).toList();
+        final contentW = MediaQuery.sizeOf(context).width - (isWideScreen(context) ? 90 : 0);
+        final catCols = adaptiveCols(contentW, tileWidth: 112, min: 3, max: 6);
         return Scaffold(
           appBar: AppBar(
             title: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -514,7 +983,7 @@ class HomeTab extends StatelessWidget {
                 icon: const Icon(Icons.refresh),
                 onPressed: () {
                   loadIndex();
-                  notifyCmd(context, tr('جاري تحديث قائمة الملفات...', 'Refreshing files...'), icon: Icons.refresh);
+                  notifyCmd(context, tr('جاري تحديث الملفات ووحدات التخزين...', 'Refreshing files & drives...'), icon: Icons.refresh);
                 },
               ),
               IconButton(
@@ -532,6 +1001,29 @@ class HomeTab extends StatelessWidget {
                     builder: (_, sc) => ListView(
                       controller: sc,
                       children: [
+                        if (extVols.isNotEmpty)
+                          SizedBox(
+                            height: 46,
+                            child: ListView.separated(
+                              scrollDirection: Axis.horizontal,
+                              padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+                              itemCount: extVols.length,
+                              separatorBuilder: (_, _) => const SizedBox(width: 8),
+                              itemBuilder: (_, i) {
+                                final v = extVols[i];
+                                return ActionChip(
+                                  avatar: Icon(volumeIcon(v), size: 17, color: Colors.blue),
+                                  label: Text(friendlyVolumeTitle(v), style: const TextStyle(fontSize: 12)),
+                                  onPressed: () {
+                                    catFilter.value = null;
+                                    catFolderFilter.value = null;
+                                    curDir.value = v.path;
+                                    tabIdx.value = 1;
+                                  },
+                                );
+                              },
+                            ),
+                          ),
                         Padding(
                           padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
                           child: Text(tr('الأدوات السريعة', 'Quick tools'), style: Theme.of(context).textTheme.titleMedium),
@@ -591,37 +1083,57 @@ class HomeTab extends StatelessWidget {
                           child: Text(t('categories'), style: Theme.of(context).textTheme.titleMedium),
                         ),
                         GridView.count(
-                          crossAxisCount: 3,
+                          crossAxisCount: catCols,
                           shrinkWrap: true,
                           physics: const NeverScrollableScrollPhysics(),
                           padding: const EdgeInsets.symmetric(horizontal: 12),
                           mainAxisSpacing: 8,
                           crossAxisSpacing: 8,
+                          childAspectRatio: 0.96,
                           children: [
                             for (final c in cats)
                               Card(
                                 child: InkWell(
                                   borderRadius: BorderRadius.circular(12),
                                   onTap: () {
+                                    catFolderFilter.value = null;
                                     catFilter.value = c;
                                     tabIdx.value = 1;
                                   },
-                                  child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                                    Icon(iconOf(c), color: colorOf(c), size: 32),
-                                    const SizedBox(height: 4),
-                                    Text(t(c.name)),
-                                    Text('${all.where((f) => f.type == c).length}', style: Theme.of(context).textTheme.bodySmall),
-                                  ]),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(6),
+                                    child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                                      Icon(iconOf(c), color: colorOf(c), size: 30),
+                                      const SizedBox(height: 4),
+                                      Flexible(
+                                        child: FittedBox(
+                                          fit: BoxFit.scaleDown,
+                                          child: Text(t(c.name), maxLines: 1),
+                                        ),
+                                      ),
+                                      Text(
+                                        '${all.where((f) => f.type == c).length}',
+                                        style: Theme.of(context).textTheme.bodySmall,
+                                      ),
+                                    ]),
+                                  ),
                                 ),
                               ),
                           ],
                         ),
                         Padding(
-                          padding: const EdgeInsets.all(12),
+                          padding: const EdgeInsets.fromLTRB(12, 12, 12, 2),
                           child: Text(t('recent'), style: Theme.of(context).textTheme.titleMedium),
                         ),
-                        if (rec.isEmpty) Padding(padding: const EdgeInsets.all(12), child: Text(t('empty'))),
-                        for (final f in rec.take(12)) FileTile(f, rec, showOpenLocation: true),
+                        if (rec.isEmpty)
+                          Padding(padding: const EdgeInsets.all(12), child: Text(t('empty')))
+                        else
+                          SelectableFileList(
+                            rec.take(16).toList(),
+                            shrinkWrap: true,
+                            allowGrid: false,
+                            showOpenLocation: true,
+                          ),
                         const SizedBox(height: 16),
                       ],
                     ),
@@ -647,7 +1159,10 @@ class Search extends SearchDelegate<void> {
   Widget _res() {
     final q = query.toLowerCase();
     if (q.isEmpty) return const SizedBox();
-    return FileList((index.value ?? []).where((f) => f.name.toLowerCase().contains(q)).toList(), showOpenLocation: true);
+    return SelectableFileList(
+      (index.value ?? []).where((f) => f.name.toLowerCase().contains(q)).toList(),
+      showOpenLocation: true,
+    );
   }
 }
 
@@ -659,13 +1174,17 @@ class FilesTab extends StatefulWidget {
 
 class _FilesTabState extends State<FilesTab> {
   final Set<String> _selected = {};
-  Map<String, int>? _storage;
-  bool get _selecting => _selected.isNotEmpty;
+  final Set<String> _catFolderSel = {};
+  int _catSelectTrigger = 0;
+  bool _manualSelecting = false;
+  bool _manualCatFolderSelecting = false;
+  bool get _selecting => _manualSelecting || _selected.isNotEmpty;
+  bool get _catFolderSelecting => _manualCatFolderSelecting || _catFolderSel.isNotEmpty;
 
   @override
   void initState() {
     super.initState();
-    _loadStorage();
+    refreshVolumes();
     fileManagerRev.addListener(_onManagerRev);
   }
 
@@ -676,34 +1195,37 @@ class _FilesTabState extends State<FilesTab> {
   }
 
   void _onManagerRev() {
-    _loadStorage();
+    refreshVolumes();
     if (mounted) {
       _selected.removeWhere((x) => !File(x).existsSync() && !Directory(x).existsSync());
+      _catFolderSel.removeWhere((x) => !Directory(x).existsSync());
       setState(() {});
     }
-  }
-
-  Future<void> _loadStorage() async {
-    final st = await fetchStorageInfo(root);
-    if (mounted && st != null) setState(() => _storage = st);
   }
 
   void _toggleSelect(String path) {
     setState(() {
       if (!_selected.remove(path)) _selected.add(path);
+      if (_selected.isEmpty) _manualSelecting = false;
+    });
+  }
+
+  void _toggleCatFolderSel(String dirPath) {
+    setState(() {
+      if (!_catFolderSel.remove(dirPath)) _catFolderSel.add(dirPath);
+      if (_catFolderSel.isEmpty) _manualCatFolderSelecting = false;
     });
   }
 
   Widget _buildBreadcrumbs(BuildContext context, String path) {
     final cs = Theme.of(context).colorScheme;
+    final vol = volumeForPath(path);
+    final vRoot = vol.path;
     final segments = <(String, String)>[];
-    var cur = path;
-    if (cur == root || !cur.startsWith(root)) {
-      segments.add((tr('التخزين الداخلي', 'Internal Storage'), root));
-    } else {
-      final rel = cur.substring(root.length).split('/').where((s) => s.isNotEmpty).toList();
-      var acc = root;
-      segments.add((tr('التخزين الداخلي', 'Internal Storage'), root));
+    segments.add((friendlyVolumeTitle(vol), vRoot));
+    if (path != vRoot && path.startsWith(vRoot)) {
+      final rel = path.substring(vRoot.length).split('/').where((s) => s.isNotEmpty).toList();
+      var acc = vRoot;
       for (final seg in rel) {
         acc = p.join(acc, seg);
         segments.add((seg, acc));
@@ -747,59 +1269,121 @@ class _FilesTabState extends State<FilesTab> {
 
   Widget _buildStorageAndShortcuts(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final st = _storage;
+    final vols = storageVolumes.value;
+    final activeVol = volumeForPath(curDir.value);
     final shortcuts = <(String, String, IconData)>[
-      ('Download', p.join(root, 'Download'), Icons.download_rounded),
-      ('DCIM', p.join(root, 'DCIM'), Icons.camera_alt_rounded),
-      ('Pictures', p.join(root, 'Pictures'), Icons.photo_library_rounded),
-      ('Documents', p.join(root, 'Documents'), Icons.description_rounded),
-      ('View All', p.join(root, 'View All'), Icons.auto_awesome_rounded),
+      ('Download', p.join(activeVol.path, 'Download'), Icons.download_rounded),
+      ('DCIM', p.join(activeVol.path, 'DCIM'), Icons.camera_alt_rounded),
+      ('Pictures', p.join(activeVol.path, 'Pictures'), Icons.photo_library_rounded),
+      ('Documents', p.join(activeVol.path, 'Documents'), Icons.description_rounded),
+      ('View All', p.join(activeVol.path, 'View All'), Icons.auto_awesome_rounded),
     ].where((e) => Directory(e.$2).existsSync()).toList();
 
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      if (st != null && (st['totalBytes'] ?? 0) > 0) ...[
-        () {
-          final total = st['totalBytes']!;
-          final free = st['freeBytes'] ?? 0;
-          final used = (total - free).clamp(0, total);
-          final ratio = used / total;
-          return Container(
-            margin: const EdgeInsets.fromLTRB(12, 10, 12, 4),
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.5)),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 8, 2),
+        child: Row(children: [
+          Expanded(
+            child: Text(
+              '${tr('وحدات التخزين المتاحة', 'Storage volumes')} (${vols.length})',
+              style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
             ),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-              Row(children: [
-                Icon(Icons.sd_storage_rounded, color: cs.primary, size: 20),
-                const SizedBox(width: 8),
-                Expanded(child: Text(tr('التخزين الداخلي', 'Internal Storage'), style: const TextStyle(fontSize: 13.5))),
-                Text(
-                  '${fmtSize(free)} ${tr('متاح', 'free')}',
-                  style: TextStyle(fontSize: 12, color: cs.primary),
+          ),
+          TextButton.icon(
+            style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+            icon: const Icon(Icons.usb_rounded, size: 17),
+            label: Text(tr('فحص SD/USB', 'Scan drives'), style: const TextStyle(fontSize: 12)),
+            onPressed: () async {
+              await loadIndex(silent: true);
+              if (context.mounted) {
+                notifyCmd(
+                  context,
+                  tr('تم العثور على ${storageVolumes.value.length} وحدة تخزين',
+                      'Found ${storageVolumes.value.length} storage volume(s)'),
+                  icon: Icons.sd_storage_rounded,
+                );
+              }
+            },
+          ),
+        ]),
+      ),
+      SizedBox(
+        height: 106,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          itemCount: vols.length,
+          separatorBuilder: (_, _) => const SizedBox(width: 8),
+          itemBuilder: (_, i) {
+            final v = vols[i];
+            final isActive = v.path == activeVol.path;
+            final total = v.totalBytes;
+            final free = v.freeBytes;
+            final used = total > 0 ? (total - free).clamp(0, total) : 0;
+            final ratio = total > 0 ? (used / total).clamp(0.0, 1.0) : 0.0;
+            return InkWell(
+              borderRadius: BorderRadius.circular(14),
+              onTap: () => curDir.value = v.path,
+              child: Container(
+                width: vols.length == 1 ? (MediaQuery.sizeOf(context).width - 24).clamp(240, 520) : 230,
+                padding: const EdgeInsets.all(11),
+                decoration: BoxDecoration(
+                  color: isActive
+                      ? cs.primaryContainer.withValues(alpha: 0.58)
+                      : cs.surfaceContainerHighest.withValues(alpha: 0.6),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: isActive ? cs.primary : cs.outlineVariant.withValues(alpha: 0.5),
+                    width: isActive ? 2 : 1,
+                  ),
                 ),
-              ]),
-              const SizedBox(height: 8),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(6),
-                child: LinearProgressIndicator(
-                  value: ratio.clamp(0.0, 1.0),
-                  minHeight: 7,
-                  backgroundColor: cs.outlineVariant.withValues(alpha: 0.4),
-                  color: ratio > 0.9 ? Colors.red : cs.primary,
-                ),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisAlignment: MainAxisAlignment.center, children: [
+                  Row(children: [
+                    Icon(volumeIcon(v), color: isActive ? cs.primary : cs.onSurfaceVariant, size: 20),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        friendlyVolumeTitle(v),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                    ),
+                    if (v.readOnly)
+                      const Icon(Icons.lock_outline, size: 14, color: Colors.amber),
+                  ]),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: LinearProgressIndicator(
+                      value: ratio,
+                      minHeight: 6,
+                      backgroundColor: cs.outlineVariant.withValues(alpha: 0.4),
+                      color: ratio > 0.9 ? Colors.red : cs.primary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Row(children: [
+                    Expanded(
+                      child: Text(
+                        total > 0 ? '${fmtSize(used)} / ${fmtSize(total)}' : v.path,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 10.5, color: cs.onSurfaceVariant),
+                      ),
+                    ),
+                    if (total > 0)
+                      Text(
+                        '${fmtSize(free)} ${tr('متاح', 'free')}',
+                        style: TextStyle(fontSize: 10.5, color: cs.primary),
+                      ),
+                  ]),
+                ]),
               ),
-              const SizedBox(height: 4),
-              Text(
-                '${fmtSize(used)} / ${fmtSize(total)}',
-                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
-              ),
-            ]),
-          );
-        }(),
-      ],
+            );
+          },
+        ),
+      ),
       if (shortcuts.isNotEmpty)
         SizedBox(
           height: 46,
@@ -818,60 +1402,6 @@ class _FilesTabState extends State<FilesTab> {
     ]);
   }
 
-  Widget _buildMultiSelectBar(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final paths = _selected.toList();
-    return Container(
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHighest,
-        border: Border(top: BorderSide(color: cs.outlineVariant)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-            _batchBtn(Icons.copy_rounded, tr('نسخ', 'Copy'), () {
-              fileClipboard.value = FileClipState(paths: paths, isMove: false);
-              setState(_selected.clear);
-              notifyCmd(context, tr('اختر المجلد ثم اضغط "لصق هنا"', 'Navigate and tap Paste'), icon: Icons.copy);
-            }),
-            _batchBtn(Icons.drive_file_move_rounded, tr('نقل', 'Move'), () {
-              fileClipboard.value = FileClipState(paths: paths, isMove: true);
-              setState(_selected.clear);
-              notifyCmd(context, tr('اختر المجلد ثم اضغط "لصق هنا"', 'Navigate and tap Paste'), icon: Icons.drive_file_move);
-            }),
-            _batchBtn(Icons.folder_zip_outlined, 'ZIP', () async {
-              await compressEntitiesToZip(context, paths, destDir: curDir.value);
-              if (mounted) setState(_selected.clear);
-            }),
-            _batchBtn(Icons.share_rounded, t('share'), () {
-              sharePaths(paths);
-              setState(_selected.clear);
-            }),
-            _batchBtn(Icons.delete_forever_rounded, tr('حذف', 'Delete'), () async {
-              final ok = await deleteEntities(context, paths);
-              if (ok && mounted) setState(_selected.clear);
-            }, color: Colors.red),
-          ]),
-        ),
-      ),
-    );
-  }
-
-  Widget _batchBtn(IconData icon, String label, VoidCallback onTap, {Color? color}) => InkWell(
-        borderRadius: BorderRadius.circular(10),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Icon(icon, color: color, size: 22),
-            const SizedBox(height: 2),
-            Text(label, style: TextStyle(fontSize: 11, color: color)),
-          ]),
-        ),
-      );
-
   Widget _buildFolderTile(BuildContext context, Directory d) {
     final cs = Theme.of(context).colorScheme;
     final sel = _selected.contains(d.path);
@@ -879,56 +1409,81 @@ class _FilesTabState extends State<FilesTab> {
     try {
       count = d.listSync(followLinks: false).length;
     } catch (_) {}
-    return ListTile(
-      selected: sel,
-      selectedTileColor: cs.primaryContainer.withValues(alpha: 0.45),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
-      leading: SizedBox(
-        width: 48,
-        height: 48,
-        child: Stack(children: [
-          const FolderThumbnail(size: 48, radius: 10),
-          if (_selecting)
-            Positioned.fill(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: sel ? cs.primary.withValues(alpha: 0.35) : Colors.black.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: sel ? cs.primary : Colors.white70, width: 2),
+    return ValueListenableBuilder<double>(
+      valueListenable: AppState.thumbSize,
+      builder: (_, thumbSz, _) {
+        final rad = (thumbSz * 0.19).clamp(8.0, 16.0);
+        return Material(
+          color: sel ? cs.primaryContainer.withValues(alpha: 0.48) : Colors.transparent,
+          child: InkWell(
+            onTap: _selecting ? () => _toggleSelect(d.path) : () => curDir.value = d.path,
+            onLongPress: () => _toggleSelect(d.path),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              child: Row(children: [
+                SizedBox(
+                  width: thumbSz,
+                  height: thumbSz,
+                  child: Stack(children: [
+                    FolderThumbnail(size: thumbSz, radius: rad),
+                    if (_selecting)
+                      Positioned.fill(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: sel ? cs.primary.withValues(alpha: 0.35) : Colors.black.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(rad),
+                            border: Border.all(color: sel ? cs.primary : Colors.white70, width: 2.2),
+                          ),
+                          child: Align(
+                            alignment: Alignment.topRight,
+                            child: Padding(
+                              padding: const EdgeInsets.all(3),
+                              child: Icon(
+                                sel ? Icons.check_circle : Icons.radio_button_unchecked,
+                                color: Colors.white,
+                                size: (thumbSz * 0.34).clamp(18.0, 26.0),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ]),
                 ),
-                child: Align(
-                  alignment: Alignment.topRight,
-                  child: Padding(
-                    padding: const EdgeInsets.all(2),
-                    child: Icon(sel ? Icons.check_circle : Icons.radio_button_unchecked, color: Colors.white, size: 18),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                    Text(p.basename(d.path), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: cs.onSurface, fontSize: 14.5)),
+                    const SizedBox(height: 2),
+                    Text(
+                      count != null ? '$count ${tr('عنصر', 'items')}' : tr('مجلد', 'Folder'),
+                      style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5),
+                    ),
+                  ]),
+                ),
+                if (!_selecting)
+                  IconButton(
+                    icon: Icon(Icons.more_vert, color: cs.onSurfaceVariant),
+                    onPressed: () => showFileOrFolderActionsSheet(
+                      context,
+                      d,
+                      onStartSelect: () => _toggleSelect(d.path),
+                    ),
                   ),
-                ),
-              ),
+              ]),
             ),
-        ]),
-      ),
-      title: Text(p.basename(d.path), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: cs.onSurface, fontSize: 14.5)),
-      subtitle: Text(
-        count != null ? '$count ${tr('عنصر', 'items')}' : tr('مجلد', 'Folder'),
-        style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5),
-      ),
-      trailing: _selecting
-          ? null
-          : IconButton(
-              icon: Icon(Icons.more_vert, color: cs.onSurfaceVariant),
-              onPressed: () => showFileOrFolderActionsSheet(context, d),
-            ),
-      onTap: _selecting ? () => _toggleSelect(d.path) : () => curDir.value = d.path,
-      onLongPress: () => _toggleSelect(d.path),
+          ),
+        );
+      },
     );
   }
 
-  Widget _buildGridItem(BuildContext context, FileSystemEntity entity, List<FInfo> files) {
+  Widget _buildGridItem(BuildContext context, FileSystemEntity entity, List<FInfo> files, double thumbSz) {
     final cs = Theme.of(context).colorScheme;
     final isDir = entity is Directory;
     final path = entity.path;
     final sel = _selected.contains(path);
     final fInfo = isDir ? null : infoOf(path);
+    final gSize = (thumbSz * 1.12).clamp(52.0, 128.0);
     return Card(
       margin: EdgeInsets.zero,
       color: sel ? cs.primaryContainer : null,
@@ -951,8 +1506,8 @@ class _FilesTabState extends State<FilesTab> {
               Expanded(
                 child: Center(
                   child: isDir
-                      ? const FolderThumbnail(size: 62, radius: 12)
-                      : FileThumbnail(fInfo!, size: 68, radius: 12),
+                      ? FolderThumbnail(size: gSize, radius: 12)
+                      : FileThumbnail(fInfo!, size: gSize, radius: 12),
                 ),
               ),
               const SizedBox(height: 5),
@@ -977,7 +1532,7 @@ class _FilesTabState extends State<FilesTab> {
               child: Icon(
                 sel ? Icons.check_circle : Icons.radio_button_unchecked,
                 color: sel ? cs.primary : Colors.grey,
-                size: 20,
+                size: 22,
               ),
             )
           else
@@ -990,12 +1545,364 @@ class _FilesTabState extends State<FilesTab> {
                 child: IconButton(
                   padding: EdgeInsets.zero,
                   icon: Icon(Icons.more_vert, size: 17, color: cs.onSurfaceVariant),
-                  onPressed: () => showFileOrFolderActionsSheet(context, entity, siblings: files),
+                  onPressed: () => showFileOrFolderActionsSheet(
+                    context,
+                    entity,
+                    siblings: files,
+                    onStartSelect: () => _toggleSelect(path),
+                  ),
                 ),
               ),
             ),
         ]),
       ),
+    );
+  }
+
+  Widget _buildCategoryView(BuildContext context, FType cat) {
+    final cs = Theme.of(context).colorScheme;
+    final allOfCat = (index.value ?? []).where((f) => f.type == cat).toList();
+    final byFolder = AppState.categoryByFolder.value;
+    final activeFolder = catFolderFilter.value;
+    final isGrid = AppState.filesGridView.value;
+    final thumbSz = AppState.thumbSize.value;
+
+    // Folder drill-in OR Flat mode
+    if (!byFolder || activeFolder != null) {
+      final list = activeFolder != null
+          ? allOfCat.where((f) => p.dirname(f.path) == activeFolder).toList()
+          : allOfCat;
+      final titleText = activeFolder != null ? p.basename(activeFolder) : t(cat.name);
+      return Scaffold(
+        appBar: AppBar(
+          title: Text(titleText, overflow: TextOverflow.ellipsis),
+          leading: BackButton(
+            onPressed: () {
+              if (activeFolder != null) {
+                catFolderFilter.value = null;
+              } else {
+                catFilter.value = null;
+              }
+            },
+          ),
+          actions: [
+            IconButton(
+              tooltip: tr('تحديد متعدد', 'Multi-select'),
+              icon: const Icon(Icons.checklist_rtl_rounded),
+              onPressed: () => setState(() => _catSelectTrigger++),
+            ),
+            IconButton(
+              tooltip: byFolder ? tr('عرض كل الملفات مباشرة', 'Flat list') : tr('عرض حسب المجلدات', 'Group by folder'),
+              icon: Icon(byFolder ? Icons.view_list_rounded : Icons.folder_copy_outlined),
+              onPressed: () {
+                catFolderFilter.value = null;
+                AppState.setCategoryByFolder(!byFolder);
+              },
+            ),
+            IconButton(
+              tooltip: tr('حجم المصغّرات', 'Thumbnail size'),
+              icon: const Icon(Icons.photo_size_select_large),
+              onPressed: () => showThumbSizeSheet(context),
+            ),
+            IconButton(
+              tooltip: isGrid ? tr('عرض قائمة', 'List view') : tr('عرض شبكة', 'Grid view'),
+              icon: Icon(isGrid ? Icons.view_list_rounded : Icons.grid_view_rounded),
+              onPressed: () => AppState.setFilesGridView(!isGrid),
+            ),
+            sortButton(),
+          ],
+        ),
+        body: index.value == null
+            ? const Center(child: CircularProgressIndicator())
+            : RefreshIndicator(
+                onRefresh: loadIndex,
+                child: SelectableFileList(
+                  list,
+                  showOpenLocation: true,
+                  externalSelectTrigger: _catSelectTrigger,
+                  topBanner: activeFolder != null
+                      ? Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          color: cs.surfaceContainerLow,
+                          child: Row(children: [
+                            Icon(volumeIcon(volumeForPath(activeFolder)), size: 15, color: cs.primary),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                '${friendlyVolumeTitle(volumeForPath(activeFolder))} • $activeFolder',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                              ),
+                            ),
+                          ]),
+                        )
+                      : null,
+                ),
+              ),
+      );
+    }
+
+    // Grouped-by-Folder Category View (Default!)
+    final grouped = <String, List<FInfo>>{};
+    for (final f in allOfCat) {
+      final d = p.dirname(f.path);
+      grouped.putIfAbsent(d, () => []).add(f);
+    }
+    final folderEntries = grouped.entries.toList()
+      ..sort((a, b) {
+        final ca = switch (AppState.sortBy.value) {
+          SortBy.name => p.basename(a.key).toLowerCase().compareTo(p.basename(b.key).toLowerCase()),
+          SortBy.size => a.value.fold<int>(0, (x, e) => x + e.size).compareTo(b.value.fold<int>(0, (x, e) => x + e.size)),
+          _ => a.value.map((e) => e.modified).reduce((x, y) => x.isAfter(y) ? x : y)
+              .compareTo(b.value.map((e) => e.modified).reduce((x, y) => x.isAfter(y) ? x : y)),
+        };
+        return AppState.asc.value ? ca : -ca;
+      });
+
+    final selectedFilePaths = <String>[
+      for (final d in _catFolderSel)
+        for (final f in (grouped[d] ?? const <FInfo>[])) f.path,
+    ];
+
+    return Scaffold(
+      appBar: _catFolderSelecting
+          ? AppBar(
+              leading: IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () => setState(() {
+                  _catFolderSel.clear();
+                  _manualCatFolderSelecting = false;
+                }),
+              ),
+              title: Text('${_catFolderSel.length} ${tr('مجلد محدد', 'folder(s)')} (${selectedFilePaths.length})'),
+              actions: [
+                TextButton.icon(
+                  icon: Icon(_catFolderSel.length == folderEntries.length ? Icons.deselect : Icons.select_all),
+                  label: Text(_catFolderSel.length == folderEntries.length ? tr('إلغاء', 'None') : tr('الكل', 'All')),
+                  onPressed: () => setState(() {
+                    if (_catFolderSel.length == folderEntries.length) {
+                      _catFolderSel.clear();
+                    } else {
+                      _catFolderSel
+                        ..clear()
+                        ..addAll(folderEntries.map((e) => e.key));
+                    }
+                  }),
+                ),
+              ],
+            )
+          : AppBar(
+              title: Text('${t(cat.name)} (${tr('المجلدات', 'Folders')})'),
+              leading: BackButton(onPressed: () {
+                catFolderFilter.value = null;
+                catFilter.value = null;
+              }),
+              actions: [
+                IconButton(
+                  tooltip: tr('تحديد مجلدات', 'Select folders'),
+                  icon: const Icon(Icons.checklist_rtl_rounded),
+                  onPressed: () => setState(() => _manualCatFolderSelecting = true),
+                ),
+                IconButton(
+                  tooltip: tr('عرض كل الملفات مباشرة', 'Show all files flat'),
+                  icon: const Icon(Icons.view_list_rounded),
+                  onPressed: () => AppState.setCategoryByFolder(false),
+                ),
+                IconButton(
+                  tooltip: tr('حجم المصغّرات', 'Thumbnail size'),
+                  icon: const Icon(Icons.photo_size_select_large),
+                  onPressed: () => showThumbSizeSheet(context),
+                ),
+                IconButton(
+                  tooltip: isGrid ? tr('عرض قائمة', 'List view') : tr('عرض شبكة', 'Grid view'),
+                  icon: Icon(isGrid ? Icons.view_list_rounded : Icons.grid_view_rounded),
+                  onPressed: () => AppState.setFilesGridView(!isGrid),
+                ),
+                sortButton(),
+              ],
+            ),
+      body: index.value == null
+          ? const Center(child: CircularProgressIndicator())
+          : folderEntries.isEmpty
+              ? Center(child: Text(t('empty')))
+              : Column(children: [
+                  Expanded(
+                    child: RefreshIndicator(
+                      onRefresh: loadIndex,
+                      child: AppScrollbar(
+                        builder: (_, sc) {
+                          if (isGrid) {
+                            final cols = adaptiveCols(
+                              MediaQuery.sizeOf(context).width - (isWideScreen(context) ? 90 : 0),
+                              tileWidth: (thumbSz + 68).clamp(118, 185),
+                              min: 2,
+                              max: 6,
+                            );
+                            return GridView.builder(
+                              controller: sc,
+                              padding: const EdgeInsets.all(10),
+                              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: cols,
+                                childAspectRatio: 0.78,
+                                crossAxisSpacing: 8,
+                                mainAxisSpacing: 8,
+                              ),
+                              itemCount: folderEntries.length,
+                              itemBuilder: (_, i) {
+                                final e = folderEntries[i];
+                                final vol = volumeForPath(e.key);
+                                final lead = sorted(e.value).first;
+                                final sel = _catFolderSel.contains(e.key);
+                                return Card(
+                                  margin: EdgeInsets.zero,
+                                  color: sel ? cs.primaryContainer : null,
+                                  clipBehavior: Clip.antiAlias,
+                                  child: InkWell(
+                                    onTap: _catFolderSelecting
+                                        ? () => _toggleCatFolderSel(e.key)
+                                        : () => catFolderFilter.value = e.key,
+                                    onLongPress: () => _toggleCatFolderSel(e.key),
+                                    child: Stack(children: [
+                                      Padding(
+                                        padding: const EdgeInsets.fromLTRB(6, 10, 6, 6),
+                                        child: Column(children: [
+                                          Expanded(
+                                            child: Center(
+                                              child: CategoryFolderThumbnail(
+                                                leadFile: lead,
+                                                count: e.value.length,
+                                                size: (thumbSz * 1.15).clamp(56, 126),
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(height: 5),
+                                          Text(
+                                            p.basename(e.key),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            textAlign: TextAlign.center,
+                                            style: const TextStyle(fontSize: 12.5),
+                                          ),
+                                          Text(
+                                            '${friendlyVolumeTitle(vol)} • ${e.value.length}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant),
+                                          ),
+                                        ]),
+                                      ),
+                                      if (_catFolderSelecting)
+                                        Positioned(
+                                          top: 4,
+                                          right: 4,
+                                          child: Icon(
+                                            sel ? Icons.check_circle : Icons.radio_button_unchecked,
+                                            color: sel ? cs.primary : Colors.grey,
+                                            size: 22,
+                                          ),
+                                        ),
+                                    ]),
+                                  ),
+                                );
+                              },
+                            );
+                          }
+                          return ListView.builder(
+                            controller: sc,
+                            itemCount: folderEntries.length,
+                            itemBuilder: (_, i) {
+                              final e = folderEntries[i];
+                              final dirPath = e.key;
+                              final filesInDir = e.value;
+                              final lead = sorted(filesInDir).first;
+                              final vol = volumeForPath(dirPath);
+                              final totalBytes = filesInDir.fold<int>(0, (acc, x) => acc + x.size);
+                              final relParent = dirPath.startsWith(vol.path)
+                                  ? dirPath.substring(vol.path.length).replaceFirst(RegExp(r'^/'), '')
+                                  : dirPath;
+                              final sel = _catFolderSel.contains(dirPath);
+                              return Material(
+                                color: sel ? cs.primaryContainer.withValues(alpha: 0.48) : Colors.transparent,
+                                child: InkWell(
+                                  onTap: _catFolderSelecting
+                                      ? () => _toggleCatFolderSel(dirPath)
+                                      : () => catFolderFilter.value = dirPath,
+                                  onLongPress: () => _toggleCatFolderSel(dirPath),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                    child: Row(children: [
+                                      Stack(children: [
+                                        CategoryFolderThumbnail(leadFile: lead, count: filesInDir.length, size: thumbSz),
+                                        if (_catFolderSelecting)
+                                          Positioned.fill(
+                                            child: DecoratedBox(
+                                              decoration: BoxDecoration(
+                                                color: sel ? cs.primary.withValues(alpha: 0.35) : Colors.black.withValues(alpha: 0.14),
+                                                borderRadius: BorderRadius.circular(12),
+                                                border: Border.all(color: sel ? cs.primary : Colors.white70, width: 2),
+                                              ),
+                                              child: Align(
+                                                alignment: Alignment.topRight,
+                                                child: Padding(
+                                                  padding: const EdgeInsets.all(2),
+                                                  child: Icon(sel ? Icons.check_circle : Icons.radio_button_unchecked, color: Colors.white, size: 20),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                      ]),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                          Text(
+                                            p.basename(dirPath),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(fontSize: 15),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Row(children: [
+                                            Icon(volumeIcon(vol), size: 13, color: cs.primary),
+                                            const SizedBox(width: 4),
+                                            Expanded(
+                                              child: Text(
+                                                relParent.isEmpty ? friendlyVolumeTitle(vol) : '${friendlyVolumeTitle(vol)} / $relParent',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                                              ),
+                                            ),
+                                          ]),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            '${filesInDir.length} ${t(cat.name)} • ${fmtSize(totalBytes)}',
+                                            style: TextStyle(fontSize: 11.5, color: cs.primary),
+                                          ),
+                                        ]),
+                                      ),
+                                      if (!_catFolderSelecting)
+                                        const Icon(Icons.chevron_left, color: Colors.grey),
+                                    ]),
+                                  ),
+                                ),
+                              );
+                            },
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                  if (_catFolderSelecting)
+                    MultiSelectActionBar(
+                      paths: selectedFilePaths,
+                      onClearSelection: () => setState(() {
+                        _catFolderSel.clear();
+                        _manualCatFolderSelecting = false;
+                      }),
+                    ),
+                ]),
     );
   }
 
@@ -1005,31 +1912,26 @@ class _FilesTabState extends State<FilesTab> {
       listenable: Listenable.merge([
         curDir,
         catFilter,
+        catFolderFilter,
         index,
+        storageVolumes,
         AppState.lang,
         AppState.sortBy,
         AppState.asc,
         AppState.filesGridView,
         AppState.showHiddenFiles,
+        AppState.thumbSize,
+        AppState.categoryByFolder,
         fileManagerRev,
       ]),
       builder: (_, _) {
         final cat = catFilter.value;
         if (cat != null) {
-          final l = (index.value ?? []).where((f) => f.type == cat).toList();
-          return Scaffold(
-            appBar: AppBar(
-              title: Text(t(cat.name)),
-              leading: BackButton(onPressed: () => catFilter.value = null),
-              actions: [sortButton()],
-            ),
-            body: index.value == null
-                ? const Center(child: CircularProgressIndicator())
-                : RefreshIndicator(onRefresh: loadIndex, child: FileList(l, showOpenLocation: true)),
-          );
+          return _buildCategoryView(context, cat);
         }
 
         final dir = Directory(curDir.value);
+        final atVolRoot = isVolumeRoot(curDir.value);
         List<FileSystemEntity> ents = [];
         try {
           ents = dir.listSync(followLinks: false).where((e) {
@@ -1046,18 +1948,27 @@ class _FilesTabState extends State<FilesTab> {
           for (final f in files) f.path,
         ];
         final isGrid = AppState.filesGridView.value;
+        final thumbSz = AppState.thumbSize.value;
 
         return PopScope(
           canPop: !_selecting,
           onPopInvokedWithResult: (didPop, _) {
-            if (!didPop && _selecting) setState(_selected.clear);
+            if (!didPop && _selecting) {
+              setState(() {
+                _selected.clear();
+                _manualSelecting = false;
+              });
+            }
           },
           child: Scaffold(
             appBar: _selecting
                 ? AppBar(
                     leading: IconButton(
                       icon: const Icon(Icons.close),
-                      onPressed: () => setState(_selected.clear),
+                      onPressed: () => setState(() {
+                        _selected.clear();
+                        _manualSelecting = false;
+                      }),
                     ),
                     title: Text('${_selected.length} ${tr('محدد', 'selected')}'),
                     actions: [
@@ -1079,9 +1990,17 @@ class _FilesTabState extends State<FilesTab> {
                     ],
                   )
                 : AppBar(
-                    title: Text(curDir.value == root ? t('files') : p.basename(curDir.value), overflow: TextOverflow.ellipsis),
-                    leading: curDir.value == root ? null : BackButton(onPressed: () => curDir.value = p.dirname(curDir.value)),
+                    title: Text(
+                      atVolRoot ? friendlyVolumeTitle(volumeForPath(curDir.value)) : p.basename(curDir.value),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    leading: atVolRoot ? null : BackButton(onPressed: () => curDir.value = p.dirname(curDir.value)),
                     actions: [
+                      IconButton(
+                        tooltip: tr('تحديد متعدد', 'Multi-select'),
+                        icon: const Icon(Icons.checklist_rtl_rounded),
+                        onPressed: () => setState(() => _manualSelecting = true),
+                      ),
                       IconButton(
                         tooltip: tr('مجلد جديد', 'New folder'),
                         icon: const Icon(Icons.create_new_folder_outlined),
@@ -1096,6 +2015,8 @@ class _FilesTabState extends State<FilesTab> {
                       PopupMenuButton<String>(
                         onSelected: (v) {
                           switch (v) {
+                            case 'thumb_size':
+                              showThumbSizeSheet(context);
                             case 'new_txt':
                               createNewTextFileDialog(context, curDir.value);
                             case 'hidden':
@@ -1107,13 +2028,14 @@ class _FilesTabState extends State<FilesTab> {
                           }
                         },
                         itemBuilder: (_) => [
+                          PopupMenuItem(value: 'thumb_size', child: Text(tr('حجم الصور المصغّرة', 'Thumbnail size'))),
                           PopupMenuItem(value: 'new_txt', child: Text(tr('ملف نصي جديد', 'New text file'))),
                           CheckedPopupMenuItem(
                             value: 'hidden',
                             checked: AppState.showHiddenFiles.value,
                             child: Text(tr('إظهار الملفات المخفية', 'Show hidden files')),
                           ),
-                          PopupMenuItem(value: 'refresh', child: Text(tr('تحديث', 'Refresh'))),
+                          PopupMenuItem(value: 'refresh', child: Text(tr('تحديث وفحص SD/USB', 'Refresh & scan drives'))),
                           PopupMenuItem(value: 'info', child: Text(tr('معلومات المجلد', 'Folder info'))),
                         ],
                       ),
@@ -1124,7 +2046,7 @@ class _FilesTabState extends State<FilesTab> {
               Expanded(
                 child: RefreshIndicator(
                   onRefresh: () async => bumpFileManager(),
-                  child: (folders.isEmpty && files.isEmpty && curDir.value != root)
+                  child: (folders.isEmpty && files.isEmpty && !atVolRoot)
                       ? ListView(children: [
                           const SizedBox(height: 120),
                           Center(child: Text(t('empty'))),
@@ -1136,22 +2058,28 @@ class _FilesTabState extends State<FilesTab> {
                                 ...folders,
                                 for (final f in files) File(f.path),
                               ];
+                              final cols = adaptiveCols(
+                                MediaQuery.sizeOf(context).width - (isWideScreen(context) ? 90 : 0),
+                                tileWidth: (thumbSz + 58).clamp(108, 175),
+                                min: 2,
+                                max: 7,
+                              );
                               return CustomScrollView(
                                 controller: sc,
                                 slivers: [
-                                  if (curDir.value == root)
+                                  if (atVolRoot)
                                     SliverToBoxAdapter(child: _buildStorageAndShortcuts(context)),
                                   SliverPadding(
                                     padding: const EdgeInsets.all(10),
                                     sliver: SliverGrid(
-                                      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                                        crossAxisCount: 3,
+                                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                                        crossAxisCount: cols,
                                         childAspectRatio: 0.78,
                                         crossAxisSpacing: 8,
                                         mainAxisSpacing: 8,
                                       ),
                                       delegate: SliverChildBuilderDelegate(
-                                        (_, i) => _buildGridItem(context, allEnts[i], files),
+                                        (_, i) => _buildGridItem(context, allEnts[i], files, thumbSz),
                                         childCount: allEnts.length,
                                       ),
                                     ),
@@ -1162,7 +2090,7 @@ class _FilesTabState extends State<FilesTab> {
                             return ListView(
                               controller: sc,
                               children: [
-                                if (curDir.value == root) _buildStorageAndShortcuts(context),
+                                if (atVolRoot) _buildStorageAndShortcuts(context),
                                 for (final d in folders) _buildFolderTile(context, d),
                                 for (final f in files)
                                   FileTile(
@@ -1172,6 +2100,7 @@ class _FilesTabState extends State<FilesTab> {
                                     selectionMode: _selecting,
                                     onSelectToggle: () => _toggleSelect(f.path),
                                     onLongPressSelect: () => _toggleSelect(f.path),
+                                    onStartSelect: () => _toggleSelect(f.path),
                                   ),
                                 const SizedBox(height: 20),
                               ],
@@ -1181,7 +2110,14 @@ class _FilesTabState extends State<FilesTab> {
                 ),
               ),
               if (_selecting)
-                _buildMultiSelectBar(context)
+                MultiSelectActionBar(
+                  paths: _selected.toList(),
+                  currentDir: curDir.value,
+                  onClearSelection: () => setState(() {
+                    _selected.clear();
+                    _manualSelecting = false;
+                  }),
+                )
               else
                 ClipboardPasteBar(currentDir: curDir.value),
             ]),
@@ -1200,7 +2136,7 @@ class FavsTab extends StatelessWidget {
       listenable: Listenable.merge([AppState.favs, AppState.lang, AppState.sortBy, AppState.asc, fileManagerRev]),
       builder: (_, _) => Scaffold(
         appBar: AppBar(title: Text(t('favs')), actions: [sortButton()]),
-        body: FileList(
+        body: SelectableFileList(
           AppState.favs.value.where((x) => File(x).existsSync()).map(infoOf).toList(),
           showOpenLocation: true,
         ),
@@ -1218,6 +2154,29 @@ class SettingsTab extends StatelessWidget {
         PdfSaveMode.copy => tr('التعديل في نسخة جديدة دائماً', 'Always edit in a new copy'),
       };
 
+  Widget _dockSelector(BuildContext context, String label, BarDock value, ValueChanged<BarDock> onChanged) =>
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(label, style: const TextStyle(fontSize: 13.5)),
+          const SizedBox(height: 6),
+          Wrap(spacing: 8, runSpacing: 6, children: [
+            for (final d in [
+              (BarDock.top, Icons.border_top_rounded, tr('فوق', 'Top')),
+              (BarDock.bottom, Icons.border_bottom_rounded, tr('تحت', 'Bottom')),
+              (BarDock.right, Icons.border_right_rounded, tr('اليمين', 'Right')),
+              (BarDock.left, Icons.border_left_rounded, tr('اليسار', 'Left')),
+            ])
+              ChoiceChip(
+                avatar: Icon(d.$2, size: 17),
+                label: Text(d.$3),
+                selected: value == d.$1,
+                onSelected: (_) => onChanged(d.$1),
+              ),
+          ]),
+        ]),
+      );
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -1229,6 +2188,12 @@ class SettingsTab extends StatelessWidget {
         AppState.pdfSaveMode,
         AppState.autoSavePdf,
         AppState.scrollbarAlways,
+        AppState.fontScale,
+        AppState.thumbSize,
+        AppState.categoryByFolder,
+        AppState.pdfBarDock,
+        AppState.editBarDock,
+        AppState.tapPdfFullscreen,
         AppState.filePrefsRev,
       ]),
       builder: (_, _) {
@@ -1236,13 +2201,167 @@ class SettingsTab extends StatelessWidget {
         final savedMap = AppState.allFileSaveModes();
         final savedEntries = savedMap.entries.toList()
           ..sort((a, b) => p.basename(a.key).compareTo(p.basename(b.key)));
+        final fScale = AppState.fontScale.value;
+        final tSize = AppState.thumbSize.value;
+
         return Scaffold(
           appBar: AppBar(title: Text(t('settings'))),
           body: AppScrollbar(
             builder: (_, sc) => ListView(controller: sc, children: [
+              // ── App Font Size ──
+              ListTile(
+                leading: Icon(Icons.format_size_rounded, color: cs.primary),
+                title: Text(tr('حجم خط التطبيق', 'App font size'), style: TextStyle(color: cs.primary)),
+                trailing: TextButton.icon(
+                  icon: const Icon(Icons.restore, size: 18),
+                  label: Text(tr('الحجم الأصلي', 'Reset')),
+                  onPressed: () {
+                    AppState.resetFontScale();
+                    notifyCmd(context, tr('تمت استعادة حجم الخط الأصلي (100%)', 'Font size reset to 100%'), icon: Icons.format_size);
+                  },
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Row(children: [
+                    IconButton(
+                      icon: const Icon(Icons.remove_circle_outline),
+                      onPressed: () => AppState.setFontScale(fScale - 0.05),
+                    ),
+                    Expanded(
+                      child: Slider(
+                        min: 0.80,
+                        max: 1.45,
+                        divisions: 13,
+                        value: fScale.clamp(0.80, 1.45),
+                        onChanged: AppState.setFontScale,
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.add_circle_outline),
+                      onPressed: () => AppState.setFontScale(fScale + 0.05),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: cs.primaryContainer,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text('${(fScale * 100).round()}%'),
+                    ),
+                  ]),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      tr('معاينة: هذا شكل خط تطبيق View All بالحجم الحالي', 'Preview: View All text at current scale'),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                ]),
+              ),
+              const Divider(),
+
+              // ── Thumbnail Size ──
+              ListTile(
+                leading: Icon(Icons.photo_size_select_large, color: cs.primary),
+                title: Text(tr('حجم الصور المصغّرة للملفات', 'File thumbnail size'), style: TextStyle(color: cs.primary)),
+                trailing: TextButton.icon(
+                  icon: const Icon(Icons.restore, size: 18),
+                  label: Text(tr('الأصلي', 'Reset')),
+                  onPressed: AppState.resetThumbSize,
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Column(children: [
+                  Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                    FolderThumbnail(size: tSize, radius: (tSize * 0.2).clamp(8, 18)),
+                    const SizedBox(width: 14),
+                    FileThumbnail(infoOf('/__preview__.pdf'), size: tSize, radius: (tSize * 0.2).clamp(8, 18)),
+                  ]),
+                  Row(children: [
+                    IconButton(
+                      icon: const Icon(Icons.remove_circle_outline),
+                      onPressed: () => AppState.setThumbSize(tSize - 5),
+                    ),
+                    Expanded(
+                      child: Slider(
+                        min: 44,
+                        max: 104,
+                        divisions: 12,
+                        value: tSize.clamp(44.0, 104.0),
+                        onChanged: AppState.setThumbSize,
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.add_circle_outline),
+                      onPressed: () => AppState.setThumbSize(tSize + 5),
+                    ),
+                    Text('${tSize.round()} px'),
+                  ]),
+                ]),
+              ),
+              const Divider(),
+
+              // ── Category Folder Grouping ──
+              ListTile(
+                leading: Icon(Icons.folder_copy_outlined, color: cs.primary),
+                title: Text(tr('ترتيب أقسام الملفات', 'Category file layout'), style: TextStyle(color: cs.primary)),
+              ),
+              RadioGroup<bool>(
+                groupValue: AppState.categoryByFolder.value,
+                onChanged: (v) {
+                  if (v != null) AppState.setCategoryByFolder(v);
+                },
+                child: Column(children: [
+                  RadioListTile<bool>(
+                    value: true,
+                    title: Text(tr('حسب المجلدات الموجودة فيها (افتراضي)', 'Grouped by containing folder (default)'), style: TextStyle(color: cs.onSurface)),
+                    subtitle: Text(tr('يظهر المجلدات التي بها ملفات هذا القسم، وبالضغط تفتح ملفاتها', 'Shows folders containing files of that type'), style: TextStyle(color: cs.onSurfaceVariant)),
+                  ),
+                  RadioListTile<bool>(
+                    value: false,
+                    title: Text(tr('عرض كل الملفات مباشرة (الشكل الأصلي)', 'Show all files flat (original)'), style: TextStyle(color: cs.onSurface)),
+                  ),
+                ]),
+              ),
+              const Divider(),
+
+              // ── PDF Editing, Fullscreen & Bar Docking ──
               ListTile(
                 leading: Icon(Icons.edit_document, color: cs.primary),
-                title: Text(tr('خيار التعديل على ملفات PDF', 'PDF editing choice'), style: TextStyle(color: cs.primary)),
+                title: Text(tr('خيارات وتعديل ملفات PDF', 'PDF editing & layout'), style: TextStyle(color: cs.primary)),
+              ),
+              SwitchListTile(
+                secondary: Icon(Icons.fullscreen_rounded, color: cs.primary),
+                title: Text(
+                  tr('إخفاء وإظهار الأشرطة بضغطة على PDF', 'Tap PDF to toggle fullscreen'),
+                  style: TextStyle(color: cs.onSurface),
+                ),
+                subtitle: Text(
+                  tr('ضغطة عادية على الصفحة تخفي كل الخيارات لعرض PDF كاملاً، وضغطة أخرى تعيد إظهارها',
+                      'Single tap hides all bars to view PDF fullscreen; tap again to restore'),
+                  style: TextStyle(color: cs.onSurfaceVariant),
+                ),
+                value: AppState.tapPdfFullscreen.value,
+                onChanged: AppState.setTapPdfFullscreen,
+              ),
+              _dockSelector(
+                context,
+                tr('مكان شريط التحكم الرئيسي في PDF', 'PDF main action bar position'),
+                AppState.pdfBarDock.value,
+                AppState.setPdfBarDock,
+              ),
+              _dockSelector(
+                context,
+                tr('مكان شريط أدوات التعديل في PDF', 'PDF editing toolbar position'),
+                AppState.editBarDock.value,
+                AppState.setEditBarDock,
               ),
               RadioGroup<PdfSaveMode>(
                 groupValue: AppState.pdfSaveMode.value,
@@ -1292,18 +2411,20 @@ class SettingsTab extends StatelessWidget {
               ),
               ListTile(
                 leading: Icon(Icons.restore, color: cs.primary),
-                title: Text(tr('استعادة ترتيب الأدوات الافتراضي', 'Reset custom tool orders'), style: TextStyle(color: cs.onSurface)),
+                title: Text(tr('استعادة ترتيب وإظهار جميع الأدوات', 'Reset tool order & visibility'), style: TextStyle(color: cs.onSurface)),
                 subtitle: Text(
-                  tr('يعيد ترتيب شريط التعديل وقائمة PDF وأدوات PDF الشاملة للوضع الأصلي',
-                      'Restores toolbar, PDF menu, and hub tool order'),
+                  tr('يُظهر كل الأدوات المخفية ويعيد ترتيب شريط التعديل وقائمة PDF وأدوات PDF الشاملة',
+                      'Shows all hidden tools and restores default order across all PDF panels'),
                   style: TextStyle(color: cs.onSurfaceVariant),
                 ),
                 onTap: () {
                   AppState.resetAllToolOrders();
-                  notifyCmd(context, tr('تمت استعادة الترتيب الافتراضي للأدوات', 'Tool orders reset'), icon: Icons.restore);
+                  notifyCmd(context, tr('تمت استعادة وإظهار جميع الأدوات', 'All tools restored'), icon: Icons.restore);
                 },
               ),
               const Divider(),
+
+              // ── Side Navigation Scrollbar ──
               ListTile(
                 leading: Icon(Icons.swap_vert_circle_outlined, color: cs.primary),
                 title: Text(tr('شريط التنقل الجانبي', 'Side navigation scrollbar'), style: TextStyle(color: cs.primary)),

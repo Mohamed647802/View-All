@@ -23,6 +23,9 @@ enum ThumbKind {
   favorite,
   share,
   tts,
+  addImage,
+  addPage,
+  note,
 }
 
 /// Expressive miniature visual thumbnail illustrating each PDF/image tool's purpose.
@@ -74,6 +77,9 @@ class ToolThumb extends StatelessWidget {
         ThumbKind.favorite => const Color(0xFFF9A825),
         ThumbKind.share => const Color(0xFF039BE5),
         ThumbKind.tts => const Color(0xFF7B1FA2),
+        ThumbKind.addImage => const Color(0xFF2E7D32),
+        ThumbKind.addPage => const Color(0xFF1976D2),
+        ThumbKind.note => const Color(0xFFF9A825),
       };
 }
 
@@ -405,6 +411,61 @@ class _ThumbPainter extends CustomPainter {
           ..strokeCap = StrokeCap.round;
         c.drawArc(Rect.fromCircle(center: Offset(w * 0.52, h * 0.5), radius: w * 0.16), -0.8, 1.6, false, wp);
         c.drawArc(Rect.fromCircle(center: Offset(w * 0.52, h * 0.5), radius: w * 0.3), -0.8, 1.6, false, wp);
+      case ThumbKind.addImage:
+        final pg = Rect.fromLTWH(w * 0.12, h * 0.1, w * 0.62, h * 0.78);
+        _page(c, pg, border: accent);
+        _photo(c, Rect.fromLTWH(w * 0.2, h * 0.24, w * 0.46, h * 0.42));
+        _badge(c, Offset(w * 0.74, h * 0.72), w * 0.18, accent, '+');
+      case ThumbKind.addPage:
+        final pg = Rect.fromLTWH(w * 0.16, h * 0.1, w * 0.56, h * 0.76);
+        _page(c, pg, border: accent);
+        _lines(c, pg, 4, color: accent.withValues(alpha: 0.45));
+        _badge(c, Offset(w * 0.74, h * 0.72), w * 0.18, accent, '+');
+      case ThumbKind.note:
+        final r = Rect.fromLTWH(w * 0.14, h * 0.14, w * 0.72, h * 0.72);
+        final rr = RRect.fromRectAndRadius(r, Radius.circular(w * 0.12));
+        c.drawRRect(rr, Paint()..color = const Color(0xFFFFF176));
+        c.drawRRect(
+          rr,
+          Paint()
+            ..color = const Color(0xFFF57F17)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.4,
+        );
+        c.drawRect(
+          Rect.fromLTWH(r.left, r.top, r.width, r.height * 0.2),
+          Paint()..color = const Color(0xFFFBC02D),
+        );
+        final fold = Path()
+          ..moveTo(r.right - w * 0.2, r.bottom)
+          ..lineTo(r.right, r.bottom - h * 0.2)
+          ..lineTo(r.right - w * 0.2, r.bottom - h * 0.2)
+          ..close();
+        c.drawPath(fold, Paint()..color = const Color(0xFFF9A825));
+        final scrib = Path()
+          ..moveTo(r.left + w * 0.12, r.top + h * 0.36)
+          ..quadraticBezierTo(r.left + w * 0.32, r.top + h * 0.28, r.left + w * 0.46, r.top + h * 0.42)
+          ..quadraticBezierTo(r.left + w * 0.56, r.top + h * 0.5, r.left + w * 0.62, r.top + h * 0.36);
+        c.drawPath(
+          scrib,
+          Paint()
+            ..color = const Color(0xFFE53935)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.8
+            ..strokeCap = StrokeCap.round,
+        );
+        c.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(r.left + w * 0.12, r.top + h * 0.48, w * 0.3, h * 0.2),
+            Radius.circular(w * 0.05),
+          ),
+          Paint()..color = const Color(0xFF43A047),
+        );
+        c.drawCircle(
+          Offset(r.left + w * 0.33, r.top + h * 0.54),
+          w * 0.04,
+          Paint()..color = const Color(0xFFFFEE58),
+        );
     }
   }
 

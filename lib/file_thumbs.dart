@@ -63,8 +63,8 @@ Future<String?> _decodeExoticImageToCache(Map<String, String> args) async {
     final decoded = img.decodeImage(bytes);
     if (decoded == null) return null;
     final baked = img.bakeOrientation(decoded);
-    final resized = (baked.width > 180 || baked.height > 180)
-        ? img.copyResize(baked, width: baked.width >= baked.height ? 180 : null, height: baked.height > baked.width ? 180 : null)
+    final resized = (baked.width > 256 || baked.height > 256)
+        ? img.copyResize(baked, width: baked.width >= baked.height ? 256 : null, height: baked.height > baked.width ? 256 : null)
         : baked;
     await outFile.parent.create(recursive: true);
     await outFile.writeAsBytes(img.encodePng(resized), flush: true);
@@ -156,6 +156,91 @@ class FolderThumbnail extends StatelessWidget {
         ],
       ),
       child: Icon(Icons.folder_rounded, color: Colors.white, size: size * 0.62),
+    );
+  }
+}
+
+/// Folder thumbnail showing a miniature preview of the lead file + matching count badge.
+class CategoryFolderThumbnail extends StatelessWidget {
+  final FInfo leadFile;
+  final int count;
+  final double size;
+  final double radius;
+  const CategoryFolderThumbnail({
+    required this.leadFile,
+    required this.count,
+    this.size = 62,
+    this.radius = 12,
+    super.key,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = colorOf(leadFile.type);
+    return SizedBox(
+      width: size,
+      height: size,
+      child: Stack(clipBehavior: Clip.none, children: [
+        Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFFFFCA28), Color(0xFFF57C00)],
+            ),
+            borderRadius: BorderRadius.circular(radius),
+            boxShadow: [
+              BoxShadow(
+                color: const Color(0xFFF57C00).withValues(alpha: 0.28),
+                blurRadius: 4,
+                offset: const Offset(0, 2),
+              ),
+            ],
+          ),
+          child: Center(
+            child: Container(
+              width: size * 0.72,
+              height: size * 0.72,
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular((radius * 0.7).clamp(4.0, 12.0)),
+                boxShadow: [
+                  BoxShadow(color: Colors.black.withValues(alpha: 0.2), blurRadius: 3),
+                ],
+              ),
+              child: FileThumbnail(
+                leadFile,
+                size: size * 0.72,
+                radius: (radius * 0.7).clamp(4.0, 12.0),
+              ),
+            ),
+          ),
+        ),
+        Positioned(
+          left: -2,
+          top: -2,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+            decoration: BoxDecoration(
+              color: accent,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.white, width: 1.3),
+            ),
+            child: Text(
+              '$count',
+              style: TextStyle(
+                fontFamily: 'Tajawal',
+                color: Colors.white,
+                fontSize: (size * 0.165).clamp(8.5, 11.5),
+                fontWeight: FontWeight.w900,
+                height: 1.05,
+              ),
+            ),
+          ),
+        ),
+      ]),
     );
   }
 }
@@ -313,7 +398,7 @@ class _FileThumbnailState extends State<FileThumbnail> {
   }
 
   Widget _buildImage() {
-    final cw = (widget.size * 3).round().clamp(96, 360);
+    final cw = (widget.size * 3).round().clamp(96, 480);
     if (_isStandardImage) {
       return _clip(
         Container(
@@ -394,7 +479,7 @@ class _FileThumbnailState extends State<FileThumbnail> {
               File(res),
               fit: BoxFit.cover,
               alignment: Alignment.topCenter,
-              cacheWidth: (widget.size * 3).round().clamp(96, 320),
+              cacheWidth: (widget.size * 3).round().clamp(96, 480),
               errorBuilder: (_, _, _) => _pdfFallback(),
             ),
             _pillBadge('PDF', const Color(0xFFE53935)),
@@ -425,7 +510,7 @@ class _FileThumbnailState extends State<FileThumbnail> {
           Image.file(
             File(res),
             fit: BoxFit.cover,
-            cacheWidth: (widget.size * 3).round().clamp(96, 320),
+            cacheWidth: (widget.size * 3).round().clamp(96, 480),
             errorBuilder: (_, _, _) => _videoFallback(),
           ),
           DecoratedBox(
@@ -477,7 +562,7 @@ class _FileThumbnailState extends State<FileThumbnail> {
           Image.file(
             File(res),
             fit: BoxFit.cover,
-            cacheWidth: (widget.size * 3).round().clamp(96, 320),
+            cacheWidth: (widget.size * 3).round().clamp(96, 480),
             errorBuilder: (_, _, _) => _audioFallback(),
           ),
           Align(

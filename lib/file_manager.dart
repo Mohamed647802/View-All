@@ -11,6 +11,7 @@ import 'core.dart';
 import 'file_thumbs.dart';
 import 'image_convert.dart';
 import 'main.dart';
+import 'pdf_convert.dart';
 import 'pdf_tools.dart';
 import 'viewers.dart';
 
@@ -736,6 +737,7 @@ Future<void> showEntityInfoDialog(BuildContext context, String path) async {
           onPressed: () {
             Navigator.pop(dc);
             catFilter.value = null;
+                    catFolderFilter.value = null;
             curDir.value = p.dirname(path);
             tabIdx.value = 1;
           },
@@ -764,6 +766,7 @@ Future<void> showFileOrFolderActionsSheet(
   FileSystemEntity entity, {
   List<FInfo>? siblings,
   bool showOpenLocation = false,
+  VoidCallback? onStartSelect,
 }) async {
   final path = entity.path;
   final isDir = entity is Directory || FileSystemEntity.typeSync(path) == FileSystemEntityType.directory;
@@ -800,6 +803,15 @@ Future<void> showFileOrFolderActionsSheet(
           Flexible(
             child: SingleChildScrollView(
               child: Column(mainAxisSize: MainAxisSize.min, children: [
+                if (onStartSelect != null)
+                  ListTile(
+                    leading: const Icon(Icons.checklist_rtl_rounded, color: Colors.blue),
+                    title: Text(tr('تحديد متعدد', 'Select multiple')),
+                    onTap: () {
+                      Navigator.pop(b);
+                      onStartSelect();
+                    },
+                  ),
                 ListTile(
                   leading: const Icon(Icons.open_in_new_rounded, color: Colors.blue),
                   title: Text(tr('فتح', 'Open')),
@@ -807,6 +819,7 @@ Future<void> showFileOrFolderActionsSheet(
                     Navigator.pop(b);
                     if (isDir) {
                       catFilter.value = null;
+                      catFolderFilter.value = null;
                       curDir.value = path;
                       tabIdx.value = 1;
                     } else {
@@ -885,6 +898,7 @@ Future<void> showFileOrFolderActionsSheet(
                     Navigator.pop(b);
                     fileClipboard.value = FileClipState(paths: [path], isMove: false);
                     catFilter.value = null;
+                    catFolderFilter.value = null;
                     tabIdx.value = 1;
                     notifyCmd(context, tr('انتقل إلى المجلد المطلوب ثم اضغط "لصق هنا"', 'Navigate and tap Paste'), icon: Icons.copy);
                   },
@@ -896,6 +910,7 @@ Future<void> showFileOrFolderActionsSheet(
                     Navigator.pop(b);
                     fileClipboard.value = FileClipState(paths: [path], isMove: true);
                     catFilter.value = null;
+                    catFolderFilter.value = null;
                     tabIdx.value = 1;
                     notifyCmd(context, tr('انتقل إلى المجلد المطلوب ثم اضغط "لصق هنا"', 'Navigate and tap Paste'), icon: Icons.drive_file_move);
                   },
@@ -931,6 +946,7 @@ Future<void> showFileOrFolderActionsSheet(
                     onTap: () {
                       Navigator.pop(b);
                       catFilter.value = null;
+                    catFolderFilter.value = null;
                       curDir.value = p.dirname(path);
                       tabIdx.value = 1;
                     },
@@ -1025,3 +1041,564 @@ class ClipboardPasteBar extends StatelessWidget {
     );
   }
 }
+
+// ───────────────────────── Destination Folder Picker (Multi-Volume) ─────────────────────────
+
+Future<String?> pickDestinationFolderDialog(BuildContext context, {String? initialDir}) async {
+  await refreshVolumes();
+  var dirPath = initialDir ?? curDir.value;
+  if (!Directory(dirPath).existsSync()) {
+    dirPath = storageVolumes.value.first.path;
+  }
+  if (!context.mounted) return null;
+
+  return showModalBottomSheet<String>(
+    context: context,
+    isScrollControlled: true,
+    builder: (b) => StatefulBuilder(
+      builder: (ctx, set) {
+        final cs = Theme.of(ctx).colorScheme;
+        final vols = storageVolumes.value;
+        final activeVol = volumeForPath(dirPath);
+        final atRoot = isVolumeRoot(dirPath);
+        final dirs = <Directory>[];
+        try {
+          for (final e in Directory(dirPath).listSync(followLinks: false)) {
+            if (e is Directory && (AppState.showHiddenFiles.value || !p.basename(e.path).startsWith('.'))) {
+              dirs.add(e);
+            }
+          }
+          dirs.sort((a, c) => p.basename(a.path).toLowerCase().compareTo(p.basename(c.path).toLowerCase()));
+        } catch (_) {}
+
+        return SafeArea(
+          child: SizedBox(
+            height: MediaQuery.of(ctx).size.height * 0.78,
+            child: Column(children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 12, 8, 6),
+                child: Row(children: [
+                  if (!atRoot)
+                    IconButton(
+                      icon: const Icon(Icons.arrow_back),
+                      onPressed: () => set(() => dirPath = p.dirname(dirPath)),
+                    )
+                  else
+                    const Icon(Icons.folder_copy_rounded, color: Colors.blue),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Text(tr('اختر المجلد الوجهة', 'Choose destination folder'), style: const TextStyle(fontSize: 16)),
+                      Text(
+                        dirPath,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                      ),
+                    ]),
+                  ),
+                  IconButton(
+                    tooltip: tr('مجلد جديد', 'New folder'),
+                    icon: const Icon(Icons.create_new_folder_outlined),
+                    onPressed: () async {
+                      await createNewFolderDialog(ctx, dirPath);
+                      set(() {});
+                    },
+                  ),
+                  IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
+                ]),
+              ),
+              if (vols.length > 1)
+                SizedBox(
+                  height: 44,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                    itemCount: vols.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 6),
+                    itemBuilder: (_, i) {
+                      final v = vols[i];
+                      final sel = activeVol.path == v.path;
+                      return ChoiceChip(
+                        avatar: Icon(volumeIcon(v), size: 16),
+                        label: Text(friendlyVolumeTitle(v), style: const TextStyle(fontSize: 12)),
+                        selected: sel,
+                        onSelected: (_) => set(() => dirPath = v.path),
+                      );
+                    },
+                  ),
+                ),
+              const Divider(height: 1),
+              Expanded(
+                child: dirs.isEmpty
+                    ? Center(child: Text(tr('لا توجد مجلدات فرعية', 'No subfolders')))
+                    : ListView.builder(
+                        itemCount: dirs.length,
+                        itemBuilder: (_, i) {
+                          final d = dirs[i];
+                          return ListTile(
+                            leading: const FolderThumbnail(size: 40, radius: 9),
+                            title: Text(p.basename(d.path), maxLines: 1, overflow: TextOverflow.ellipsis),
+                            trailing: const Icon(Icons.chevron_left),
+                            onTap: () => set(() => dirPath = d.path),
+                          );
+                        },
+                      ),
+              ),
+              Container(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerLow,
+                  border: Border(top: BorderSide(color: cs.outlineVariant)),
+                ),
+                child: Row(children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => Navigator.pop(b),
+                      child: Text(t('cancel')),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    flex: 2,
+                    child: FilledButton.icon(
+                      icon: const Icon(Icons.check_rounded),
+                      label: Text(tr('اختيار هذا المجلد', 'Select this folder')),
+                      onPressed: activeVol.readOnly ? null : () => Navigator.pop(b, dirPath),
+                    ),
+                  ),
+                ]),
+              ),
+            ]),
+          ),
+        );
+      },
+    ),
+  );
+}
+
+Future<bool> copyOrMoveDirectToFolder(
+  BuildContext context,
+  List<String> paths, {
+  required bool isMove,
+}) async {
+  if (paths.isEmpty) return false;
+  final dest = await pickDestinationFolderDialog(context);
+  if (dest == null || !context.mounted) return false;
+  fileClipboard.value = FileClipState(paths: paths, isMove: isMove);
+  await pasteClipboardInto(context, dest);
+  return true;
+}
+
+// ───────────────────────── Batch Info & Full Batch Actions ─────────────────────────
+
+Map<String, dynamic> _scanBatchStats(List<String> paths) {
+  var files = 0, folders = 0, bytes = 0;
+  final byType = <int, int>{};
+  void walkDir(Directory d) {
+    try {
+      for (final e in d.listSync(followLinks: false)) {
+        if (e is Directory) {
+          folders++;
+          walkDir(e);
+        } else if (e is File) {
+          files++;
+          try {
+            bytes += e.lengthSync();
+          } catch (_) {}
+          final ty = typeOf(e.path).index;
+          byType[ty] = (byType[ty] ?? 0) + 1;
+        }
+      }
+    } catch (_) {}
+  }
+
+  for (final x in paths) {
+    final t = FileSystemEntity.typeSync(x, followLinks: false);
+    if (t == FileSystemEntityType.directory) {
+      folders++;
+      walkDir(Directory(x));
+    } else if (t == FileSystemEntityType.file) {
+      files++;
+      try {
+        bytes += File(x).lengthSync();
+      } catch (_) {}
+      final ty = typeOf(x).index;
+      byType[ty] = (byType[ty] ?? 0) + 1;
+    }
+  }
+  return {'files': files, 'folders': folders, 'bytes': bytes, 'byType': byType};
+}
+
+Future<void> showBatchInfoDialog(BuildContext context, List<String> paths) async {
+  if (paths.isEmpty) return;
+  final vols = paths.map((x) => friendlyVolumeTitle(volumeForPath(x))).toSet().join('، ');
+  await showDialog(
+    context: context,
+    builder: (dc) => AlertDialog(
+      icon: const Icon(Icons.info_outline_rounded, color: Colors.blue, size: 34),
+      title: Text(tr('معلومات العناصر المحددة', 'Selected items info'), textAlign: TextAlign.center),
+      content: FutureBuilder<Map<String, dynamic>>(
+        future: compute(_scanBatchStats, paths),
+        builder: (_, snap) {
+          if (!snap.hasData) {
+            return const SizedBox(height: 80, child: Center(child: CircularProgressIndicator()));
+          }
+          final st = snap.data!;
+          final byType = (st['byType'] as Map<int, int>);
+          return SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              _infoRow(tr('العناصر المحددة', 'Selected'), '${paths.length}'),
+              _infoRow(tr('إجمالي الملفات', 'Total files'), '${st['files']}'),
+              if ((st['folders'] as int) > 0) _infoRow(tr('المجلدات', 'Folders'), '${st['folders']}'),
+              _infoRow(tr('الحجم الكلي', 'Total size'), '${fmtSize(st['bytes'] as int)} (${st['bytes']} B)'),
+              _infoRow(tr('وحدة التخزين', 'Storage'), vols),
+              if (byType.isNotEmpty) ...[
+                const Divider(),
+                for (final e in byType.entries)
+                  _infoRow(t(FType.values[e.key].name), '${e.value} ${tr('ملف', 'file(s)')}'),
+              ],
+            ]),
+          );
+        },
+      ),
+      actions: [
+        TextButton.icon(
+          icon: const Icon(Icons.copy, size: 17),
+          label: Text(tr('نسخ المسارات', 'Copy paths')),
+          onPressed: () {
+            Clipboard.setData(ClipboardData(text: paths.join('\n')));
+            notifyCmd(dc, tr('تم نسخ جميع المسارات', 'Paths copied'), icon: Icons.copy);
+          },
+        ),
+        FilledButton(onPressed: () => Navigator.pop(dc), child: Text(t('ok'))),
+      ],
+    ),
+  );
+}
+
+Future<void> _duplicateEntitiesBatch(BuildContext context, List<String> paths) async {
+  final ok = await busy<int>(context, (st) async {
+    var done = 0;
+    for (var i = 0; i < paths.length; i++) {
+      final src = paths[i];
+      st('${i + 1}/${paths.length}');
+      final isDir = FileSystemEntity.typeSync(src) == FileSystemEntityType.directory;
+      try {
+        final dst = await _uniqueEntityPath(p.dirname(src), p.basename(src), isDir);
+        if (isDir) {
+          await _copyDirectorySync(Directory(src), Directory(dst));
+        } else {
+          await File(src).copy(dst);
+        }
+        done++;
+      } catch (_) {}
+    }
+    return done;
+  });
+  if (ok != null && context.mounted) {
+    bumpFileManager();
+    notifyCmd(context, tr('تم تكرار $ok عنصر', 'Duplicated $ok item(s)'), icon: Icons.file_copy);
+  }
+}
+
+void _batchSetFavorites(BuildContext context, List<String> filePaths, {required bool add}) {
+  final l = [...AppState.favs.value];
+  var changed = 0;
+  for (final path in filePaths) {
+    if (add) {
+      if (!l.contains(path)) {
+        l.insert(0, path);
+        changed++;
+      }
+    } else {
+      if (l.remove(path)) changed++;
+    }
+  }
+  AppState.favs.value = l;
+  AppState.prefs.setStringList('favs', l);
+  notifyCmd(
+    context,
+    add
+        ? tr('تمت إضافة $changed ملف إلى المفضلة', 'Added $changed to favorites')
+        : tr('تمت إزالة $changed ملف من المفضلة', 'Removed $changed from favorites'),
+    icon: Icons.star,
+  );
+}
+
+Future<void> showBatchActionsSheet(
+  BuildContext context,
+  List<String> paths, {
+  String? currentDir,
+  required VoidCallback onClearSelection,
+}) async {
+  if (paths.isEmpty) return;
+  final filePaths = paths.where((x) => FileSystemEntity.typeSync(x) == FileSystemEntityType.file).toList();
+  final pdfs = filePaths.where((x) => typeOf(x) == FType.pdf).toList();
+  final imgs = filePaths.where((x) => typeOf(x) == FType.image).toList();
+  final allFav = filePaths.isNotEmpty && filePaths.every((x) => AppState.favs.value.contains(x));
+
+  await showModalBottomSheet(
+    context: context,
+    isScrollControlled: true,
+    builder: (b) => SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: MediaQuery.of(b).size.height * 0.85),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 10, 10),
+            child: Row(children: [
+              const Icon(Icons.checklist_rtl_rounded, color: Colors.blue),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  tr('إجراءات على ${paths.length} عنصر محدد', 'Actions for ${paths.length} selected'),
+                  style: const TextStyle(fontSize: 16),
+                ),
+              ),
+              IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
+            ]),
+          ),
+          const Divider(height: 1),
+          Flexible(
+            child: SingleChildScrollView(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                ListTile(
+                  leading: const Icon(Icons.drive_file_move_rounded, color: Colors.blue),
+                  title: Text(tr('نقل مباشر إلى مجلد...', 'Move directly to folder...')),
+                  subtitle: Text(tr('يدعم الهاتف وبطاقة SD وفلاشة USB', 'Supports phone, SD card & USB')),
+                  onTap: () async {
+                    Navigator.pop(b);
+                    final done = await copyOrMoveDirectToFolder(context, paths, isMove: true);
+                    if (done) onClearSelection();
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.copy_all_rounded, color: Colors.teal),
+                  title: Text(tr('نسخ مباشر إلى مجلد...', 'Copy directly to folder...')),
+                  subtitle: Text(tr('يدعم الهاتف وبطاقة SD وفلاشة USB', 'Supports phone, SD card & USB')),
+                  onTap: () async {
+                    Navigator.pop(b);
+                    final done = await copyOrMoveDirectToFolder(context, paths, isMove: false);
+                    if (done) onClearSelection();
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.content_copy_rounded),
+                  title: Text(tr('نسخ إلى الحافظة (لصق لاحقاً)', 'Copy to clipboard')),
+                  onTap: () {
+                    Navigator.pop(b);
+                    fileClipboard.value = FileClipState(paths: paths, isMove: false);
+                    onClearSelection();
+                    catFilter.value = null;
+                    catFolderFilter.value = null;
+                    tabIdx.value = 1;
+                    notifyCmd(context, tr('اختر المجلد ثم اضغط "لصق هنا"', 'Navigate and tap Paste'), icon: Icons.copy);
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.content_cut_rounded),
+                  title: Text(tr('نقل (قص) إلى الحافظة', 'Move (cut) to clipboard')),
+                  onTap: () {
+                    Navigator.pop(b);
+                    fileClipboard.value = FileClipState(paths: paths, isMove: true);
+                    onClearSelection();
+                    catFilter.value = null;
+                    catFolderFilter.value = null;
+                    tabIdx.value = 1;
+                    notifyCmd(context, tr('اختر المجلد ثم اضغط "لصق هنا"', 'Navigate and tap Paste'), icon: Icons.drive_file_move);
+                  },
+                ),
+                if (filePaths.isNotEmpty)
+                  ListTile(
+                    leading: const Icon(Icons.share_rounded, color: Colors.lightBlue),
+                    title: Text(tr('مشاركة الملفات المحددة (${filePaths.length})', 'Share selected')),
+                    onTap: () {
+                      Navigator.pop(b);
+                      sharePaths(filePaths);
+                      onClearSelection();
+                    },
+                  ),
+                ListTile(
+                  leading: const Icon(Icons.folder_zip_outlined, color: Colors.amber),
+                  title: Text(tr('ضغط العناصر في ملف ZIP', 'Compress to ZIP')),
+                  onTap: () async {
+                    Navigator.pop(b);
+                    await compressEntitiesToZip(context, paths, destDir: currentDir ?? p.dirname(paths.first));
+                    onClearSelection();
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.file_copy_outlined),
+                  title: Text(tr('تكرار العناصر في مكانها', 'Duplicate in place')),
+                  onTap: () async {
+                    Navigator.pop(b);
+                    await _duplicateEntitiesBatch(context, paths);
+                    onClearSelection();
+                  },
+                ),
+                if (filePaths.isNotEmpty)
+                  ListTile(
+                    leading: Icon(allFav ? Icons.star_outline : Icons.star, color: Colors.amber),
+                    title: Text(allFav ? tr('إزالة الكل من المفضلة', 'Remove all from favorites') : tr('إضافة الكل إلى المفضلة', 'Add all to favorites')),
+                    onTap: () {
+                      Navigator.pop(b);
+                      _batchSetFavorites(context, filePaths, add: !allFav);
+                      onClearSelection();
+                    },
+                  ),
+                if (pdfs.length >= 2)
+                  ListTile(
+                    leading: const Icon(Icons.merge_type, color: Colors.red),
+                    title: Text(tr('دمج ملفات PDF المحددة (${pdfs.length})', 'Merge selected PDFs')),
+                    onTap: () async {
+                      Navigator.pop(b);
+                      final r = await busy(context, (st) => mergePdfs(context, pdfs, st));
+                      if (r != null && context.mounted) savedSnack(context, r);
+                      onClearSelection();
+                    },
+                  ),
+                if (imgs.isNotEmpty) ...[
+                  ListTile(
+                    leading: const Icon(Icons.picture_as_pdf, color: Colors.pink),
+                    title: Text(tr('تحويل الصور المحددة إلى PDF (${imgs.length})', 'Images → PDF')),
+                    onTap: () {
+                      Navigator.pop(b);
+                      onClearSelection();
+                      Navigator.push(context, MaterialPageRoute(builder: (_) => ImagesToPdfScreen(initialPaths: imgs)));
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.transform, color: Colors.teal),
+                    title: Text(tr('تحويل صيغ الصور المحددة (${imgs.length})', 'Convert image formats')),
+                    onTap: () {
+                      Navigator.pop(b);
+                      onClearSelection();
+                      Navigator.push(context, MaterialPageRoute(builder: (_) => ImageConvertScreen(initialPaths: imgs)));
+                    },
+                  ),
+                ],
+                ListTile(
+                  leading: const Icon(Icons.link_rounded),
+                  title: Text(tr('نسخ جميع المسارات', 'Copy all paths')),
+                  onTap: () {
+                    Navigator.pop(b);
+                    Clipboard.setData(ClipboardData(text: paths.join('\n')));
+                    notifyCmd(context, tr('تم نسخ المسارات', 'Paths copied'), icon: Icons.copy);
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.info_outline_rounded, color: Colors.indigo),
+                  title: Text(tr('معلومات العناصر المحددة (العدد والحجم)', 'Selected items info')),
+                  onTap: () {
+                    Navigator.pop(b);
+                    showBatchInfoDialog(context, paths);
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.delete_forever_rounded, color: Colors.red),
+                  title: Text(tr('حذف نهائي (${paths.length})', 'Delete permanently'), style: const TextStyle(color: Colors.red)),
+                  onTap: () async {
+                    Navigator.pop(b);
+                    final ok = await deleteEntities(context, paths);
+                    if (ok) onClearSelection();
+                  },
+                ),
+              ]),
+            ),
+          ),
+        ]),
+      ),
+    ),
+  );
+}
+
+class MultiSelectActionBar extends StatelessWidget {
+  final List<String> paths;
+  final String? currentDir;
+  final VoidCallback onClearSelection;
+
+  const MultiSelectActionBar({
+    required this.paths,
+    this.currentDir,
+    required this.onClearSelection,
+    super.key,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final filePaths = paths.where((x) => FileSystemEntity.typeSync(x) == FileSystemEntityType.file).toList();
+    final pdfCount = filePaths.where((x) => typeOf(x) == FType.pdf).length;
+    final allImgs = filePaths.isNotEmpty && filePaths.length == paths.length && filePaths.every((x) => typeOf(x) == FType.image);
+
+    Widget btn(IconData icon, String label, VoidCallback? onTap, {Color? color}) => InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              Icon(icon, color: onTap == null ? Colors.grey : color, size: 22),
+              const SizedBox(height: 2),
+              Text(label, style: TextStyle(fontSize: 10.5, color: onTap == null ? Colors.grey : color)),
+            ]),
+          ),
+        );
+
+    return Container(
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHighest,
+        border: Border(top: BorderSide(color: cs.outlineVariant)),
+        boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.1), blurRadius: 6, offset: const Offset(0, -1))],
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
+          child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+            btn(Icons.copy_rounded, tr('نسخ', 'Copy'), paths.isEmpty ? null : () {
+              fileClipboard.value = FileClipState(paths: paths, isMove: false);
+              onClearSelection();
+              if (catFilter.value != null) {
+                catFilter.value = null;
+                catFolderFilter.value = null;
+                tabIdx.value = 1;
+              }
+              notifyCmd(context, tr('اختر المجلد ثم اضغط "لصق هنا"', 'Navigate and tap Paste'), icon: Icons.copy);
+            }),
+            btn(Icons.drive_file_move_rounded, tr('نقل', 'Move'), paths.isEmpty ? null : () async {
+              final done = await copyOrMoveDirectToFolder(context, paths, isMove: true);
+              if (done) onClearSelection();
+            }),
+            if (pdfCount >= 2 && pdfCount == filePaths.length)
+              btn(Icons.merge_type, tr('دمج', 'Merge'), () async {
+                final pdfs = filePaths.where((x) => typeOf(x) == FType.pdf).toList();
+                final r = await busy(context, (st) => mergePdfs(context, pdfs, st));
+                if (r != null && context.mounted) savedSnack(context, r);
+                onClearSelection();
+              }, color: Colors.indigo)
+            else if (allImgs)
+              btn(Icons.picture_as_pdf, 'PDF', () {
+                onClearSelection();
+                Navigator.push(context, MaterialPageRoute(builder: (_) => ImagesToPdfScreen(initialPaths: filePaths)));
+              }, color: Colors.pink)
+            else
+              btn(Icons.share_rounded, t('share'), filePaths.isEmpty ? null : () {
+                sharePaths(filePaths);
+                onClearSelection();
+              }),
+            btn(Icons.delete_forever_rounded, tr('حذف', 'Delete'), paths.isEmpty ? null : () async {
+              final ok = await deleteEntities(context, paths);
+              if (ok) onClearSelection();
+            }, color: Colors.red),
+            btn(Icons.more_horiz_rounded, tr('المزيد', 'More'), paths.isEmpty ? null : () {
+              showBatchActionsSheet(context, paths, currentDir: currentDir, onClearSelection: onClearSelection);
+            }),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+

@@ -13,11 +13,98 @@ import 'tool_thumbs.dart';
 
 // ───────────────────────── Annotation Model & Painting ─────────────────────────
 
-enum AnnType { pen, highlight, whiteout, text, rect, oval, line, arrow, sign, stamp }
+enum AnnType { pen, highlight, whiteout, text, rect, oval, line, arrow, sign, stamp, image, note }
 
-enum EditTool { pan, select, text, pen, highlight, whiteout, eraser, shape, sign, stamp }
+enum EditTool { pan, select, text, pen, highlight, note, addImg, addPage, whiteout, eraser, shape, sign, stamp }
 
 enum ShapeKind { rect, oval, line, arrow }
+
+class NoteStroke {
+  final List<Offset> pts; // normalized 0..1 inside note drawing canvas
+  final Color color;
+  final double width; // fraction of canvas width
+  NoteStroke({required this.pts, required this.color, required this.width});
+  NoteStroke clone() => NoteStroke(pts: List<Offset>.from(pts), color: color, width: width);
+}
+
+class PdfNoteData {
+  String title;
+  String text;
+  Color cardColor;
+  List<String> imagePaths;
+  List<NoteStroke> strokes;
+  bool expandedOnPage;
+
+  PdfNoteData({
+    this.title = '',
+    this.text = '',
+    this.cardColor = const Color(0xFFFFF59D),
+    List<String>? imagePaths,
+    List<NoteStroke>? strokes,
+    this.expandedOnPage = true,
+  })  : imagePaths = imagePaths ?? [],
+        strokes = strokes ?? [];
+
+  PdfNoteData clone() => PdfNoteData(
+        title: title,
+        text: text,
+        cardColor: cardColor,
+        imagePaths: List<String>.from(imagePaths),
+        strokes: strokes.map((s) => s.clone()).toList(),
+        expandedOnPage: expandedOnPage,
+      );
+}
+
+/// Decoded ui.Image cache for PDF image annotations and note embedded images.
+class AnnImageCache {
+  static final _cache = <String, ui.Image>{};
+  static final _loading = <String, Future<ui.Image?>>{};
+
+  static ui.Image? getSync(String path) => _cache[path];
+
+  static Future<ui.Image?> load(String path, {VoidCallback? onLoaded}) {
+    if (_cache.containsKey(path)) return Future.value(_cache[path]);
+    final pending = _loading[path];
+    if (pending != null) {
+      if (onLoaded != null) pending.then((im) { if (im != null) onLoaded(); });
+      return pending;
+    }
+    final fut = () async {
+      try {
+        final f = File(path);
+        if (!await f.exists()) return null;
+        final raw = await f.readAsBytes();
+        final codec = await ui.instantiateImageCodec(raw, targetWidth: 1200);
+        final frame = await codec.getNextFrame();
+        codec.dispose();
+        _cache[path] = frame.image;
+        onLoaded?.call();
+        return frame.image;
+      } catch (_) {
+        return null;
+      } finally {
+        _loading.remove(path);
+      }
+    }();
+    _loading[path] = fut;
+    return fut;
+  }
+
+  static Future<void> preloadForItems(Iterable<AnnItem> items) async {
+    final paths = <String>{};
+    for (final it in items) {
+      if (it.imagePath != null && it.imagePath!.isNotEmpty) paths.add(it.imagePath!);
+      if (it.note != null) {
+        for (final np in it.note!.imagePaths) {
+          if (np.isNotEmpty) paths.add(np);
+        }
+      }
+    }
+    for (final pth in paths) {
+      await load(pth);
+    }
+  }
+}
 
 const kPdfFonts = <(String, String)>[
   ('Tajawal', 'تجوال'),
@@ -71,9 +158,15 @@ class AnnItem {
   bool underline;
   bool filled;
   TextAlign align;
-  Offset pos; // normalized 0..1 center for text/stamp/sign
+  Offset pos; // normalized 0..1 center for text/stamp/sign/image/note
   double scale;
   List<List<Offset>>? sig;
+  String? imagePath;
+  double imgAspect; // width / height
+  int quarterTurns;
+  double borderRadius; // fraction of box width
+  bool hasBorder;
+  PdfNoteData? note;
 
   AnnItem({
     required this.id,
@@ -94,6 +187,12 @@ class AnnItem {
     this.pos = const Offset(0.5, 0.5),
     this.scale = 1.0,
     this.sig,
+    this.imagePath,
+    this.imgAspect = 1.0,
+    this.quarterTurns = 0,
+    this.borderRadius = 0.0,
+    this.hasBorder = false,
+    this.note,
   }) : pts = pts ?? [];
 
   AnnItem clone() => AnnItem(
@@ -115,6 +214,12 @@ class AnnItem {
         pos: pos,
         scale: scale,
         sig: sig?.map((st) => List<Offset>.from(st)).toList(),
+        imagePath: imagePath,
+        imgAspect: imgAspect,
+        quarterTurns: quarterTurns,
+        borderRadius: borderRadius,
+        hasBorder: hasBorder,
+        note: note?.clone(),
       );
 }
 
@@ -152,11 +257,66 @@ Rect _computeTextRect(AnnItem it, Size s) {
   );
 }
 
+Rect _computeImageRect(AnnItem it, Size s) {
+  final rawAspect = it.imgAspect <= 0 ? 1.0 : it.imgAspect;
+  final effAspect = it.quarterTurns.isOdd ? (1.0 / rawAspect) : rawAspect;
+  final bw = (0.34 * it.scale * s.width).clamp(24.0, s.width * 0.96);
+  final bh = (bw / effAspect).clamp(24.0, s.height * 0.96);
+  return Rect.fromCenter(
+    center: Offset(it.pos.dx * s.width, it.pos.dy * s.height),
+    width: bw,
+    height: bh,
+  );
+}
+
+Rect _computeNoteRect(AnnItem it, Size s) {
+  final note = it.note;
+  if (note == null || !note.expandedOnPage) {
+    final sz = (0.095 * it.scale * s.width).clamp(32.0, 96.0);
+    return Rect.fromCenter(
+      center: Offset(it.pos.dx * s.width, it.pos.dy * s.height),
+      width: sz,
+      height: sz,
+    );
+  }
+  final bw = (0.44 * it.scale * s.width).clamp(110.0, s.width * 0.88);
+  double bh = bw * 0.20; // header
+  if (note.text.trim().isNotEmpty) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: note.text,
+        style: TextStyle(
+          fontFamily: 'Tajawal',
+          fontSize: (bw * 0.068).clamp(8.5, 22.0),
+          fontWeight: FontWeight.w700,
+          height: 1.25,
+        ),
+      ),
+      textDirection: _isRtlText(note.text) ? TextDirection.rtl : TextDirection.ltr,
+      maxLines: 5,
+      ellipsis: '…',
+    )..layout(maxWidth: bw - 16);
+    bh += tp.height + 10;
+  }
+  if (note.imagePaths.isNotEmpty) bh += bw * 0.30;
+  if (note.strokes.isNotEmpty) bh += bw * 0.34;
+  bh = bh.clamp(bw * 0.38, s.height * 0.72);
+  return Rect.fromCenter(
+    center: Offset(it.pos.dx * s.width, it.pos.dy * s.height),
+    width: bw,
+    height: bh,
+  );
+}
+
 Rect _computeItemBounds(AnnItem it, Size s) {
   switch (it.type) {
     case AnnType.text:
     case AnnType.stamp:
       return _computeTextRect(it, s);
+    case AnnType.image:
+      return _computeImageRect(it, s);
+    case AnnType.note:
+      return _computeNoteRect(it, s);
     case AnnType.sign:
       final bw = 0.28 * it.scale * s.width;
       return Rect.fromCenter(
@@ -194,7 +354,18 @@ void _drawArrowHead(Canvas cv, Offset a, Offset b, double strokeW, Paint p) {
   cv.drawPath(Path()..moveTo(p1.dx, p1.dy)..lineTo(b.dx, b.dy)..lineTo(p2.dx, p2.dy), p);
 }
 
-void paintAnnotations(Canvas cv, Size s, List<AnnItem> items, {int? selectedId}) {
+void _paintImageIntoRect(Canvas cv, ui.Image im, Rect dst) {
+  final src = Rect.fromLTWH(0, 0, im.width.toDouble(), im.height.toDouble());
+  cv.drawImageRect(im, src, dst, Paint()..filterQuality = FilterQuality.medium);
+}
+
+void paintAnnotations(
+  Canvas cv,
+  Size s,
+  List<AnnItem> items, {
+  int? selectedId,
+  VoidCallback? onAsyncAssetLoaded,
+}) {
   for (final it in items) {
     final c = it.color.withValues(alpha: (it.color.a * it.opacity).clamp(0.0, 1.0));
     final sw = math.max(1.0, it.strokeW * s.width);
@@ -317,6 +488,182 @@ void paintAnnotations(Canvas cv, Size s, List<AnnItem> items, {int? selectedId})
           );
         }
         tp.paint(cv, Offset(rect.left + pad, rect.top + pad));
+      case AnnType.image:
+        final pth = it.imagePath;
+        if (pth == null || pth.isEmpty) break;
+        final rect = _computeImageRect(it, s);
+        final rad = Radius.circular((rect.width * it.borderRadius).clamp(0.0, rect.shortestSide / 2));
+        final rr = RRect.fromRectAndRadius(rect, rad);
+        final im = AnnImageCache.getSync(pth);
+        cv.save();
+        if (it.opacity < 0.999) {
+          cv.saveLayer(rect.inflate(4), Paint()..color = Color.fromRGBO(255, 255, 255, it.opacity.clamp(0.05, 1.0)));
+        }
+        cv.clipRRect(rr);
+        if (im != null) {
+          cv.translate(rect.center.dx, rect.center.dy);
+          cv.rotate(it.quarterTurns * (math.pi / 2));
+          final dw = it.quarterTurns.isOdd ? rect.height : rect.width;
+          final dh = it.quarterTurns.isOdd ? rect.width : rect.height;
+          _paintImageIntoRect(cv, im, Rect.fromCenter(center: Offset.zero, width: dw, height: dh));
+        } else {
+          cv.drawRect(rect, Paint()..color = Colors.grey.withValues(alpha: 0.25));
+          AnnImageCache.load(pth, onLoaded: onAsyncAssetLoaded);
+        }
+        if (it.opacity < 0.999) cv.restore();
+        cv.restore();
+        if (it.hasBorder) {
+          cv.drawRRect(
+            rr,
+            Paint()
+              ..color = c
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = math.max(1.5, it.strokeW * s.width),
+          );
+        }
+      case AnnType.note:
+        final note = it.note;
+        if (note == null) break;
+        final rect = _computeNoteRect(it, s);
+        final isDarkCard = note.cardColor.computeLuminance() < 0.35;
+        final fg = isDarkCard ? Colors.white : const Color(0xFF212121);
+        final headerColor = Color.lerp(note.cardColor, isDarkCard ? Colors.black : Colors.orange.shade700, 0.22)!;
+        final rr = RRect.fromRectAndRadius(rect, Radius.circular(rect.shortestSide.clamp(24, 180) * 0.08));
+        cv.drawRRect(rr.shift(const Offset(2, 3)), Paint()..color = Colors.black.withValues(alpha: 0.22));
+        cv.drawRRect(rr, Paint()..color = note.cardColor.withValues(alpha: it.opacity.clamp(0.2, 1.0)));
+        cv.drawRRect(
+          rr,
+          Paint()
+            ..color = headerColor
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.6,
+        );
+        if (!note.expandedOnPage) {
+          // Compact sticky-note pin badge
+          final tp = TextPainter(
+            text: TextSpan(
+              text: '📝',
+              style: TextStyle(fontSize: rect.height * 0.44),
+            ),
+            textDirection: TextDirection.ltr,
+          )..layout();
+          tp.paint(cv, Offset(rect.center.dx - tp.width / 2, rect.center.dy - tp.height / 2 - rect.height * 0.06));
+          final badgeParts = <String>[
+            if (note.imagePaths.isNotEmpty) '🖼${note.imagePaths.length}',
+            if (note.strokes.isNotEmpty) '✎',
+          ];
+          if (badgeParts.isNotEmpty) {
+            final btp = TextPainter(
+              text: TextSpan(
+                text: badgeParts.join(' '),
+                style: TextStyle(
+                  fontFamily: 'Tajawal',
+                  fontSize: (rect.height * 0.20).clamp(7.0, 13.0),
+                  color: fg,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              textDirection: TextDirection.ltr,
+            )..layout();
+            btp.paint(cv, Offset(rect.center.dx - btp.width / 2, rect.bottom - btp.height - 2));
+          }
+          break;
+        }
+        // Expanded card mode
+        final hdrH = (rect.width * 0.16).clamp(18.0, 42.0);
+        cv.save();
+        cv.clipRRect(rr);
+        cv.drawRect(Rect.fromLTWH(rect.left, rect.top, rect.width, hdrH), Paint()..color = headerColor);
+        final titleTxt = note.title.trim().isEmpty ? tr('ملاحظة', 'Note') : note.title.trim();
+        final htp = TextPainter(
+          text: TextSpan(
+            text: titleTxt,
+            style: TextStyle(
+              fontFamily: 'Tajawal',
+              fontSize: (hdrH * 0.48).clamp(8.5, 18.0),
+              fontWeight: FontWeight.w900,
+              color: fg,
+            ),
+          ),
+          textDirection: _isRtlText(titleTxt) ? TextDirection.rtl : TextDirection.ltr,
+          maxLines: 1,
+          ellipsis: '…',
+        )..layout(maxWidth: rect.width - 14);
+        htp.paint(cv, Offset(rect.right - htp.width - 7, rect.top + (hdrH - htp.height) / 2));
+
+        var y = rect.top + hdrH + 5;
+        if (note.text.trim().isNotEmpty) {
+          final btp = TextPainter(
+            text: TextSpan(
+              text: note.text,
+              style: TextStyle(
+                fontFamily: 'Tajawal',
+                fontSize: (rect.width * 0.068).clamp(8.5, 22.0),
+                fontWeight: FontWeight.w700,
+                color: fg,
+                height: 1.25,
+              ),
+            ),
+            textDirection: _isRtlText(note.text) ? TextDirection.rtl : TextDirection.ltr,
+            maxLines: 5,
+            ellipsis: '…',
+          )..layout(maxWidth: rect.width - 16);
+          btp.paint(cv, Offset(rect.left + 8, y));
+          y += btp.height + 6;
+        }
+        if (note.imagePaths.isNotEmpty) {
+          final imgH = (rect.width * 0.25).clamp(24.0, 90.0);
+          final shown = note.imagePaths.take(3).toList();
+          final gap = 4.0;
+          final slotW = (rect.width - 16 - gap * (shown.length - 1)) / shown.length;
+          for (var i = 0; i < shown.length; i++) {
+            final slot = Rect.fromLTWH(rect.left + 8 + i * (slotW + gap), y, slotW, imgH);
+            final im = AnnImageCache.getSync(shown[i]);
+            final srr = RRect.fromRectAndRadius(slot, const Radius.circular(4));
+            cv.save();
+            cv.clipRRect(srr);
+            if (im != null) {
+              _paintImageIntoRect(cv, im, slot);
+            } else {
+              cv.drawRect(slot, Paint()..color = Colors.black.withValues(alpha: 0.1));
+              AnnImageCache.load(shown[i], onLoaded: onAsyncAssetLoaded);
+            }
+            cv.restore();
+          }
+          y += imgH + 6;
+        }
+        if (note.strokes.isNotEmpty) {
+          final drawH = (rect.bottom - y - 6).clamp(24.0, rect.width * 0.45);
+          final drawRect = Rect.fromLTWH(rect.left + 8, y, rect.width - 16, drawH);
+          cv.drawRRect(
+            RRect.fromRectAndRadius(drawRect, const Radius.circular(4)),
+            Paint()..color = (isDarkCard ? Colors.black : Colors.white).withValues(alpha: 0.55),
+          );
+          for (final st in note.strokes) {
+            if (st.pts.isEmpty) continue;
+            final sp = Paint()
+              ..color = st.color
+              ..style = PaintingStyle.stroke
+              ..strokeCap = StrokeCap.round
+              ..strokeJoin = StrokeJoin.round
+              ..strokeWidth = math.max(1.2, st.width * drawRect.width);
+            if (st.pts.length == 1) {
+              cv.drawCircle(
+                Offset(drawRect.left + st.pts.first.dx * drawRect.width, drawRect.top + st.pts.first.dy * drawRect.height),
+                sp.strokeWidth / 2,
+                sp..style = PaintingStyle.fill,
+              );
+            } else {
+              final path = Path()
+                ..moveTo(drawRect.left + st.pts.first.dx * drawRect.width, drawRect.top + st.pts.first.dy * drawRect.height);
+              for (final q in st.pts.skip(1)) {
+                path.lineTo(drawRect.left + q.dx * drawRect.width, drawRect.top + q.dy * drawRect.height);
+              }
+              cv.drawPath(path, sp);
+            }
+          }
+        }
+        cv.restore();
     }
 
     if (selectedId != null && it.id == selectedId) {
@@ -345,6 +692,8 @@ AnnItem? hitTestAnnotation(List<AnnItem> items, Offset normPos, Size s) {
       case AnnType.text:
       case AnnType.stamp:
       case AnnType.sign:
+      case AnnType.image:
+      case AnnType.note:
       case AnnType.whiteout:
       case AnnType.rect:
       case AnnType.oval:
@@ -696,6 +1045,7 @@ Future<String?> bakeAnnotationsToPdf({
       for (var idx = 0; idx < edited.length; idx++) {
         final i = edited[idx];
         st('${idx + 1}/${edited.length} (${t('page')} ${i + 1})');
+        await AnnImageCache.preloadForItems(pagesItems[i]!);
         final pg = doc.pages[i];
         final sc = math.min(2.5, 2000 / pg.width);
         final im = (await renderPage(pg, sc))!;
@@ -750,6 +1100,7 @@ Future<String?> bakeAnnotationsSilent({
     );
     for (final i in edited) {
       if (i < 0 || i >= srcDoc.pages.length) continue;
+      await AnnImageCache.preloadForItems(snapshot[i]!);
       final pg = srcDoc.pages[i];
       final sc = math.min(2.5, 2000 / pg.width);
       final im = await renderPage(pg, sc);
@@ -781,6 +1132,588 @@ Future<String?> bakeAnnotationsSilent({
   }
 }
 
+// ───────────────────────── Rich Note Editor Sheet (Text + Images + Pen) ─────────────────────────
+
+class _NoteCanvasPainter extends CustomPainter {
+  final List<NoteStroke> strokes;
+  _NoteCanvasPainter(this.strokes);
+
+  @override
+  void paint(Canvas c, Size s) {
+    for (final st in strokes) {
+      if (st.pts.isEmpty) continue;
+      final p = Paint()
+        ..color = st.color
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..strokeWidth = math.max(1.5, st.width * s.width);
+      if (st.pts.length == 1) {
+        c.drawCircle(
+          Offset(st.pts.first.dx * s.width, st.pts.first.dy * s.height),
+          p.strokeWidth / 2,
+          p..style = PaintingStyle.fill,
+        );
+      } else {
+        final path = Path()..moveTo(st.pts.first.dx * s.width, st.pts.first.dy * s.height);
+        for (final q in st.pts.skip(1)) {
+          path.lineTo(q.dx * s.width, q.dy * s.height);
+        }
+        c.drawPath(path, p);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _NoteCanvasPainter o) => true;
+}
+
+const _noteCardColors = <Color>[
+  Color(0xFFFFF59D),
+  Color(0xFFC8E6C9),
+  Color(0xFFBBDEFB),
+  Color(0xFFF8BBD0),
+  Color(0xFFFFFFFF),
+  Color(0xFF263238),
+];
+
+Future<PdfNoteData?> showNoteEditorSheet(
+  BuildContext context, {
+  PdfNoteData? existing,
+}) async {
+  final titleCtrl = TextEditingController(text: existing?.title ?? '');
+  final textCtrl = TextEditingController(text: existing?.text ?? '');
+  var cardColor = existing?.cardColor ?? const Color(0xFFFFF59D);
+  final images = List<String>.from(existing?.imagePaths ?? const []);
+  final strokes = (existing?.strokes ?? const []).map((s) => s.clone()).toList();
+  var expanded = existing?.expandedOnPage ?? true;
+  var penColor = const Color(0xFFE53935);
+  var penWidth = 0.010;
+  var bigCanvas = false;
+
+  final res = await showModalBottomSheet<PdfNoteData>(
+    context: context,
+    isScrollControlled: true,
+    builder: (b) => StatefulBuilder(
+      builder: (ctx, set) {
+        final isDarkCard = cardColor.computeLuminance() < 0.35;
+        final fg = isDarkCard ? Colors.white : Colors.black87;
+        return Padding(
+          padding: EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
+          child: SafeArea(
+            child: SizedBox(
+              height: MediaQuery.of(ctx).size.height * 0.88,
+              child: Column(children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 8, 6),
+                  child: Row(children: [
+                    const ToolThumb(ThumbKind.note, size: 36),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        existing == null ? tr('ملاحظة جديدة', 'New note') : tr('تعديل الملاحظة', 'Edit note'),
+                        style: const TextStyle(fontSize: 16.5),
+                      ),
+                    ),
+                    TextButton(onPressed: () => Navigator.pop(b), child: Text(t('cancel'))),
+                    FilledButton.icon(
+                      icon: const Icon(Icons.check, size: 18),
+                      label: Text(tr('حفظ', 'Save')),
+                      onPressed: () {
+                        if (titleCtrl.text.trim().isEmpty &&
+                            textCtrl.text.trim().isEmpty &&
+                            images.isEmpty &&
+                            strokes.isEmpty) {
+                          notifyCmd(ctx, tr('أضف نصاً أو صورة أو رسماً داخل الملاحظة', 'Add text, image, or drawing'),
+                              icon: Icons.info_outline);
+                          return;
+                        }
+                        Navigator.pop(
+                          b,
+                          PdfNoteData(
+                            title: titleCtrl.text.trim(),
+                            text: textCtrl.text,
+                            cardColor: cardColor,
+                            imagePaths: images,
+                            strokes: strokes,
+                            expandedOnPage: expanded,
+                          ),
+                        );
+                      },
+                    ),
+                  ]),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                      // Title + card colors + expanded mode
+                      TextField(
+                        controller: titleCtrl,
+                        decoration: InputDecoration(
+                          labelText: tr('عنوان الملاحظة (اختياري)', 'Note title (optional)'),
+                          border: const OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(children: [
+                          Text('${tr('لون البطاقة', 'Card')}: ', style: const TextStyle(fontSize: 12)),
+                          for (final col in _noteCardColors)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 3),
+                              child: GestureDetector(
+                                onTap: () => set(() => cardColor = col),
+                                child: Container(
+                                  width: 26,
+                                  height: 26,
+                                  decoration: BoxDecoration(
+                                    color: col,
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: cardColor == col ? Colors.blue : Colors.grey,
+                                      width: cardColor == col ? 3 : 1.2,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          const SizedBox(width: 8),
+                          FilterChip(
+                            label: Text(expanded ? tr('بطاقة كاملة', 'Card view') : tr('أيقونة دبوس', 'Pin icon'),
+                                style: const TextStyle(fontSize: 11.5)),
+                            selected: expanded,
+                            onSelected: (v) => set(() => expanded = v),
+                          ),
+                        ]),
+                      ),
+                      const SizedBox(height: 8),
+                      // Text box
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: cardColor,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: Colors.grey.withValues(alpha: 0.45)),
+                        ),
+                        child: TextField(
+                          controller: textCtrl,
+                          minLines: 3,
+                          maxLines: 7,
+                          style: TextStyle(color: fg, fontSize: 14.5, fontWeight: FontWeight.w700),
+                          decoration: InputDecoration(
+                            hintText: tr('اكتب نص الملاحظة هنا...', 'Write your note here...'),
+                            hintStyle: TextStyle(color: fg.withValues(alpha: 0.55)),
+                            border: InputBorder.none,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      // Embedded images section
+                      Row(children: [
+                        const Icon(Icons.image_outlined, size: 19, color: Colors.green),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text('${tr('صور داخل الملاحظة', 'Images in note')} (${images.length})',
+                              style: const TextStyle(fontSize: 13.5)),
+                        ),
+                        FilledButton.tonalIcon(
+                          icon: const Icon(Icons.add_photo_alternate, size: 17),
+                          label: Text(tr('إضافة صور', 'Add images')),
+                          onPressed: () async {
+                            final picked = await Navigator.push<List<String>>(
+                              ctx,
+                              MaterialPageRoute(builder: (_) => const ImageGridPickerScreen(multi: true)),
+                            );
+                            if (picked != null && picked.isNotEmpty) {
+                              for (final pth in picked) {
+                                AnnImageCache.load(pth);
+                                if (!images.contains(pth)) images.add(pth);
+                              }
+                              set(() {});
+                            }
+                          },
+                        ),
+                      ]),
+                      if (images.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          height: 92,
+                          child: ListView.separated(
+                            scrollDirection: Axis.horizontal,
+                            itemCount: images.length,
+                            separatorBuilder: (_, _) => const SizedBox(width: 8),
+                            itemBuilder: (_, i) {
+                              final pth = images[i];
+                              return Stack(children: [
+                                GestureDetector(
+                                  onTap: () => showImagePreview(ctx, pth),
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(10),
+                                    child: Image.file(
+                                      File(pth),
+                                      width: 92,
+                                      height: 92,
+                                      fit: BoxFit.cover,
+                                      cacheWidth: 240,
+                                    ),
+                                  ),
+                                ),
+                                Positioned(
+                                  top: 2,
+                                  right: 2,
+                                  child: InkWell(
+                                    onTap: () => set(() => images.removeAt(i)),
+                                    child: const CircleAvatar(
+                                      radius: 11,
+                                      backgroundColor: Colors.black87,
+                                      child: Icon(Icons.close, size: 14, color: Colors.white),
+                                    ),
+                                  ),
+                                ),
+                              ]);
+                            },
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 14),
+                      // Pen drawing canvas inside note
+                      Row(children: [
+                        const Icon(Icons.draw_rounded, size: 19, color: Colors.red),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(tr('الكتابة بقلم داخل الملاحظة', 'Handwriting / drawing'),
+                              style: const TextStyle(fontSize: 13.5)),
+                        ),
+                        IconButton(
+                          tooltip: tr('تكبير اللوحة', 'Expand canvas'),
+                          icon: Icon(bigCanvas ? Icons.unfold_less : Icons.unfold_more, size: 20),
+                          onPressed: () => set(() => bigCanvas = !bigCanvas),
+                        ),
+                        IconButton(
+                          tooltip: tr('تراجع عن آخر خط', 'Undo stroke'),
+                          icon: const Icon(Icons.undo, size: 20),
+                          onPressed: strokes.isEmpty ? null : () => set(strokes.removeLast),
+                        ),
+                        IconButton(
+                          tooltip: tr('مسح الرسم', 'Clear drawing'),
+                          icon: const Icon(Icons.delete_outline, color: Colors.red, size: 20),
+                          onPressed: strokes.isEmpty ? null : () => set(strokes.clear),
+                        ),
+                      ]),
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(children: [
+                          for (final col in editPalette.take(8))
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 3),
+                              child: GestureDetector(
+                                onTap: () => set(() => penColor = col),
+                                child: Container(
+                                  width: 24,
+                                  height: 24,
+                                  decoration: BoxDecoration(
+                                    color: col,
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: penColor == col ? Colors.blue : Colors.grey,
+                                      width: penColor == col ? 3 : 1,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          const SizedBox(width: 8),
+                          for (final pr in [
+                            (tr('رفيع', 'S'), 0.006),
+                            (tr('متوسط', 'M'), 0.012),
+                            (tr('عريض', 'L'), 0.022),
+                          ])
+                            Padding(
+                              padding: const EdgeInsets.only(right: 4),
+                              child: ChoiceChip(
+                                visualDensity: VisualDensity.compact,
+                                label: Text(pr.$1, style: const TextStyle(fontSize: 11)),
+                                selected: (penWidth - pr.$2).abs() < 0.003,
+                                onSelected: (_) => set(() => penWidth = pr.$2),
+                              ),
+                            ),
+                        ]),
+                      ),
+                      const SizedBox(height: 6),
+                      Container(
+                        height: bigCanvas ? 360 : 210,
+                        decoration: BoxDecoration(
+                          color: isDarkCard ? const Color(0xFF1A2226) : Colors.white,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: Colors.blueGrey.withValues(alpha: 0.6), width: 1.5),
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(11),
+                          child: LayoutBuilder(
+                            builder: (_, cs) => GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onPanStart: (d) => set(() => strokes.add(NoteStroke(
+                                    pts: [
+                                      Offset(
+                                        (d.localPosition.dx / cs.maxWidth).clamp(0.0, 1.0),
+                                        (d.localPosition.dy / cs.maxHeight).clamp(0.0, 1.0),
+                                      ),
+                                    ],
+                                    color: penColor,
+                                    width: penWidth,
+                                  ))),
+                              onPanUpdate: (d) => set(() {
+                                if (strokes.isEmpty) return;
+                                strokes.last.pts.add(Offset(
+                                  (d.localPosition.dx / cs.maxWidth).clamp(0.0, 1.0),
+                                  (d.localPosition.dy / cs.maxHeight).clamp(0.0, 1.0),
+                                ));
+                              }),
+                              child: CustomPaint(
+                                painter: _NoteCanvasPainter(strokes),
+                                size: Size.infinite,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ]),
+                  ),
+                ),
+              ]),
+            ),
+          ),
+        );
+      },
+    ),
+  );
+  titleCtrl.dispose();
+  textCtrl.dispose();
+  return res;
+}
+
+// ───────────────────────── Add Image Settings Dialog ─────────────────────────
+
+Future<AnnItem?> showAddImageSettingsDialog(
+  BuildContext context, {
+  AnnItem? existing,
+  String? prePickedPath,
+}) async {
+  String? imgPath = existing?.imagePath ?? prePickedPath;
+  if (imgPath == null || imgPath.isEmpty) {
+    final picked = await Navigator.push<List<String>>(
+      context,
+      MaterialPageRoute(builder: (_) => const ImageGridPickerScreen(multi: false)),
+    );
+    if (picked == null || picked.isEmpty || !context.mounted) return null;
+    imgPath = picked.first;
+  }
+
+  final decoded = await AnnImageCache.load(imgPath);
+  final aspect = (decoded != null && decoded.height > 0)
+      ? (decoded.width / decoded.height)
+      : (existing?.imgAspect ?? 1.0);
+  if (!context.mounted) return null;
+
+  var sizeScale = existing != null ? (existing.scale * 0.34).clamp(0.15, 0.95) : 0.45;
+  var turns = existing?.quarterTurns ?? 0;
+  var opacity = existing?.opacity ?? 1.0;
+  var borderRadius = existing?.borderRadius ?? 0.0;
+  var hasBorder = existing?.hasBorder ?? false;
+  var borderColor = existing?.color ?? Colors.black;
+  var placement = 'center'; // center | tr | tl | br | bl
+
+  return showDialog<AnnItem>(
+    context: context,
+    builder: (dc) => StatefulBuilder(
+      builder: (ctx, set) => AlertDialog(
+        title: Row(children: [
+          const ToolThumb(ThumbKind.addImage, size: 36),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              existing == null ? tr('إعدادات إضافة الصورة', 'Add image settings') : tr('تعديل إعدادات الصورة', 'Edit image'),
+              style: const TextStyle(fontSize: 16),
+            ),
+          ),
+        ]),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            // Live preview
+            Center(
+              child: Container(
+                width: 190,
+                height: 150,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.grey.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.grey.withValues(alpha: 0.35)),
+                ),
+                child: Center(
+                  child: Opacity(
+                    opacity: opacity.clamp(0.15, 1.0),
+                    child: RotatedBox(
+                      quarterTurns: turns,
+                      child: Container(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(borderRadius * 80),
+                          border: hasBorder ? Border.all(color: borderColor, width: 2.5) : null,
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular((borderRadius * 80 - 2).clamp(0.0, 40.0)),
+                          child: Image.file(
+                            File(imgPath!),
+                            fit: BoxFit.contain,
+                            cacheWidth: 420,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(children: [
+              Text(tr('الحجم بالصفحة', 'Size')),
+              Expanded(
+                child: Slider(min: 0.15, max: 0.95, value: sizeScale, onChanged: (v) => set(() => sizeScale = v)),
+              ),
+              Text('${(sizeScale * 100).round()}%'),
+            ]),
+            Wrap(spacing: 6, alignment: WrapAlignment.center, children: [
+              for (final pr in [
+                (tr('صغير', 'S'), 0.25),
+                (tr('متوسط', 'M'), 0.45),
+                (tr('كبير', 'L'), 0.68),
+                (tr('كامل', 'Full'), 0.90),
+              ])
+                ChoiceChip(
+                  visualDensity: VisualDensity.compact,
+                  label: Text(pr.$1, style: const TextStyle(fontSize: 11.5)),
+                  selected: (sizeScale - pr.$2).abs() < 0.04,
+                  onSelected: (_) => set(() => sizeScale = pr.$2),
+                ),
+            ]),
+            const SizedBox(height: 10),
+            Row(children: [
+              Text(tr('التدوير', 'Rotate')),
+              const Spacer(),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.rotate_right, size: 18),
+                label: Text('${turns * 90}°'),
+                onPressed: () => set(() => turns = (turns + 1) % 4),
+              ),
+            ]),
+            Row(children: [
+              Text(tr('الشفافية', 'Opacity')),
+              Expanded(
+                child: Slider(min: 0.2, max: 1.0, value: opacity, onChanged: (v) => set(() => opacity = v)),
+              ),
+              Text('${(opacity * 100).round()}%'),
+            ]),
+            Text(tr('الحواف الدائرية', 'Corners'), style: const TextStyle(fontSize: 12.5)),
+            const SizedBox(height: 4),
+            Wrap(spacing: 6, children: [
+              for (final r in [
+                (tr('حادة', 'Sharp'), 0.0),
+                (tr('خفيفة', 'Soft'), 0.08),
+                (tr('كبيرة', 'Round'), 0.18),
+              ])
+                ChoiceChip(
+                  visualDensity: VisualDensity.compact,
+                  label: Text(r.$1, style: const TextStyle(fontSize: 11.5)),
+                  selected: (borderRadius - r.$2).abs() < 0.02,
+                  onSelected: (_) => set(() => borderRadius = r.$2),
+                ),
+            ]),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(tr('إطار حول الصورة', 'Border frame'), style: const TextStyle(fontSize: 13.5)),
+              value: hasBorder,
+              onChanged: (v) => set(() => hasBorder = v),
+            ),
+            if (hasBorder)
+              Wrap(spacing: 6, children: [
+                for (final col in editPalette.take(7))
+                  GestureDetector(
+                    onTap: () => set(() => borderColor = col),
+                    child: Container(
+                      width: 24,
+                      height: 24,
+                      decoration: BoxDecoration(
+                        color: col,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: borderColor == col ? Colors.blue : Colors.grey,
+                          width: borderColor == col ? 3 : 1,
+                        ),
+                      ),
+                    ),
+                  ),
+              ]),
+            if (existing == null) ...[
+              const SizedBox(height: 10),
+              Text(tr('مكان الإدراج بالصفحة', 'Placement'), style: const TextStyle(fontSize: 12.5)),
+              const SizedBox(height: 4),
+              Wrap(spacing: 6, runSpacing: 4, children: [
+                for (final pl in [
+                  ('center', tr('الوسط', 'Center')),
+                  ('tr', tr('أعلى يمين', 'Top-Right')),
+                  ('tl', tr('أعلى يسار', 'Top-Left')),
+                  ('br', tr('أسفل يمين', 'Bottom-Right')),
+                  ('bl', tr('أسفل يسار', 'Bottom-Left')),
+                ])
+                  ChoiceChip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text(pl.$2, style: const TextStyle(fontSize: 11)),
+                    selected: placement == pl.$1,
+                    onSelected: (_) => set(() => placement = pl.$1),
+                  ),
+              ]),
+            ],
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dc), child: Text(t('cancel'))),
+          FilledButton.icon(
+            icon: const Icon(Icons.check),
+            label: Text(existing == null ? tr('إدراج الصورة', 'Insert') : tr('تطبيق', 'Apply')),
+            onPressed: () {
+              final pos = existing?.pos ??
+                  switch (placement) {
+                    'tr' => const Offset(0.75, 0.22),
+                    'tl' => const Offset(0.25, 0.22),
+                    'br' => const Offset(0.75, 0.78),
+                    'bl' => const Offset(0.25, 0.78),
+                    _ => const Offset(0.5, 0.5),
+                  };
+              final next = existing != null ? existing.clone() : AnnItem(id: nextAnnId(), type: AnnType.image, color: borderColor);
+              next
+                ..imagePath = imgPath
+                ..imgAspect = aspect
+                ..scale = (sizeScale / 0.34).clamp(0.4, 3.0)
+                ..quarterTurns = turns
+                ..opacity = opacity
+                ..borderRadius = borderRadius
+                ..hasBorder = hasBorder
+                ..color = borderColor
+                ..strokeW = 0.006
+                ..pos = pos;
+              Navigator.pop(dc, next);
+            },
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 // ───────────────────────── Inline Edit Bottom Panel (Tactile + Reorderable) ─────────────────────────
 
 class InlineEditBottomPanel extends StatelessWidget {
@@ -796,6 +1729,7 @@ class InlineEditBottomPanel extends StatelessWidget {
   final double opacity;
   final AnnItem? selectedItem;
   final bool curPageHasEdits;
+  final BarDock dock;
   final ValueChanged<EditTool> onSelectTool;
   final ValueChanged<ShapeKind> onShapeKind;
   final ValueChanged<bool> onShapeFilled;
@@ -812,6 +1746,12 @@ class InlineEditBottomPanel extends StatelessWidget {
   final VoidCallback onStampTap;
   final void Function(String text, Color color) onStampPreset;
   final VoidCallback onCustomStamp;
+  final VoidCallback onAddImageTap;
+  final VoidCallback onAddPageTap;
+  final VoidCallback onPlaceNoteCenter;
+  final VoidCallback onEditSelectedNoteOrImage;
+  final VoidCallback onRotateSelectedImage;
+  final VoidCallback onChangeDock;
   final VoidCallback onClearPage;
   final VoidCallback onEditSelectedText;
   final ValueChanged<String> onFontSelected;
@@ -834,6 +1774,7 @@ class InlineEditBottomPanel extends StatelessWidget {
     required this.opacity,
     required this.selectedItem,
     required this.curPageHasEdits,
+    this.dock = BarDock.bottom,
     required this.onSelectTool,
     required this.onShapeKind,
     required this.onShapeFilled,
@@ -850,6 +1791,12 @@ class InlineEditBottomPanel extends StatelessWidget {
     required this.onStampTap,
     required this.onStampPreset,
     required this.onCustomStamp,
+    required this.onAddImageTap,
+    required this.onAddPageTap,
+    required this.onPlaceNoteCenter,
+    required this.onEditSelectedNoteOrImage,
+    required this.onRotateSelectedImage,
+    required this.onChangeDock,
     required this.onClearPage,
     required this.onEditSelectedText,
     required this.onFontSelected,
@@ -864,6 +1811,9 @@ class InlineEditBottomPanel extends StatelessWidget {
         'text' => EditTool.text,
         'pen' => EditTool.pen,
         'highlight' => EditTool.highlight,
+        'note' => EditTool.note,
+        'add_img' => EditTool.addImg,
+        'add_page' => EditTool.addPage,
         'whiteout' => EditTool.whiteout,
         'eraser' => EditTool.eraser,
         'shape' => EditTool.shape,
@@ -878,6 +1828,9 @@ class InlineEditBottomPanel extends StatelessWidget {
         'text' => (Icons.text_fields, tr('نص', 'Text')),
         'pen' => (Icons.edit, tr('قلم', 'Pen')),
         'highlight' => (Icons.highlight, tr('تظليل', 'Highlight')),
+        'note' => (Icons.sticky_note_2_rounded, tr('ملاحظة', 'Note')),
+        'add_img' => (Icons.add_photo_alternate_rounded, tr('صورة', 'Image')),
+        'add_page' => (Icons.note_add_rounded, tr('صفحة', 'Page')),
         'whiteout' => (Icons.cleaning_services_outlined, tr('تغطية', 'Cover')),
         'eraser' => (Icons.auto_fix_normal, tr('ممحاة', 'Eraser')),
         'shape' => (Icons.category, tr('أشكال', 'Shapes')),
@@ -887,6 +1840,14 @@ class InlineEditBottomPanel extends StatelessWidget {
       };
 
   void _handleToolTap(EditTool tl) {
+    if (tl == EditTool.addImg) {
+      onAddImageTap();
+      return;
+    }
+    if (tl == EditTool.addPage) {
+      onAddPageTap();
+      return;
+    }
     if (tool == tl && tl != EditTool.pan) {
       onSelectTool(EditTool.pan);
       return;
@@ -910,13 +1871,16 @@ class InlineEditBottomPanel extends StatelessWidget {
     Key? key,
     VoidCallback? onTap,
     Color? dangerColor,
+    bool vertical = false,
   }) {
-    final active = tool == tl && dangerColor == null;
+    final active = tool == tl && dangerColor == null && tl != EditTool.addImg && tl != EditTool.addPage;
     final cs = Theme.of(context).colorScheme;
     final fg = dangerColor ?? (active ? Colors.white : cs.onSurface);
     return Padding(
       key: key,
-      padding: const EdgeInsets.symmetric(horizontal: 3),
+      padding: vertical
+          ? const EdgeInsets.symmetric(vertical: 2.5, horizontal: 4)
+          : const EdgeInsets.symmetric(horizontal: 3),
       child: Material(
         color: active ? Colors.blue : cs.surface,
         elevation: active ? 2 : 0.5,
@@ -925,7 +1889,8 @@ class InlineEditBottomPanel extends StatelessWidget {
           borderRadius: BorderRadius.circular(12),
           onTap: onTap ?? () => _handleToolTap(tl),
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+            width: vertical ? double.infinity : null,
+            padding: EdgeInsets.symmetric(horizontal: vertical ? 4 : 11, vertical: 6),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(12),
               border: Border.all(
@@ -936,7 +1901,12 @@ class InlineEditBottomPanel extends StatelessWidget {
             child: Column(mainAxisSize: MainAxisSize.min, mainAxisAlignment: MainAxisAlignment.center, children: [
               Icon(icon, size: 19, color: fg),
               const SizedBox(height: 1),
-              Text(label, style: TextStyle(fontSize: 10.5, color: fg)),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: vertical ? 9.5 : 10.5, color: fg),
+              ),
             ]),
           ),
         ),
@@ -1053,59 +2023,84 @@ class InlineEditBottomPanel extends StatelessWidget {
       isScrollControlled: true,
       builder: (b) => SafeArea(
         child: SizedBox(
-          height: MediaQuery.of(b).size.height * 0.68,
-          child: ValueListenableBuilder<List<String>>(
-            valueListenable: AppState.editToolsOrder,
-            builder: (_, order, _) => Column(children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
-                child: Row(children: [
-                  Expanded(child: Text(tr('ترتيب شريط أدوات التعديل', 'Reorder editing toolbar'), style: const TextStyle(fontSize: 16.5))),
-                  TextButton.icon(
-                    icon: const Icon(Icons.restore, size: 18),
-                    label: Text(tr('استعادة', 'Reset')),
-                    onPressed: AppState.resetEditToolsOrder,
-                  ),
-                  IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
-                ]),
-              ),
-              const Divider(height: 1),
-              Expanded(
-                child: ClipRect(
-                  child: ReorderableListView.builder(
-                    padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 12),
-                    itemCount: order.length,
-                    onReorder: (oldIdx, newIdx) {
-                      final next = [...order];
-                      if (newIdx > oldIdx) newIdx--;
-                      final item = next.removeAt(oldIdx);
-                      next.insert(newIdx, item);
-                      AppState.setEditToolsOrder(next);
-                    },
-                    itemBuilder: (_, i) {
-                      final id = order[i];
-                      final meta = _toolMeta(id);
-                      return Card(
-                        key: ValueKey('ed_sheet_$id'),
-                        margin: const EdgeInsets.only(bottom: 6),
-                        child: ListTile(
-                          leading: Icon(meta.$1, color: Colors.blue),
-                          title: Text(meta.$2),
-                          trailing: const Icon(Icons.drag_handle),
-                        ),
-                      );
-                    },
+          height: MediaQuery.of(b).size.height * 0.74,
+          child: ListenableBuilder(
+            listenable: Listenable.merge([AppState.editToolsOrder, AppState.hiddenEditTools]),
+            builder: (_, _) {
+              final order = AppState.editToolsOrder.value;
+              final hidden = AppState.hiddenEditTools.value;
+              return Column(children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                  child: Row(children: [
+                    Expanded(
+                      child: Text(
+                        tr('ترتيب وإظهار/إخفاء أدوات التعديل', 'Reorder & hide editing tools'),
+                        style: const TextStyle(fontSize: 16),
+                      ),
+                    ),
+                    TextButton.icon(
+                      icon: const Icon(Icons.restore, size: 18),
+                      label: Text(tr('إظهار الكل', 'Reset all')),
+                      onPressed: AppState.resetEditToolsOrder,
+                    ),
+                    IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
+                  ]),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                  child: Text(
+                    tr('اسحب الأداة لتغيير ترتيبها، واستخدم المفتاح لإخفائها أو إعادة إظهارها — يُحفظ تلقائياً.',
+                        'Drag to reorder and toggle switch to hide or show tools. Saved automatically.'),
+                    style: const TextStyle(fontSize: 11.5, color: Colors.grey),
                   ),
                 ),
-              ),
-            ]),
+                const Divider(height: 1),
+                Expanded(
+                  child: ClipRect(
+                    child: ReorderableListView.builder(
+                      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 12),
+                      itemCount: order.length,
+                      onReorder: (oldIdx, newIdx) {
+                        final next = [...order];
+                        if (newIdx > oldIdx) newIdx--;
+                        final item = next.removeAt(oldIdx);
+                        next.insert(newIdx, item);
+                        AppState.setEditToolsOrder(next);
+                      },
+                      itemBuilder: (_, i) {
+                        final id = order[i];
+                        final meta = _toolMeta(id);
+                        final isVis = !hidden.contains(id);
+                        return Card(
+                          key: ValueKey('ed_sheet_$id'),
+                          margin: const EdgeInsets.only(bottom: 6),
+                          child: ListTile(
+                            leading: Icon(meta.$1, color: isVis ? Colors.blue : Colors.grey),
+                            title: Text(meta.$2, style: TextStyle(color: isVis ? null : Colors.grey)),
+                            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                              Switch(
+                                value: isVis,
+                                onChanged: (_) => AppState.toggleHiddenEditTool(id),
+                              ),
+                              const Icon(Icons.drag_handle),
+                            ]),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              ]);
+            },
           ),
         ),
       ),
     );
   }
 
-  Widget _buildContextBar(BuildContext context) {
+  /// Public context options strip so PdfScreen can render it cleanly when side-docked.
+  Widget buildContextOptions(BuildContext context) {
     final sel = selectedItem;
     if (tool == EditTool.select && sel != null) {
       return Column(mainAxisSize: MainAxisSize.min, children: [
@@ -1119,27 +2114,50 @@ class InlineEditBottomPanel extends StatelessWidget {
                 label: Text(tr('تعديل', 'Edit')),
                 onPressed: onEditSelectedText,
               ),
-            if (sel.type == AnnType.text || sel.type == AnnType.stamp || sel.type == AnnType.sign) ...[
+            if (sel.type == AnnType.note)
+              FilledButton.tonalIcon(
+                icon: const Icon(Icons.sticky_note_2, size: 16),
+                label: Text(tr('فتح الملاحظة', 'Open note')),
+                onPressed: onEditSelectedNoteOrImage,
+              ),
+            if (sel.type == AnnType.image) ...[
+              FilledButton.tonalIcon(
+                icon: const Icon(Icons.tune, size: 16),
+                label: Text(tr('إعدادات الصورة', 'Image settings')),
+                onPressed: onEditSelectedNoteOrImage,
+              ),
+              IconButton(
+                tooltip: tr('تدوير 90°', 'Rotate 90°'),
+                icon: const Icon(Icons.rotate_right),
+                onPressed: onRotateSelectedImage,
+              ),
+            ],
+            if (sel.type == AnnType.text ||
+                sel.type == AnnType.stamp ||
+                sel.type == AnnType.sign ||
+                sel.type == AnnType.image ||
+                sel.type == AnnType.note) ...[
               IconButton(icon: const Icon(Icons.remove_circle_outline), onPressed: () => onScaleSelected(-0.15)),
               Text('${(sel.scale * 100).round()}%'),
               IconButton(icon: const Icon(Icons.add_circle_outline), onPressed: () => onScaleSelected(0.15)),
             ],
-            for (final c in editPalette.take(7))
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 3),
-                child: GestureDetector(
-                  onTap: () => onColorSelected(c),
-                  child: Container(
-                    width: 22,
-                    height: 22,
-                    decoration: BoxDecoration(
-                      color: c,
-                      shape: BoxShape.circle,
-                      border: Border.all(color: sel.color == c ? Colors.blue : Colors.grey, width: sel.color == c ? 2.5 : 1),
+            if (sel.type != AnnType.note)
+              for (final c in editPalette.take(7))
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 3),
+                  child: GestureDetector(
+                    onTap: () => onColorSelected(c),
+                    child: Container(
+                      width: 22,
+                      height: 22,
+                      decoration: BoxDecoration(
+                        color: c,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: sel.color == c ? Colors.blue : Colors.grey, width: sel.color == c ? 2.5 : 1),
+                      ),
                     ),
                   ),
                 ),
-              ),
             IconButton(tooltip: tr('تكرار', 'Duplicate'), icon: const Icon(Icons.copy), onPressed: onDuplicateSelected),
             IconButton(tooltip: tr('حذف', 'Delete'), icon: const Icon(Icons.delete, color: Colors.red), onPressed: onDeleteSelected),
           ]),
@@ -1162,6 +2180,24 @@ class InlineEditBottomPanel extends StatelessWidget {
             ]),
           ),
       ]);
+    }
+    if (tool == EditTool.note) {
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+        child: Row(children: [
+          FilledButton.tonalIcon(
+            icon: const Icon(Icons.add_comment_rounded, size: 17),
+            label: Text(tr('إضافة ملاحظة في وسط الصفحة', 'Add note at center')),
+            onPressed: onPlaceNoteCenter,
+          ),
+          const SizedBox(width: 8),
+          Text(
+            tr('أو اضغط أي مكان بالصفحة (نص + صور + قلم)', 'Or tap page (text + images + pen)'),
+            style: const TextStyle(fontSize: 11.5),
+          ),
+        ]),
+      );
     }
     if (tool == EditTool.pen) {
       return Column(mainAxisSize: MainAxisSize.min, children: [
@@ -1382,51 +2418,156 @@ class InlineEditBottomPanel extends StatelessWidget {
         ]),
       );
     }
-    return const SizedBox(height: 4);
+    return const SizedBox.shrink();
+  }
+
+  Widget _utilityMiniBtn(BuildContext context, IconData icon, String label, VoidCallback onTap, {bool vertical = false}) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: vertical
+          ? const EdgeInsets.symmetric(vertical: 2.5, horizontal: 4)
+          : const EdgeInsets.fromLTRB(2, 0, 4, 4),
+      child: Material(
+        color: cs.surface,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: onTap,
+          child: Container(
+            width: vertical ? double.infinity : null,
+            padding: EdgeInsets.symmetric(horizontal: vertical ? 4 : 8, vertical: 6),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: cs.outlineVariant),
+            ),
+            child: Column(mainAxisSize: MainAxisSize.min, mainAxisAlignment: MainAxisAlignment.center, children: [
+              Icon(icon, size: 18, color: cs.primary),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: vertical ? 9 : 10, color: cs.primary),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final isVert = dock == BarDock.left || dock == BarDock.right;
+
+    if (isVert) {
+      return Container(
+        width: 74,
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest,
+          border: Border(
+            right: dock == BarDock.left ? BorderSide(color: cs.outlineVariant) : BorderSide.none,
+            left: dock == BarDock.right ? BorderSide(color: cs.outlineVariant) : BorderSide.none,
+          ),
+        ),
+        child: SafeArea(
+          top: false,
+          bottom: false,
+          left: dock == BarDock.left,
+          right: dock == BarDock.right,
+          child: Column(children: [
+            Expanded(
+              child: ListenableBuilder(
+                listenable: Listenable.merge([AppState.editToolsOrder, AppState.hiddenEditTools]),
+                builder: (_, _) {
+                  final hidden = AppState.hiddenEditTools.value;
+                  final vis = AppState.editToolsOrder.value.where((id) => !hidden.contains(id)).toList();
+                  return ListView(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    children: [
+                      for (final id in vis)
+                        _tactileToolBtn(context, _toolFromId(id), _toolMeta(id).$1, _toolMeta(id).$2,
+                            key: ValueKey('ed_v_$id'), vertical: true),
+                      if (curPageHasEdits)
+                        _tactileToolBtn(
+                          context,
+                          EditTool.eraser,
+                          Icons.delete_sweep,
+                          tr('مسح', 'Clear'),
+                          onTap: onClearPage,
+                          dangerColor: Colors.red,
+                          vertical: true,
+                        ),
+                    ],
+                  );
+                },
+              ),
+            ),
+            const Divider(height: 1),
+            _utilityMiniBtn(context, Icons.tune, tr('ترتيب', 'Order'), () => _showReorderSheet(context), vertical: true),
+            _utilityMiniBtn(context, Icons.open_with_rounded, tr('مكان', 'Dock'), onChangeDock, vertical: true),
+          ]),
+        ),
+      );
+    }
+
+    final barH = (64 * AppState.fontScale.value.clamp(0.9, 1.35)).toDouble();
     return Container(
       decoration: BoxDecoration(
         color: cs.surfaceContainerHighest,
-        border: Border(top: BorderSide(color: cs.outlineVariant)),
-        boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.12), blurRadius: 8, offset: const Offset(0, -2))],
+        border: Border(
+          top: dock == BarDock.bottom ? BorderSide(color: cs.outlineVariant) : BorderSide.none,
+          bottom: dock == BarDock.top ? BorderSide(color: cs.outlineVariant) : BorderSide.none,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.12),
+            blurRadius: 8,
+            offset: Offset(0, dock == BarDock.top ? 2 : -2),
+          ),
+        ],
       ),
       child: SafeArea(
         top: false,
+        bottom: dock == BarDock.bottom,
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          _buildContextBar(context),
+          buildContextOptions(context),
           SizedBox(
-            height: 62,
+            height: barH,
             child: Row(children: [
               Expanded(
-                child: ValueListenableBuilder<List<String>>(
-                  valueListenable: AppState.editToolsOrder,
-                  builder: (_, order, _) => ReorderableListView.builder(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.fromLTRB(6, 3, 2, 7),
-                    buildDefaultDragHandles: false,
-                    itemCount: order.length,
-                    onReorder: (oldIdx, newIdx) {
-                      final next = [...order];
-                      if (newIdx > oldIdx) newIdx--;
-                      final item = next.removeAt(oldIdx);
-                      next.insert(newIdx, item);
-                      AppState.setEditToolsOrder(next);
-                    },
-                    itemBuilder: (_, i) {
-                      final id = order[i];
-                      final tl = _toolFromId(id);
-                      final meta = _toolMeta(id);
-                      return ReorderableDelayedDragStartListener(
-                        key: ValueKey('ed_bar_$id'),
-                        index: i,
-                        child: _tactileToolBtn(context, tl, meta.$1, meta.$2),
-                      );
-                    },
-                  ),
+                child: ListenableBuilder(
+                  listenable: Listenable.merge([AppState.editToolsOrder, AppState.hiddenEditTools]),
+                  builder: (_, _) {
+                    final hidden = AppState.hiddenEditTools.value;
+                    final vis = AppState.editToolsOrder.value.where((id) => !hidden.contains(id)).toList();
+                    return ReorderableListView.builder(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.fromLTRB(6, 3, 2, 7),
+                      buildDefaultDragHandles: false,
+                      itemCount: vis.length,
+                      onReorder: (oldIdx, newIdx) {
+                        final full = [...AppState.editToolsOrder.value];
+                        final movedId = vis[oldIdx];
+                        final oldFullIdx = full.indexOf(movedId);
+                        var targetIdx = newIdx >= vis.length ? full.length : full.indexOf(vis[newIdx]);
+                        full.removeAt(oldFullIdx);
+                        if (oldFullIdx < targetIdx) targetIdx--;
+                        full.insert(targetIdx.clamp(0, full.length).toInt(), movedId);
+                        AppState.setEditToolsOrder(full);
+                      },
+                      itemBuilder: (_, i) {
+                        final id = vis[i];
+                        final tl = _toolFromId(id);
+                        final meta = _toolMeta(id);
+                        return ReorderableDelayedDragStartListener(
+                          key: ValueKey('ed_bar_$id'),
+                          index: i,
+                          child: _tactileToolBtn(context, tl, meta.$1, meta.$2),
+                        );
+                      },
+                    );
+                  },
                 ),
               ),
               if (curPageHasEdits)
@@ -1441,28 +2582,8 @@ class InlineEditBottomPanel extends StatelessWidget {
                     dangerColor: Colors.red,
                   ),
                 ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(2, 0, 6, 4),
-                child: Material(
-                  color: cs.surface,
-                  borderRadius: BorderRadius.circular(12),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(12),
-                    onTap: () => _showReorderSheet(context),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: cs.outlineVariant),
-                      ),
-                      child: Column(mainAxisSize: MainAxisSize.min, mainAxisAlignment: MainAxisAlignment.center, children: [
-                        Icon(Icons.swap_horiz, size: 18, color: cs.primary),
-                        Text(tr('ترتيب', 'Order'), style: TextStyle(fontSize: 10, color: cs.primary)),
-                      ]),
-                    ),
-                  ),
-                ),
-              ),
+              _utilityMiniBtn(context, Icons.tune, tr('ترتيب', 'Order'), () => _showReorderSheet(context)),
+              _utilityMiniBtn(context, Icons.open_with_rounded, tr('مكان', 'Dock'), onChangeDock),
             ]),
           ),
         ]),

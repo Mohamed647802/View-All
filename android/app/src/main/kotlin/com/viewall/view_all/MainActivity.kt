@@ -1,26 +1,33 @@
 package com.viewall.view_all
 
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
+import android.hardware.usb.UsbManager
 import android.media.AudioAttributes
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
+import android.os.storage.StorageManager
 import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.webkit.MimeTypeMap
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -52,6 +59,12 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private var mediaPlayer: MediaPlayer? = null
     private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
     private var currentIsVideo = false
+    private var mediaReceiver: BroadcastReceiver? = null
+    private var usbReceiver: BroadcastReceiver? = null
+    private var receiversRegistered = false
+    private val notifyVolumesRunnable = Runnable {
+        filesChannel?.invokeMethod("onVolumesChanged", null)
+    }
 
     private val knownExtensions = setOf(
         "pdf", "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "ico", "tga",
@@ -226,9 +239,13 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     val path = call.argument<String>("path")
                     readStorageInfo(path, result)
                 }
+                "listVolumes" -> {
+                    result.success(listStorageVolumes())
+                }
                 else -> result.notImplemented()
             }
         }
+        registerVolumeReceivers()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -688,8 +705,8 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                                 renderer = PdfRenderer(pfd!!)
                                 if (renderer!!.pageCount > 0) {
                                     page = renderer!!.openPage(0)
-                                    val w = 160
-                                    val h = (160f * page!!.height / page!!.width.coerceAtLeast(1)).toInt().coerceIn(100, 260)
+                                    val w = 240
+                                    val h = (240f * page!!.height / page!!.width.coerceAtLeast(1)).toInt().coerceIn(140, 380)
                                     bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                                     bmp!!.eraseColor(Color.WHITE)
                                     page!!.render(bmp!!, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -719,7 +736,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                         try {
                             mmr.setDataSource(path)
                             frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                                mmr.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 160)
+                                mmr.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 240, 240)
                             } else {
                                 mmr.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                             }
@@ -727,9 +744,9 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                                 frame = mmr.getFrameAtTime(-1L)
                             }
                             if (frame != null) {
-                                scaled = scaleBitmapMax(frame, 180)
+                                scaled = scaleBitmapMax(frame, 240)
                                 FileOutputStream(outFile).use { fos ->
-                                    scaled!!.compress(Bitmap.CompressFormat.JPEG, 80, fos)
+                                    scaled!!.compress(Bitmap.CompressFormat.JPEG, 82, fos)
                                 }
                                 mainHandler.post { result.success(outFile.absolutePath) }
                             } else {
@@ -756,13 +773,13 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                                 BitmapFactory.decodeByteArray(art, 0, art.size, opts)
                                 var sample = 1
-                                while (opts.outWidth / sample > 320 || opts.outHeight / sample > 320) sample *= 2
+                                while (opts.outWidth / sample > 512 || opts.outHeight / sample > 512) sample *= 2
                                 val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
                                 bmp = BitmapFactory.decodeByteArray(art, 0, art.size, decodeOpts)
                                 if (bmp != null) {
-                                    scaled = scaleBitmapMax(bmp, 160)
+                                    scaled = scaleBitmapMax(bmp, 256)
                                     FileOutputStream(outFile).use { fos ->
-                                        scaled!!.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+                                        scaled!!.compress(Bitmap.CompressFormat.JPEG, 84, fos)
                                     }
                                     mainHandler.post { result.success(outFile.absolutePath) }
                                     return@execute
@@ -793,7 +810,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                                 appInfo.sourceDir = path
                                 appInfo.publicSourceDir = path
                                 val drawable = packageManager.getApplicationIcon(appInfo)
-                                bmp = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
+                                bmp = Bitmap.createBitmap(160, 160, Bitmap.Config.ARGB_8888)
                                 val canvas = Canvas(bmp!!)
                                 drawable.setBounds(0, 0, canvas.width, canvas.height)
                                 drawable.draw(canvas)
@@ -880,6 +897,178 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
         } catch (e: Exception) {
             result.error("STAT_ERR", e.message, null)
         }
+    }
+
+    private fun scheduleVolumesChanged() {
+        mainHandler.removeCallbacks(notifyVolumesRunnable)
+        mainHandler.postDelayed(notifyVolumesRunnable, 600L)
+        mainHandler.postDelayed({ filesChannel?.invokeMethod("onVolumesChanged", null) }, 2200L)
+    }
+
+    private fun registerVolumeReceivers() {
+        if (receiversRegistered) return
+        receiversRegistered = true
+        try {
+            val mr = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    scheduleVolumesChanged()
+                }
+            }
+            mediaReceiver = mr
+            val mFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_MEDIA_MOUNTED)
+                addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+                addAction(Intent.ACTION_MEDIA_REMOVED)
+                addAction(Intent.ACTION_MEDIA_EJECT)
+                addAction(Intent.ACTION_MEDIA_BAD_REMOVAL)
+                addDataScheme("file")
+            }
+            ContextCompat.registerReceiver(this, mr, mFilter, ContextCompat.RECEIVER_EXPORTED)
+        } catch (_: Exception) {}
+
+        try {
+            val ur = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    scheduleVolumesChanged()
+                }
+            }
+            usbReceiver = ur
+            val uFilter = IntentFilter().apply {
+                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
+            ContextCompat.registerReceiver(this, ur, uFilter, ContextCompat.RECEIVER_EXPORTED)
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterVolumeReceivers() {
+        if (!receiversRegistered) return
+        receiversRegistered = false
+        mainHandler.removeCallbacks(notifyVolumesRunnable)
+        try {
+            mediaReceiver?.let { unregisterReceiver(it) }
+        } catch (_: Exception) {}
+        mediaReceiver = null
+        try {
+            usbReceiver?.let { unregisterReceiver(it) }
+        } catch (_: Exception) {}
+        usbReceiver = null
+    }
+
+    private fun listStorageVolumes(): List<Map<String, Any>> {
+        val seen = LinkedHashMap<String, Map<String, Any>>()
+
+        fun addCandidate(dir: File?, labelHint: String?, kindHint: String?, isPrimary: Boolean, isRemovable: Boolean) {
+            if (dir == null) return
+            val rawPath = dir.absolutePath.trimEnd('/')
+            if (rawPath.isBlank()) return
+            val canon = try { dir.canonicalPath.trimEnd('/') } catch (_: Exception) { rawPath }
+            if (seen.containsKey(canon) || seen.containsKey(rawPath)) return
+            if (!dir.exists() || !dir.isDirectory || !dir.canRead()) return
+
+            var total = 0L
+            var free = 0L
+            try {
+                val stat = StatFs(rawPath)
+                total = stat.totalBytes
+                free = stat.availableBytes
+            } catch (_: Exception) {}
+            if (total <= 0L && !isPrimary) return
+
+            val lowerLabel = (labelHint ?: "").lowercase(Locale.ROOT)
+            val lowerPath = rawPath.lowercase(Locale.ROOT)
+            val kind = when {
+                !kindHint.isNullOrBlank() -> kindHint
+                !isRemovable && isPrimary -> "internal"
+                lowerLabel.contains("usb") || lowerLabel.contains("otg") || lowerLabel.contains("flash") ||
+                    lowerPath.contains("usb") || lowerPath.contains("otg") -> "usb"
+                isRemovable -> "sd"
+                else -> "internal"
+            }
+            val label = labelHint?.takeIf { it.isNotBlank() } ?: dir.name.ifBlank { rawPath }
+            val map = mapOf<String, Any>(
+                "path" to rawPath,
+                "label" to label,
+                "kind" to kind,
+                "isPrimary" to isPrimary,
+                "isRemovable" to isRemovable,
+                "readOnly" to (!dir.canWrite()),
+                "totalBytes" to total,
+                "freeBytes" to free
+            )
+            seen[canon] = map
+        }
+
+        // 1. StorageManager.storageVolumes (API 24+)
+        try {
+            val sm = getSystemService(Context.STORAGE_SERVICE) as StorageManager
+            for (vol in sm.storageVolumes) {
+                val state = try { vol.state } catch (_: Exception) { "" }
+                if (state != Environment.MEDIA_MOUNTED && state != Environment.MEDIA_MOUNTED_READ_ONLY) continue
+                val dir: File? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try { vol.directory } catch (_: Exception) { null }
+                } else {
+                    try {
+                        val pth = vol.javaClass.getMethod("getPath").invoke(vol) as? String
+                        if (!pth.isNullOrBlank()) File(pth) else null
+                    } catch (_: Exception) { null }
+                }
+                val desc = try { vol.getDescription(this) } catch (_: Exception) { null }
+                val volId = try {
+                    (vol.javaClass.getMethod("getId").invoke(vol) as? String) ?: ""
+                } catch (_: Exception) { "" }
+                val kindHint = when {
+                    volId.startsWith("public:8,") -> "usb"
+                    !vol.isRemovable && vol.isPrimary -> "internal"
+                    (desc ?: "").lowercase(Locale.ROOT).let { it.contains("usb") || it.contains("otg") || it.contains("flash") } -> "usb"
+                    vol.isRemovable -> "sd"
+                    else -> "internal"
+                }
+                addCandidate(dir, desc, kindHint, vol.isPrimary, vol.isRemovable)
+            }
+        } catch (_: Exception) {}
+
+        // 2. Fallback via getExternalFilesDirs(null)
+        try {
+            val extDirs = getExternalFilesDirs(null)
+            for (d in extDirs) {
+                val pth = d?.absolutePath ?: continue
+                val idx = pth.indexOf("/Android/")
+                if (idx > 0) {
+                    val rootPath = pth.substring(0, idx)
+                    val isPrim = rootPath == "/storage/emulated/0"
+                    addCandidate(File(rootPath), null, if (isPrim) "internal" else null, isPrim, !isPrim)
+                }
+            }
+        } catch (_: Exception) {}
+
+        // 3. Fallback direct mount directory scan
+        val skipNames = setOf("emulated", "self", "enc_emulated", "knox-emulated", "asec", "obb", "secure")
+        for (parentPath in listOf("/storage", "/mnt/media_rw")) {
+            try {
+                val parent = File(parentPath)
+                if (!parent.exists() || !parent.isDirectory) continue
+                val children = parent.listFiles() ?: continue
+                for (child in children) {
+                    val name = child.name
+                    if (skipNames.contains(name.lowercase(Locale.ROOT))) continue
+                    val isUsbGuess = name.lowercase(Locale.ROOT).let { it.contains("usb") || it.contains("otg") }
+                    addCandidate(child, name, if (isUsbGuess) "usb" else "sd", false, true)
+                }
+            } catch (_: Exception) {}
+        }
+
+        // Always keep primary internal storage first if readable
+        val internalDefault = File("/storage/emulated/0")
+        if (seen.values.none { it["isPrimary"] == true }) {
+            addCandidate(internalDefault, "Internal Storage", "internal", true, false)
+        }
+
+        return seen.values.sortedWith(
+            compareByDescending<Map<String, Any>> { it["isPrimary"] == true }
+                .thenBy { if (it["kind"] == "sd") 0 else if (it["kind"] == "usb") 1 else 2 }
+                .thenBy { (it["path"] as? String) ?: "" }
+        )
     }
 
     // ───────────────────────── Text-To-Speech ─────────────────────────
@@ -971,6 +1160,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        unregisterVolumeReceivers()
         releaseMedia()
         thumbExecutor.shutdownNow()
         speakSeq++

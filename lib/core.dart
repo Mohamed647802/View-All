@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -62,13 +63,122 @@ class FInfo {
 }
 
 const root = '/storage/emulated/0';
+const _filesChCore = MethodChannel('com.viewall/files');
 
-/// Shared file index across all screens.
+class StorageVol {
+  final String path;
+  final String label;
+  final String kind; // internal | sd | usb
+  final bool isPrimary;
+  final bool isRemovable;
+  final bool readOnly;
+  final int totalBytes;
+  final int freeBytes;
+
+  const StorageVol({
+    required this.path,
+    required this.label,
+    required this.kind,
+    required this.isPrimary,
+    required this.isRemovable,
+    required this.readOnly,
+    required this.totalBytes,
+    required this.freeBytes,
+  });
+}
+
+final storageVolumes = ValueNotifier<List<StorageVol>>([
+  const StorageVol(
+    path: root,
+    label: 'Internal Storage',
+    kind: 'internal',
+    isPrimary: true,
+    isRemovable: false,
+    readOnly: false,
+    totalBytes: 0,
+    freeBytes: 0,
+  ),
+]);
+
+Future<List<StorageVol>> refreshVolumes() async {
+  try {
+    final raw = await _filesChCore.invokeMethod<List<dynamic>>('listVolumes');
+    if (raw != null && raw.isNotEmpty) {
+      final list = <StorageVol>[];
+      for (final item in raw) {
+        if (item is Map) {
+          final pth = (item['path'] as String?) ?? '';
+          if (pth.isEmpty) continue;
+          list.add(StorageVol(
+            path: pth,
+            label: (item['label'] as String?) ?? p.basename(pth),
+            kind: (item['kind'] as String?) ?? 'sd',
+            isPrimary: item['isPrimary'] == true,
+            isRemovable: item['isRemovable'] == true,
+            readOnly: item['readOnly'] == true,
+            totalBytes: (item['totalBytes'] as num?)?.toInt() ?? 0,
+            freeBytes: (item['freeBytes'] as num?)?.toInt() ?? 0,
+          ));
+        }
+      }
+      if (list.isNotEmpty) {
+        storageVolumes.value = list;
+        return list;
+      }
+    }
+  } catch (_) {}
+  return storageVolumes.value;
+}
+
+StorageVol volumeForPath(String path) {
+  StorageVol? best;
+  for (final v in storageVolumes.value) {
+    if (path == v.path || path.startsWith('${v.path}/')) {
+      if (best == null || v.path.length > best.path.length) best = v;
+    }
+  }
+  return best ?? storageVolumes.value.first;
+}
+
+String volumeRootOf(String path) => volumeForPath(path).path;
+
+bool isVolumeRoot(String path) {
+  final norm = path.replaceAll(RegExp(r'/+$'), '');
+  for (final v in storageVolumes.value) {
+    if (v.path.replaceAll(RegExp(r'/+$'), '') == norm) return true;
+  }
+  return norm == root;
+}
+
+String friendlyVolumeTitle(StorageVol v) {
+  if (v.isPrimary || v.kind == 'internal') {
+    return tr('ذاكرة الهاتف', 'Internal Storage');
+  }
+  if (v.kind == 'usb') {
+    final clean = v.label.trim();
+    final extra = clean.isNotEmpty && clean.toLowerCase() != 'usb' ? ' ($clean)' : '';
+    return '${tr('فلاشة USB', 'USB Drive')}$extra';
+  }
+  final clean = v.label.trim();
+  final extra = clean.isNotEmpty && !clean.toLowerCase().contains('sd') ? ' ($clean)' : '';
+  return '${tr('بطاقة SD', 'SD Card')}$extra';
+}
+
+IconData volumeIcon(StorageVol v) => switch (v.kind) {
+      'usb' => Icons.usb_rounded,
+      'sd' => Icons.sd_card_rounded,
+      _ => Icons.phone_android_rounded,
+    };
+
+/// Shared file index across all screens (internal + SD + USB).
 final index = ValueNotifier<List<FInfo>?>(null);
 
-Future<void> loadIndex() async {
-  index.value = null;
-  index.value = await compute(scanAll, root);
+Future<void> loadIndex({bool silent = false}) async {
+  if (!silent && index.value == null) index.value = null;
+  final vols = await refreshVolumes();
+  final roots = vols.map((v) => v.path).toList();
+  if (roots.isEmpty) roots.add(root);
+  index.value = await compute(scanAllVolumes, roots);
 }
 
 FInfo infoOf(String path) {
@@ -81,27 +191,44 @@ FInfo infoOf(String path) {
 }
 
 /// Top-level so it can run in an isolate via compute().
-List<FInfo> scanAll(String dir) {
-  final out = <FInfo>[];
-  void walk(Directory d) {
-    try {
-      for (final e in d.listSync(followLinks: false)) {
-        final n = p.basename(e.path);
-        if (n.startsWith('.')) continue;
-        if (e is Directory) {
-          if (e.path == '$root/Android') continue;
-          walk(e);
-        } else if (e is File && typeOf(e.path) != FType.other) {
-          final s = e.statSync();
-          out.add(FInfo(e.path, s.size, s.modified));
-        }
-      }
-    } catch (_) {}
-  }
+List<FInfo> scanAll(String dir) => scanAllVolumes([dir]);
 
-  walk(Directory(dir));
+List<FInfo> scanAllVolumes(List<String> roots) {
+  final out = <FInfo>[];
+  final seen = <String>{};
+  for (final volRoot in roots) {
+    final normRoot = volRoot.replaceAll(RegExp(r'/+$'), '');
+    void walk(Directory d) {
+      try {
+        for (final e in d.listSync(followLinks: false)) {
+          final n = p.basename(e.path);
+          if (n.startsWith('.')) continue;
+          if (e is Directory) {
+            if (e.path == '$normRoot/Android') continue;
+            walk(e);
+          } else if (e is File && typeOf(e.path) != FType.other) {
+            if (seen.add(e.path)) {
+              try {
+                final s = e.statSync();
+                out.add(FInfo(e.path, s.size, s.modified));
+              } catch (_) {}
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    walk(Directory(normRoot));
+  }
   return out;
 }
+
+// ───────────────────────── Responsive / Tablet Helpers ─────────────────────────
+
+bool isTablet(BuildContext c) => MediaQuery.sizeOf(c).shortestSide >= 600;
+bool isWideScreen(BuildContext c) => MediaQuery.sizeOf(c).width >= 720;
+int adaptiveCols(double width, {double tileWidth = 128, int min = 2, int max = 8}) =>
+    (width / tileWidth).floor().clamp(min, max).toInt();
 
 enum SortBy { name, date, size, type }
 
@@ -128,6 +255,7 @@ String fmtSize(int b) {
 }
 
 enum PdfSaveMode { ask, same, copy }
+enum BarDock { top, bottom, right, left }
 
 /// App-wide persisted state.
 class AppState {
@@ -146,21 +274,31 @@ class AppState {
   static final scrollbarAlways = ValueNotifier<bool>(false);
   static final filesGridView = ValueNotifier<bool>(false);
   static final showHiddenFiles = ValueNotifier<bool>(false);
+  static final fontScale = ValueNotifier<double>(1.0);
+  static final thumbSize = ValueNotifier<double>(62.0);
+  static final categoryByFolder = ValueNotifier<bool>(true);
+  static final pdfBarDock = ValueNotifier<BarDock>(BarDock.top);
+  static final editBarDock = ValueNotifier<BarDock>(BarDock.bottom);
+  static final tapPdfFullscreen = ValueNotifier<bool>(true);
   static const defaultEditToolsOrder = <String>[
-    'pan', 'select', 'text', 'pen', 'highlight', 'whiteout', 'eraser', 'shape', 'sign', 'stamp',
+    'pan', 'select', 'text', 'pen', 'highlight', 'note', 'add_img', 'add_page',
+    'whiteout', 'eraser', 'shape', 'sign', 'stamp',
   ];
   static const defaultPdfMenuOrder = <String>[
-    'annotate', 'organize', 'extract', 'watermark', 'numbers', 'split',
-    'compress', 'images', 'unlock', 'panel', 'night', 'goto', 'bookmark',
-    'tts', 'fav', 'share', 'tools',
+    'annotate', 'add_img', 'add_page', 'organize', 'extract', 'watermark',
+    'numbers', 'split', 'compress', 'images', 'unlock', 'panel', 'night',
+    'goto', 'bookmark', 'tts', 'fav', 'share', 'tools',
   ];
   static const defaultPdfHubOrder = <String>[
-    'annotate', 'organize', 'merge', 'split', 'compress', 'images',
-    'from_img', 'watermark', 'numbers', 'extract', 'unlock',
+    'annotate', 'add_img', 'add_page', 'organize', 'merge', 'split', 'compress',
+    'images', 'from_img', 'watermark', 'numbers', 'extract', 'unlock',
   ];
   static final editToolsOrder = ValueNotifier<List<String>>([...defaultEditToolsOrder]);
   static final pdfMenuOrder = ValueNotifier<List<String>>([...defaultPdfMenuOrder]);
   static final pdfHubOrder = ValueNotifier<List<String>>([...defaultPdfHubOrder]);
+  static final hiddenEditTools = ValueNotifier<Set<String>>({});
+  static final hiddenPdfMenuTools = ValueNotifier<Set<String>>({});
+  static final hiddenPdfHubTools = ValueNotifier<Set<String>>({});
   static final filePrefsRev = ValueNotifier<int>(0);
   static final fileRev = ValueNotifier<int>(0);
   static final _revs = <String, int>{};
@@ -196,9 +334,20 @@ class AppState {
     scrollbarAlways.value = prefs.getBool('scrollbarAlways') ?? false;
     filesGridView.value = prefs.getBool('filesGridView') ?? false;
     showHiddenFiles.value = prefs.getBool('showHiddenFiles') ?? false;
+    fontScale.value = (prefs.getDouble('fontScale') ?? 1.0).clamp(0.80, 1.45);
+    thumbSize.value = (prefs.getDouble('thumbSize') ?? 62.0).clamp(44.0, 104.0);
+    categoryByFolder.value = prefs.getBool('categoryByFolder') ?? true;
+    final pDockIdx = prefs.getInt('pdfBarDock') ?? BarDock.top.index;
+    pdfBarDock.value = BarDock.values[pDockIdx.clamp(0, BarDock.values.length - 1)];
+    final eDockIdx = prefs.getInt('editBarDock') ?? BarDock.bottom.index;
+    editBarDock.value = BarDock.values[eDockIdx.clamp(0, BarDock.values.length - 1)];
+    tapPdfFullscreen.value = prefs.getBool('tapPdfFullscreen') ?? true;
     editToolsOrder.value = _normalizeOrder(prefs.getStringList('editToolsOrder'), defaultEditToolsOrder);
     pdfMenuOrder.value = _normalizeOrder(prefs.getStringList('pdfMenuOrder'), defaultPdfMenuOrder);
     pdfHubOrder.value = _normalizeOrder(prefs.getStringList('pdfHubOrder'), defaultPdfHubOrder);
+    hiddenEditTools.value = (prefs.getStringList('hiddenEditTools') ?? const []).toSet();
+    hiddenPdfMenuTools.value = (prefs.getStringList('hiddenPdfMenuTools') ?? const []).toSet();
+    hiddenPdfHubTools.value = (prefs.getStringList('hiddenPdfHubTools') ?? const []).toSet();
   }
 
   static void setTheme(ThemeMode m) {
@@ -253,15 +402,66 @@ class AppState {
     prefs.setBool('showHiddenFiles', v);
   }
 
+  static void setFontScale(double v) {
+    final c = v.clamp(0.80, 1.45);
+    fontScale.value = c;
+    prefs.setDouble('fontScale', c);
+  }
+
+  static void resetFontScale() => setFontScale(1.0);
+
+  static void setThumbSize(double v) {
+    final c = v.clamp(44.0, 104.0);
+    thumbSize.value = c;
+    prefs.setDouble('thumbSize', c);
+  }
+
+  static void resetThumbSize() => setThumbSize(62.0);
+
+  static void setCategoryByFolder(bool v) {
+    categoryByFolder.value = v;
+    prefs.setBool('categoryByFolder', v);
+  }
+
+  static void setPdfBarDock(BarDock d) {
+    pdfBarDock.value = d;
+    prefs.setInt('pdfBarDock', d.index);
+  }
+
+  static void setEditBarDock(BarDock d) {
+    editBarDock.value = d;
+    prefs.setInt('editBarDock', d.index);
+  }
+
+  static void setTapPdfFullscreen(bool v) {
+    tapPdfFullscreen.value = v;
+    prefs.setBool('tapPdfFullscreen', v);
+  }
+
   static void setEditToolsOrder(List<String> ids) {
     final norm = _normalizeOrder(ids, defaultEditToolsOrder);
     editToolsOrder.value = norm;
     prefs.setStringList('editToolsOrder', norm);
   }
 
+  static void toggleHiddenEditTool(String id) {
+    final next = {...hiddenEditTools.value};
+    if (next.contains(id)) {
+      next.remove(id);
+    } else {
+      final visibleCount = defaultEditToolsOrder.where((x) => !next.contains(x)).length;
+      if (visibleCount <= 1) return;
+      next.add(id);
+    }
+    hiddenEditTools.value = next;
+    prefs.setStringList('hiddenEditTools', next.toList());
+  }
+
   static void resetEditToolsOrder() {
     editToolsOrder.value = [...defaultEditToolsOrder];
+    hiddenEditTools.value = {};
     prefs.remove('editToolsOrder');
+    prefs.remove('hiddenEditTools');
   }
 
   static void setPdfMenuOrder(List<String> ids) {
@@ -270,9 +470,24 @@ class AppState {
     prefs.setStringList('pdfMenuOrder', norm);
   }
 
+  static void toggleHiddenPdfMenuTool(String id) {
+    final next = {...hiddenPdfMenuTools.value};
+    if (next.contains(id)) {
+      next.remove(id);
+    } else {
+      final visibleCount = defaultPdfMenuOrder.where((x) => !next.contains(x)).length;
+      if (visibleCount <= 1) return;
+      next.add(id);
+    }
+    hiddenPdfMenuTools.value = next;
+    prefs.setStringList('hiddenPdfMenuTools', next.toList());
+  }
+
   static void resetPdfMenuOrder() {
     pdfMenuOrder.value = [...defaultPdfMenuOrder];
+    hiddenPdfMenuTools.value = {};
     prefs.remove('pdfMenuOrder');
+    prefs.remove('hiddenPdfMenuTools');
   }
 
   static void setPdfHubOrder(List<String> ids) {
@@ -281,9 +496,24 @@ class AppState {
     prefs.setStringList('pdfHubOrder', norm);
   }
 
+  static void toggleHiddenPdfHubTool(String id) {
+    final next = {...hiddenPdfHubTools.value};
+    if (next.contains(id)) {
+      next.remove(id);
+    } else {
+      final visibleCount = defaultPdfHubOrder.where((x) => !next.contains(x)).length;
+      if (visibleCount <= 1) return;
+      next.add(id);
+    }
+    hiddenPdfHubTools.value = next;
+    prefs.setStringList('hiddenPdfHubTools', next.toList());
+  }
+
   static void resetPdfHubOrder() {
     pdfHubOrder.value = [...defaultPdfHubOrder];
+    hiddenPdfHubTools.value = {};
     prefs.remove('pdfHubOrder');
+    prefs.remove('hiddenPdfHubTools');
   }
 
   static void resetAllToolOrders() {

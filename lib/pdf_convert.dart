@@ -635,8 +635,8 @@ class _PdfToImagesScreenState extends State<PdfToImagesScreen> {
               Expanded(
                 child: GridView.builder(
                   padding: const EdgeInsets.all(10),
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 2,
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: adaptiveCols(MediaQuery.sizeOf(context).width, tileWidth: 165, min: 2, max: 6),
                     childAspectRatio: .68,
                     crossAxisSpacing: 10,
                     mainAxisSpacing: 10,
