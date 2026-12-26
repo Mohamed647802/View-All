@@ -855,16 +855,29 @@ class PickScreen extends StatefulWidget {
 class _PickScreenState extends State<PickScreen> {
   final sel = <String>[];
   String q = '';
+  String? volFilter; // null = all
 
   @override
   Widget build(BuildContext context) {
     if (widget.type == FType.image) {
       return ImageGridPickerScreen(multi: widget.multi);
     }
-    final all = (index.value ?? [])
-        .where((f) => f.type == widget.type && f.name.toLowerCase().contains(q))
-        .toList()
+    final allOfType = (index.value ?? []).where((f) => f.type == widget.type).toList()
       ..sort((a, b) => b.modified.compareTo(a.modified));
+    final volCounts = <String, int>{};
+    for (final f in allOfType) {
+      final vp = volumeForPath(f.path).path;
+      volCounts[vp] = (volCounts[vp] ?? 0) + 1;
+    }
+    final vols = storageVolumes.value.where((v) => (volCounts[v.path] ?? 0) > 0).toList();
+    if (volFilter != null && !volCounts.containsKey(volFilter)) {
+      volFilter = null;
+    }
+    final all = allOfType.where((f) {
+      if (volFilter != null && volumeForPath(f.path).path != volFilter) return false;
+      if (q.isNotEmpty && !f.name.toLowerCase().contains(q)) return false;
+      return true;
+    }).toList();
     return Scaffold(
       appBar: AppBar(
         title: TextField(
@@ -879,33 +892,66 @@ class _PickScreenState extends State<PickScreen> {
             ),
         ],
       ),
-      body: all.isEmpty
-          ? Center(child: Text(t('empty')))
-          : ListView.builder(
-              itemCount: all.length,
-              itemBuilder: (_, i) {
-                final f = all[i];
-                final n = sel.indexOf(f.path);
-                return ListTile(
-                  leading: Icon(iconOf(f.type), color: colorOf(f.type)),
-                  title: Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text('${fmtSize(f.size)} • ${f.modified.toString().substring(0, 10)}'),
-                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                    if (f.type == FType.pdf)
-                      IconButton(
-                        tooltip: tr('معاينة الملف', 'Preview PDF'),
-                        icon: const Icon(Icons.visibility),
-                        onPressed: () => openFile(context, f),
-                      ),
-                    if (n >= 0) CircleAvatar(radius: 14, child: Text('${n + 1}')),
-                  ]),
-                  onTap: () {
-                    if (!widget.multi) return Navigator.pop(context, [f.path]);
-                    setState(() => n >= 0 ? sel.remove(f.path) : sel.add(f.path));
-                  },
-                );
-              },
+      body: Column(children: [
+        if (vols.length > 1)
+          SizedBox(
+            height: 46,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(right: 4, left: 2),
+                  child: ChoiceChip(
+                    label: Text('${tr('الكل', 'All')} (${allOfType.length})'),
+                    selected: volFilter == null,
+                    onSelected: (_) => setState(() => volFilter = null),
+                  ),
+                ),
+                for (final v in vols)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: ChoiceChip(
+                      avatar: Icon(volumeIcon(v), size: 16),
+                      label: Text('${friendlyVolumeTitle(v)} (${volCounts[v.path]})'),
+                      selected: volFilter == v.path,
+                      onSelected: (_) => setState(() => volFilter = v.path),
+                    ),
+                  ),
+              ],
             ),
+          ),
+        Expanded(
+          child: all.isEmpty
+              ? Center(child: Text(t('empty')))
+              : ListView.builder(
+                  itemCount: all.length,
+                  itemBuilder: (_, i) {
+                    final f = all[i];
+                    final n = sel.indexOf(f.path);
+                    final vTitle = friendlyVolumeTitle(volumeForPath(f.path));
+                    return ListTile(
+                      leading: Icon(iconOf(f.type), color: colorOf(f.type)),
+                      title: Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: Text('$vTitle • ${fmtSize(f.size)} • ${f.modified.toString().substring(0, 10)}'),
+                      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                        if (f.type == FType.pdf)
+                          IconButton(
+                            tooltip: tr('معاينة الملف', 'Preview PDF'),
+                            icon: const Icon(Icons.visibility),
+                            onPressed: () => openFile(context, f),
+                          ),
+                        if (n >= 0) CircleAvatar(radius: 14, child: Text('${n + 1}')),
+                      ]),
+                      onTap: () {
+                        if (!widget.multi) return Navigator.pop(context, [f.path]);
+                        setState(() => n >= 0 ? sel.remove(f.path) : sel.add(f.path));
+                      },
+                    );
+                  },
+                ),
+        ),
+      ]),
     );
   }
 }

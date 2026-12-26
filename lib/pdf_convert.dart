@@ -141,6 +141,7 @@ class ImageGridPickerScreen extends StatefulWidget {
 class _ImageGridPickerScreenState extends State<ImageGridPickerScreen> {
   late final List<String> sel = [...widget.initialSelected];
   String q = '';
+  String? volFilter; // null = all volumes
   String? folder; // null = all
 
   @override
@@ -174,8 +175,22 @@ class _ImageGridPickerScreenState extends State<ImageGridPickerScreen> {
             body: const Center(child: CircularProgressIndicator()),
           );
         }
-        final imgs = allFiles.where((f) => f.type == FType.image).toList()
+        final allImgs = allFiles.where((f) => f.type == FType.image).toList()
           ..sort((a, b) => b.modified.compareTo(a.modified));
+
+        final volCounts = <String, int>{};
+        for (final f in allImgs) {
+          final vp = volumeForPath(f.path).path;
+          volCounts[vp] = (volCounts[vp] ?? 0) + 1;
+        }
+        final vols = storageVolumes.value.where((v) => (volCounts[v.path] ?? 0) > 0).toList();
+        if (volFilter != null && !volCounts.containsKey(volFilter)) {
+          volFilter = null;
+        }
+
+        final imgs = volFilter == null
+            ? allImgs
+            : allImgs.where((f) => volumeForPath(f.path).path == volFilter).toList();
 
         final folderCounts = <String, int>{};
         for (final f in imgs) {
@@ -184,6 +199,9 @@ class _ImageGridPickerScreenState extends State<ImageGridPickerScreen> {
         }
         final folders = folderCounts.keys.toList()
           ..sort((a, b) => (folderCounts[b] ?? 0).compareTo(folderCounts[a] ?? 0));
+        if (folder != null && !folderCounts.containsKey(folder)) {
+          folder = null;
+        }
 
         final filtered = imgs.where((f) {
           if (folder != null && p.basename(p.dirname(f.path)) != folder) return false;
@@ -218,6 +236,40 @@ class _ImageGridPickerScreenState extends State<ImageGridPickerScreen> {
             ],
           ),
           body: Column(children: [
+            if (vols.length > 1)
+              SizedBox(
+                height: 44,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6, left: 2),
+                      child: ChoiceChip(
+                        label: Text('${tr('كل الوحدات', 'All drives')} (${allImgs.length})'),
+                        selected: volFilter == null,
+                        onSelected: (_) => setState(() {
+                          volFilter = null;
+                          folder = null;
+                        }),
+                      ),
+                    ),
+                    for (final v in vols)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        child: ChoiceChip(
+                          avatar: Icon(volumeIcon(v), size: 16),
+                          label: Text('${friendlyVolumeTitle(v)} (${volCounts[v.path]})'),
+                          selected: volFilter == v.path,
+                          onSelected: (_) => setState(() {
+                            volFilter = v.path;
+                            folder = null;
+                          }),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             if (folders.isNotEmpty)
               SizedBox(
                 height: 46,

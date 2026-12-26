@@ -736,8 +736,7 @@ Future<void> showEntityInfoDialog(BuildContext context, String path) async {
           label: Text(tr('الموقع', 'Location')),
           onPressed: () {
             Navigator.pop(dc);
-            catFilter.value = null;
-                    catFolderFilter.value = null;
+            clearCategoryFilters();
             curDir.value = p.dirname(path);
             tabIdx.value = 1;
           },
@@ -818,8 +817,7 @@ Future<void> showFileOrFolderActionsSheet(
                   onTap: () {
                     Navigator.pop(b);
                     if (isDir) {
-                      catFilter.value = null;
-                      catFolderFilter.value = null;
+                      clearCategoryFilters();
                       curDir.value = path;
                       tabIdx.value = 1;
                     } else {
@@ -897,8 +895,7 @@ Future<void> showFileOrFolderActionsSheet(
                   onTap: () {
                     Navigator.pop(b);
                     fileClipboard.value = FileClipState(paths: [path], isMove: false);
-                    catFilter.value = null;
-                    catFolderFilter.value = null;
+                    clearCategoryFilters();
                     tabIdx.value = 1;
                     notifyCmd(context, tr('انتقل إلى المجلد المطلوب ثم اضغط "لصق هنا"', 'Navigate and tap Paste'), icon: Icons.copy);
                   },
@@ -909,8 +906,7 @@ Future<void> showFileOrFolderActionsSheet(
                   onTap: () {
                     Navigator.pop(b);
                     fileClipboard.value = FileClipState(paths: [path], isMove: true);
-                    catFilter.value = null;
-                    catFolderFilter.value = null;
+                    clearCategoryFilters();
                     tabIdx.value = 1;
                     notifyCmd(context, tr('انتقل إلى المجلد المطلوب ثم اضغط "لصق هنا"', 'Navigate and tap Paste'), icon: Icons.drive_file_move);
                   },
@@ -945,8 +941,7 @@ Future<void> showFileOrFolderActionsSheet(
                     title: Text(tr('فتح موقع الملف', 'Open file location')),
                     onTap: () {
                       Navigator.pop(b);
-                      catFilter.value = null;
-                    catFolderFilter.value = null;
+                      clearCategoryFilters();
                       curDir.value = p.dirname(path);
                       tabIdx.value = 1;
                     },
@@ -1390,8 +1385,7 @@ Future<void> showBatchActionsSheet(
                     Navigator.pop(b);
                     fileClipboard.value = FileClipState(paths: paths, isMove: false);
                     onClearSelection();
-                    catFilter.value = null;
-                    catFolderFilter.value = null;
+                    clearCategoryFilters();
                     tabIdx.value = 1;
                     notifyCmd(context, tr('اختر المجلد ثم اضغط "لصق هنا"', 'Navigate and tap Paste'), icon: Icons.copy);
                   },
@@ -1403,8 +1397,7 @@ Future<void> showBatchActionsSheet(
                     Navigator.pop(b);
                     fileClipboard.value = FileClipState(paths: paths, isMove: true);
                     onClearSelection();
-                    catFilter.value = null;
-                    catFolderFilter.value = null;
+                    clearCategoryFilters();
                     tabIdx.value = 1;
                     notifyCmd(context, tr('اختر المجلد ثم اضغط "لصق هنا"', 'Navigate and tap Paste'), icon: Icons.drive_file_move);
                   },
@@ -1561,8 +1554,7 @@ class MultiSelectActionBar extends StatelessWidget {
               fileClipboard.value = FileClipState(paths: paths, isMove: false);
               onClearSelection();
               if (catFilter.value != null) {
-                catFilter.value = null;
-                catFolderFilter.value = null;
+                clearCategoryFilters();
                 tabIdx.value = 1;
               }
               notifyCmd(context, tr('اختر المجلد ثم اضغط "لصق هنا"', 'Navigate and tap Paste'), icon: Icons.copy);

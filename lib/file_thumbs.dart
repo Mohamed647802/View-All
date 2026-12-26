@@ -141,21 +141,38 @@ class FolderThumbnail extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [Color(0xFFFFCA28), Color(0xFFF57C00)],
-        ),
-        borderRadius: BorderRadius.circular(radius),
-        boxShadow: [
-          BoxShadow(color: const Color(0xFFF57C00).withValues(alpha: 0.28), blurRadius: 4, offset: const Offset(0, 2)),
-        ],
-      ),
-      child: Icon(Icons.folder_rounded, color: Colors.white, size: size * 0.62),
+    return ValueListenableBuilder<bool>(
+      valueListenable: AppState.cleanFolderIcon,
+      builder: (context, clean, _) {
+        if (clean) {
+          final cs = Theme.of(context).colorScheme;
+          return Container(
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              color: cs.primaryContainer.withValues(alpha: 0.75),
+              borderRadius: BorderRadius.circular(radius),
+            ),
+            child: Icon(Icons.folder_rounded, color: cs.primary, size: size * 0.64),
+          );
+        }
+        return Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFFFFCA28), Color(0xFFF57C00)],
+            ),
+            borderRadius: BorderRadius.circular(radius),
+            boxShadow: [
+              BoxShadow(color: const Color(0xFFF57C00).withValues(alpha: 0.28), blurRadius: 4, offset: const Offset(0, 2)),
+            ],
+          ),
+          child: Icon(Icons.folder_rounded, color: Colors.white, size: size * 0.62),
+        );
+      },
     );
   }
 }
@@ -177,70 +194,80 @@ class CategoryFolderThumbnail extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final accent = colorOf(leadFile.type);
-    return SizedBox(
-      width: size,
-      height: size,
-      child: Stack(clipBehavior: Clip.none, children: [
-        Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [Color(0xFFFFCA28), Color(0xFFF57C00)],
-            ),
-            borderRadius: BorderRadius.circular(radius),
-            boxShadow: [
-              BoxShadow(
-                color: const Color(0xFFF57C00).withValues(alpha: 0.28),
-                blurRadius: 4,
-                offset: const Offset(0, 2),
-              ),
-            ],
-          ),
-          child: Center(
-            child: Container(
-              width: size * 0.72,
-              height: size * 0.72,
+    return ValueListenableBuilder<bool>(
+      valueListenable: AppState.hideThumbYellowBorder,
+      builder: (_, hideYellow, _) => SizedBox(
+        width: size,
+        height: size,
+        child: Stack(clipBehavior: Clip.none, children: [
+          if (hideYellow)
+            FileThumbnail(
+              leadFile,
+              size: size,
+              radius: radius,
+            )
+          else
+            Container(
+              width: size,
+              height: size,
               decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular((radius * 0.7).clamp(4.0, 12.0)),
+                gradient: const LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [Color(0xFFFFCA28), Color(0xFFF57C00)],
+                ),
+                borderRadius: BorderRadius.circular(radius),
                 boxShadow: [
-                  BoxShadow(color: Colors.black.withValues(alpha: 0.2), blurRadius: 3),
+                  BoxShadow(
+                    color: const Color(0xFFF57C00).withValues(alpha: 0.28),
+                    blurRadius: 4,
+                    offset: const Offset(0, 2),
+                  ),
                 ],
               ),
-              child: FileThumbnail(
-                leadFile,
-                size: size * 0.72,
-                radius: (radius * 0.7).clamp(4.0, 12.0),
+              child: Center(
+                child: Container(
+                  width: size * 0.72,
+                  height: size * 0.72,
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular((radius * 0.7).clamp(4.0, 12.0)),
+                    boxShadow: [
+                      BoxShadow(color: Colors.black.withValues(alpha: 0.2), blurRadius: 3),
+                    ],
+                  ),
+                  child: FileThumbnail(
+                    leadFile,
+                    size: size * 0.72,
+                    radius: (radius * 0.7).clamp(4.0, 12.0),
+                  ),
+                ),
+              ),
+            ),
+          Positioned(
+            left: -2,
+            top: -2,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+              decoration: BoxDecoration(
+                color: accent,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Colors.white, width: 1.3),
+              ),
+              child: Text(
+                '$count',
+                style: TextStyle(
+                  fontFamily: 'Tajawal',
+                  color: Colors.white,
+                  fontSize: (size * 0.165).clamp(8.5, 11.5),
+                  fontWeight: FontWeight.w900,
+                  height: 1.05,
+                ),
               ),
             ),
           ),
-        ),
-        Positioned(
-          left: -2,
-          top: -2,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-            decoration: BoxDecoration(
-              color: accent,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: Colors.white, width: 1.3),
-            ),
-            child: Text(
-              '$count',
-              style: TextStyle(
-                fontFamily: 'Tajawal',
-                color: Colors.white,
-                fontSize: (size * 0.165).clamp(8.5, 11.5),
-                fontWeight: FontWeight.w900,
-                height: 1.05,
-              ),
-            ),
-          ),
-        ),
-      ]),
+        ]),
+      ),
     );
   }
 }

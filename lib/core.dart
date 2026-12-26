@@ -230,10 +230,18 @@ bool isWideScreen(BuildContext c) => MediaQuery.sizeOf(c).width >= 720;
 int adaptiveCols(double width, {double tileWidth = 128, int min = 2, int max = 8}) =>
     (width / tileWidth).floor().clamp(min, max).toInt();
 
-enum SortBy { name, date, size, type }
+enum SortBy { name, date, size, type, location }
+
+String locationSortKey(String path) {
+  final vol = volumeForPath(path);
+  final idx = storageVolumes.value.indexWhere((v) => v.path == vol.path);
+  final ord = (idx < 0 ? 99 : idx).toString().padLeft(2, '0');
+  return '$ord:${p.dirname(path).toLowerCase()}:${p.basename(path).toLowerCase()}';
+}
 
 List<T> sortItems<T>(List<T> l, SortBy s, bool asc, String Function(T) name,
-    DateTime Function(T) date, int Function(T) size, FType Function(T) type) {
+    DateTime Function(T) date, int Function(T) size, FType Function(T) type,
+    {String Function(T)? location}) {
   final r = [...l];
   r.sort((a, b) {
     final c = switch (s) {
@@ -241,6 +249,7 @@ List<T> sortItems<T>(List<T> l, SortBy s, bool asc, String Function(T) name,
       SortBy.date => date(a).compareTo(date(b)),
       SortBy.size => size(a).compareTo(size(b)),
       SortBy.type => type(a).index.compareTo(type(b).index),
+      SortBy.location => (location ?? name)(a).toLowerCase().compareTo((location ?? name)(b).toLowerCase()),
     };
     return asc ? c : -c;
   });
@@ -276,6 +285,8 @@ class AppState {
   static final showHiddenFiles = ValueNotifier<bool>(false);
   static final fontScale = ValueNotifier<double>(1.0);
   static final thumbSize = ValueNotifier<double>(62.0);
+  static final hideThumbYellowBorder = ValueNotifier<bool>(true);
+  static final cleanFolderIcon = ValueNotifier<bool>(false);
   static final categoryByFolder = ValueNotifier<bool>(true);
   static final pdfBarDock = ValueNotifier<BarDock>(BarDock.top);
   static final editBarDock = ValueNotifier<BarDock>(BarDock.bottom);
@@ -336,6 +347,8 @@ class AppState {
     showHiddenFiles.value = prefs.getBool('showHiddenFiles') ?? false;
     fontScale.value = (prefs.getDouble('fontScale') ?? 1.0).clamp(0.80, 1.45);
     thumbSize.value = (prefs.getDouble('thumbSize') ?? 62.0).clamp(44.0, 104.0);
+    hideThumbYellowBorder.value = prefs.getBool('hideThumbYellowBorder') ?? true;
+    cleanFolderIcon.value = prefs.getBool('cleanFolderIcon') ?? false;
     categoryByFolder.value = prefs.getBool('categoryByFolder') ?? true;
     final pDockIdx = prefs.getInt('pdfBarDock') ?? BarDock.top.index;
     pdfBarDock.value = BarDock.values[pDockIdx.clamp(0, BarDock.values.length - 1)];
@@ -417,6 +430,16 @@ class AppState {
   }
 
   static void resetThumbSize() => setThumbSize(62.0);
+
+  static void setHideThumbYellowBorder(bool v) {
+    hideThumbYellowBorder.value = v;
+    prefs.setBool('hideThumbYellowBorder', v);
+  }
+
+  static void setCleanFolderIcon(bool v) {
+    cleanFolderIcon.value = v;
+    prefs.setBool('cleanFolderIcon', v);
+  }
 
   static void setCategoryByFolder(bool v) {
     categoryByFolder.value = v;
@@ -594,7 +617,7 @@ const _s = {
     'recent': 'آخر الملفات', 'categories': 'التصنيفات', 'search': 'بحث...',
     'empty': 'لا توجد ملفات', 'theme': 'المظهر', 'system': 'النظام', 'light': 'فاتح',
     'dark': 'داكن', 'language': 'اللغة', 'lock': 'قفل التطبيق (بصمة/PIN)',
-    'name': 'الاسم', 'date': 'التاريخ', 'size': 'الحجم', 'type': 'النوع',
+    'name': 'الاسم', 'date': 'التاريخ', 'size': 'الحجم', 'type': 'النوع', 'location': 'مكان الملف',
     'asc': 'تصاعدي', 'perm': 'نحتاج صلاحية الوصول لكل الملفات', 'grant': 'منح الصلاحية',
     'unlock': 'افتح القفل', 'soon': 'سيتم دعم هذا النوع في المرحلة القادمة',
     'share': 'مشاركة', 'night': 'وضع ليلي', 'goto': 'اذهب لصفحة', 'page': 'الصفحة',
@@ -607,7 +630,7 @@ const _s = {
     'recent': 'Recent files', 'categories': 'Categories', 'search': 'Search...',
     'empty': 'No files', 'theme': 'Theme', 'system': 'System', 'light': 'Light',
     'dark': 'Dark', 'language': 'Language', 'lock': 'App lock (biometric/PIN)',
-    'name': 'Name', 'date': 'Date', 'size': 'Size', 'type': 'Type',
+    'name': 'Name', 'date': 'Date', 'size': 'Size', 'type': 'Type', 'location': 'Location',
     'asc': 'Ascending', 'perm': 'All-files access permission is required', 'grant': 'Grant',
     'unlock': 'Unlock', 'soon': 'This type will be supported in the next phase',
     'share': 'Share', 'night': 'Night mode', 'goto': 'Go to page', 'page': 'Page',
