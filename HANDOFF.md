@@ -1,8 +1,8 @@
 # View All — وثيقة التسليم والمتابعة الشاملة (Project Handoff)
 
-> **آخر تحديث:** 2026-12-25
-> **الإصدار الحالي:** `v1.5.0+6` (`ViewAll-v1.5.apk`)
-> **الحالة:** تمت إضافة **شريط التنقل الجانبي التلقائي** الذي يظهر فقط أثناء التمرير من أعلى لأسفل والعكس ويختفي تلقائياً بعد 1.5 ثانية مع خيار في الإعدادات (`مع الحركة` / `دائم الظهور`)، وبناء **مدير ملفات رسمي كامل** (`حذف`, `نقل`, `نسخ`, `لصق`, `تكرار`, `إعادة تسمية`, `فتح باستخدام تطبيق آخر`, `مشاركة`, `تحديد متعدد`, `ضغط ZIP / فك الضغط`, `معلومات وتفاصيل الملف/المجلد`, `مسار Breadcrumbs`, `شريط المساحة`, `مجلد جديد`, `ملف نصي جديد`, `عرض قائمة/شبكة`, `إظهار المخفية`)، و**صور مصغّرة حقيقية ومخصصة لكل ملف** (`FileThumbnail`)، وتصميم **أيقونة تطبيق جديدة ومميزة** لـ **View All** (Adaptive + Round + Legacy + داخل التطبيق). جاهز للتجربة العملية على هاتف أندرويد.
+> **آخر تحديث:** 2026-12-26
+> **الإصدار الحالي:** `v1.6.0+7` (`ViewAll-v1.6.apk`)
+> **الحالة:** تمت إضافة **دعم بطاقات SD وفلاشات USB OTG بالكامل** مع الكشف التلقائي عند التركيب/الفصل (`StorageManager` + `BroadcastReceiver`)، و**التحديد المتعدد الصريح** وإجراءات الدُفعات الكاملة في كل الأقسام (`نسخ`/`نقل مباشر`/`دمج PDF`/`صور→PDF`/`ZIP`/`مفضلة`/`مشاركة`/`حذف`/`معلومات`)، و**تصميم متجاوب للتابلت** (`NavigationRail` + شبكات ديناميكية)، و**التحكم في حجم خط التطبيق** مع زر استعادة، و**تكبير والتحكم في حجم الصور المصغّرة للملفات** (`44..104 px` والافتراضي `62 px`)، و**تجميع كل قسم ملفات حسب المجلدات افتراضياً** مع خيار العودة للعرض المسطّح، و**تحريك أشرطة PDF للأعلى/الأسفل/اليمين/اليسار**، و**أداة الملاحظة الغنية (`ملاحظة`)** التي تدعم النص وإضافة صور والرسم بالقلم، و**أداتَي `إضافة صورة` و`إضافة صفحة`** بمختلف إعداداتهما داخل التعديل وأدوات وخيارات PDF والأدوات الشاملة، و**إظهار/إخفاء الأدوات داخل شاشات الترتيب**، و**خيار إخفاء/إظهار الأشرطة بضغطة على PDF (ملء الشاشة)**.
 
 ---
 
@@ -12,11 +12,11 @@
 | --- | --- |
 | **اسم التطبيق** | **View All** |
 | **Package ID / Namespace** | `com.viewall.view_all` |
-| **الإصدار الحالي (`pubspec.yaml`)** | `1.5.0+6` |
+| **الإصدار الحالي (`pubspec.yaml`)** | `1.6.0+7` |
 | **الاستخدام** | نسخة شخصية (بدون إعلانات / بدون خطط مدفوعة) |
-| **فكرة التطبيق** | عارض ومحرر ومدير ملفات شامل لجميع الأنواع، مع خصائص وإعدادات مخصصة لكل نوع ملف |
+| **فكرة التطبيق** | عارض ومحرر ومدير ملفات شامل لجميع الأنواع (الهاتف + SD + USB)، مع خصائص وإعدادات مخصصة لكل نوع ملف |
 | **اللغة والاتجاه** | عربي (`RTL`) وإنجليزي (`LTR`) — قابل للتبديل الفوري من الإعدادات |
-| **الهوية البصرية** | Material 3 — اللون الأساسي أزرق (`Colors.blue`) — مظهر فاتح / داكن / النظام — خط **`Tajawal` Bold / ExtraBold** — أيقونة **View All** المخصصة (4 بطاقات ملفات + شعار V + عدسة عرض زجاجية) |
+| **الهوية البصرية** | Material 3 — اللون الأساسي أزرق (`Colors.blue`) — مظهر فاتح / داكن / النظام — خط **`Tajawal` Bold / ExtraBold** (مع تحجيم مرن `80%..145%`) — أيقونة **View All** المخصصة |
 | **مستودع GitHub** | https://github.com/Mohamed647802/View-All (خاص `Private` — الفرع الرئيسي `main` — المالك `Mohamed647802`) |
 | **مجلد إصدارات Google Drive** | [View All - Releases & Handoff](https://drive.google.com/drive/folders/11VmNKttzfXqFMvNYdJAYI27fnbmIXQ5x) (Folder ID: `11VmNKttzfXqFMvNYdJAYI27fnbmIXQ5x`) |
 | **معرّف ملف `HANDOFF.md` على Drive** | [`1tJ_C99orC8yCTeUm3zP6OIvf_XXrssyL`](https://docs.google.com/document/d/1tJ_C99orC8yCTeUm3zP6OIvf_XXrssyL/edit?usp=drivesdk&ouid=116513029641891143139&rtpof=true&sd=true) (يُحدَّث نفس الملف عبر `gdrive mutate update` بعد كل نسخة) |
@@ -31,7 +31,8 @@
 | `v1.2.0+3` | `ViewAll-v1.2.apk` | `522ac79` | `80.6 MB` (`80,637,177` B) | `1JyUuUTcEwsloNWaBjxhtv0i8pZRa1am_` | https://drive.google.com/file/d/1JyUuUTcEwsloNWaBjxhtv0i8pZRa1am_/view?usp=drivesdk | مرفوعة على Drive |
 | `v1.3.0+4` | `ViewAll-v1.3.apk` | `a714f81` | `82.3 MB` (`82,307,605` B) | `1SfESSy_KR_0iitiOHF6BY_3qszO5t2YD` | https://drive.google.com/file/d/1SfESSy_KR_0iitiOHF6BY_3qszO5t2YD/view?usp=drivesdk | مرفوعة على Drive |
 | `v1.4.0+5` | `ViewAll-v1.4.apk` | `6d5f61a` | `87.5 MB` (`87,512,871` B) | `1WsUCnncrJxGgWsNMIeKmMpkx_-kIRlQn` | https://drive.google.com/file/d/1WsUCnncrJxGgWsNMIeKmMpkx_-kIRlQn/view?usp=drivesdk | مرفوعة على Drive |
-| `v1.5.0+6` (الحالية) | `ViewAll-v1.5.apk` | `0015923` | `90.2 MB` (`90,174,258` B) | `1Tu7jkIP5a94Oh_LaAzrQgLKiveF11WwG` | https://drive.google.com/file/d/1Tu7jkIP5a94Oh_LaAzrQgLKiveF11WwG/view?usp=drivesdk | مرفوعة على Drive (الأحدث) |
+| `v1.5.0+6` | `ViewAll-v1.5.apk` | `0015923` | `90.2 MB` (`90,174,258` B) | `1Tu7jkIP5a94Oh_LaAzrQgLKiveF11WwG` | https://drive.google.com/file/d/1Tu7jkIP5a94Oh_LaAzrQgLKiveF11WwG/view?usp=drivesdk | مرفوعة على Drive |
+| `v1.6.0+7` (الحالية) | `ViewAll-v1.6.apk` | `7359f1b` | `91.2 MB` (`91,241,658` B) | `1EFnEqzElPbpVoGZmUOkLjxvDM9CLY30W` | https://drive.google.com/file/d/1EFnEqzElPbpVoGZmUOkLjxvDM9CLY30W/view?usp=drivesdk | مرفوعة على Drive (الأحدث) |
 
 > **ملاحظة:** ملفات `.apk` مستبعدة من مستودع GitHub عبر `.gitignore` بسبب حجمها الكبير؛ تُحفظ جميع نسخها في مجلد Google Drive أعلاه، بينما يُحفظ الكود والخطوط والأيقونات ووثيقة `HANDOFF.md` على GitHub.
 
@@ -78,11 +79,13 @@
 - **`com.viewall/intent`**: استقبال `ACTION_VIEW` و`ACTION_SEND` مع استنتاج امتداد MIME وحفظ `content://` داخل `cacheDir/incoming/`.
 - **`com.viewall/media`**: مشغّل فيديو/صوت أصلي بـ `MediaPlayer` + `TextureRegistry.SurfaceProducer`.
 - **`com.viewall/apk`**: فحص (`inspect`) وتثبيت (`install`) حزم APK عبر `FileProvider`.
-- **`com.viewall/files`** *(جديد v1.5)*: يعمل على خلفية `Executors.newFixedThreadPool(2)`:
-  - `getThumbnail`: توليد وتخزين مصغّرات حقيقية ومؤقتة (`cacheDir/thumbs/`) لـ `pdf` (`PdfRenderer` الصفحة الأولى مع كشف `LOCKED`), `video` (`MediaMetadataRetriever` لقطة من الفيديو), `audio` (غلاف الألبوم المضمّن), `apk` (أيقونة التطبيق).
+- **`com.viewall/files`**: يعمل على خلفية `Executors.newFixedThreadPool(2)`:
+  - `getThumbnail`: توليد وتخزين مصغّرات عالية الدقة (`cacheDir/thumbs/`) لـ `pdf` (`240px`), `video` (`240px`), `audio` (`256px`), `apk` (`160px`).
   - `openWith`: فتح أي ملف عبر تطبيق آخر باستخدام `FileProvider` و`Intent.createChooser`.
   - `mediaInfo`: مدة الفيديو/الصوت، الدقة، الفنان، الألبوم، معدل البت.
   - `storageInfo`: المساحة الكلية والمتاحة عبر `StatFs`.
+  - `listVolumes` *(جديد v1.6)*: اكتشاف كل وحدات التخزين المركّبة (الداخلية + بطاقات SD + فلاشات USB OTG) عبر `StorageManager.storageVolumes` + `getExternalFilesDirs(null)` + فحص `/storage` و`/mnt/media_rw`، مع نوع الوحدة وصلاحية الكتابة والمساحة.
+  - **مستقبل البث التلقائي (`onVolumesChanged` — جديد v1.6):** يستمع لـ `ACTION_MEDIA_MOUNTED/UNMOUNTED/REMOVED/EJECT/BAD_REMOVAL` و`UsbManager.ACTION_USB_DEVICE_ATTACHED/DETACHED` لإعادة فهرسة الملفات فور تركيب/فصل SD أو USB.
 
 ---
 
@@ -90,35 +93,33 @@
 
 ### خريطة الملفات
 - **`lib/core.dart`**:
-  - التصنيفات `FType`, `scanAll()`, `infoOf()`, `AppState`, `PdfSaveMode`, `autoSavePdf`, ترتيب الأدوات القابل للتخصيص.
-  - *(جديد v1.5)*: `scrollbarAlways` (الافتراضي `false` = مع الحركة)، `filesGridView` (`false` قائمة / `true` شبكة)، `showHiddenFiles` (`false`), دوال `typeLabelOf()` و`fmtDateShort()`، وودجت **`AppScrollbar`** (يملك `ScrollController` مستقلاً لكل شاشة لتجنّب تعارض `IndexedStack`).
-- **`lib/file_thumbs.dart`** *(جديد v1.5)*:
-  - `FolderThumbnail` + `FileThumbnail` (مع طابور تحميل محدود `maxConcurrent = 3` وكاش للذاكرة والقرص وتحديث تلقائي عند تغير الحجم/التاريخ):
-    - **صور:** معاينة الصورة الفعلية (`cacheWidth`) مع فك الصيغ النادرة (`tif/tiff/ico/tga`) في `compute()`.
-    - **PDF:** معاينة الصفحة الأولى الفعلية على بطاقة بيضاء مع شارة `PDF` (أو قفل إن كانت محمية).
-    - **فيديو:** لقطة فعلية من الفيديو + تدرّج داكن + زر تشغيل أبيض `▶`.
-    - **صوتيات:** غلاف الألبوم المضمّن أو بطاقة تدرّج أزرق/بنفسجي بأيقونة `♪` (مطابقة لأسلوب مدير الملفات الرسمي).
-    - **APK:** أيقونة التطبيق الحقيقية + شارة أندرويد خضراء صغيرة.
-    - **EPUB:** غلاف الكتاب الفعلي من الأرشيف أو غلاف كتاب كلاسيكي بعنوان الكتاب.
-    - **نصوص وكود (`TXT/JSON/CSV/XML/HTML/MD/DART/JS/CSS`):** قراءة أول الأسطر الفعلية للملف وعرضها مصغّرة داخل بطاقة ملوّنة حسب اللغة/النوع.
-    - **Office (`DOCX/XLSX/PPTX/RTF`):** بطاقات مصغّرة مرسومة (`W` أزرق، `X` أخضر بجدول، `P` برتقالي برسم بياني، `RTF` بنفسجي).
-    - **أرشيفات (`ZIP/RAR/7Z/TAR/GZ`):** بطاقة سحّاب (`Zipper`) ملوّنة بالصيغة.
-    - **ملفات أخرى:** بطاقة مستند تعرض الامتداد الفعلي.
-- **`lib/file_manager.dart`** *(جديد v1.5)*:
-  - الحافظة `fileClipboard` (`نسخ` / `نقل`)، والإشعار `fileManagerRev` للتحديث الفوري لكل التبويبات.
-  - `showFileOrFolderActionsSheet`: فتح، تعديل PDF، تحويل الصورة، فك الضغط هنا، فتح باستخدام تطبيق آخر، مشاركة (أو ضغط ومشاركة للمجلد)، مفضلة، نسخ، نقل (قص)، تكرار، إعادة تسمية، ضغط إلى `ZIP`، فتح موقع الملف، نسخ المسار، معلومات وتفاصيل الملف/المجلد، وحذف نهائي بتأكيد.
-  - `pasteClipboardInto`: معالجة تعارض الأسماء (`استبدال` / `الاحتفاظ بالاثنين` / `تخطي` + `تطبيق على الكل`)، ومنع لصق مجلد داخل نفسه.
-  - `showEntityInfoDialog`: معلومات كاملة ومعلومات غير متزامنة حسب النوع (إحصاء المجلد، أبعاد الصورة، صفحات وحماية PDF، بيانات الفيديو/الصوت، معلومات APK، وعدد عناصر الأرشيف).
-  - `createNewFolderDialog`, `createNewTextFileDialog`, `ClipboardPasteBar`.
-- **`lib/main.dart`**:
-  - `HomeTab`: عرض أيقونة التطبيق المخصصة في الشريط العلوي + `RefreshIndicator` + `AppScrollbar`.
-  - `FileTile`: تصميم رسمي (`FileThumbnail` `48×48` + الاسم عريض + نجمة المفضلة + التاريخ والحجم + قائمة `⋮` للعمليات الكاملة).
-  - `FilesTab`: تحوّل إلى `StatefulWidget` متكامل يدعم **التحديد المتعدد** بشريط إجراءات (`نسخ` / `نقل` / `ZIP` / `مشاركة` / `حذف`)، **شريط مسار تفاعلي (`Breadcrumbs`)**، **بطاقة المساحة واختصارات سريعة** (`Download`, `DCIM`, `Pictures`, `Documents`, `View All`)، **عرض قائمة / شبكة 3 أعمدة**، **مجلد جديد / ملف نصي جديد / إظهار المخفية / تحديث**، و**`ClipboardPasteBar`**.
-  - `SettingsTab`: قسم **`شريط التنقل الجانبي`** (`مع الحركة (يظهر عند التنقل من فوق لتحت والعكس)` افتراضياً / `دائم الظهور`).
+  - `StorageVol`, `storageVolumes`, `refreshVolumes()`, `volumeForPath()`, `isVolumeRoot()`, `friendlyVolumeTitle()`, `volumeIcon()`, و`scanAllVolumes()` لفهرسة جميع وحدات التخزين (الهاتف + SD + USB).
+  - أدوات التجاوب للتابلت: `isTablet()`, `isWideScreen()`, `adaptiveCols()`.
+  - `BarDock` (`top`/`bottom`/`right`/`left`) وإعدادات `AppState`: `fontScale`, `thumbSize`, `categoryByFolder`, `pdfBarDock`, `editBarDock`, `tapPdfFullscreen`, ومجموعات `hiddenEditTools` / `hiddenPdfMenuTools` / `hiddenPdfHubTools`.
+- **`lib/file_thumbs.dart`**: `FolderThumbnail`, `FileThumbnail` (حد `cacheWidth` مرفوع إلى `480` وفك الصيغ النادرة `256px`)، و**`CategoryFolderThumbnail`** *(جديد v1.6)* لعرض معاينة أول ملف + شارة العدد على كل مجلد داخل الأقسام.
+- **`lib/tool_thumbs.dart`**: إضافة مصغّرات `addImage`, `addPage`, `note`.
+- **`lib/file_manager.dart`**:
+  - إضافة **`تحديد متعدد`** في قائمة كل ملف/مجلد، و**`pickDestinationFolderDialog`** (متصفح مجلدات متعدد الوحدات الهاتف/SD/USB)، و**`copyOrMoveDirectToFolder`**، و**`showBatchInfoDialog`**، و**`showBatchActionsSheet`**، وودجت **`MultiSelectActionBar`** الموحّد.
+- **`lib/pdf_editor.dart`**:
+  - إضافة `AnnType.image`, `AnnType.note`, `EditTool.note`, `EditTool.addImg`, `EditTool.addPage`, `NoteStroke`, `PdfNoteData`, و`AnnImageCache` (محمّل مسبقاً داخل الحافظتين العادية والصامتة).
+  - **`showNoteEditorSheet`**: محرر ملاحظة متكامل (عنوان، لون البطاقة، عرض كبطاقة أو دبوس، نص، إضافة صور مع معاينة وحذف، ولوحة رسم بقلم بألوان وأحجام وتراجع ومسح).
+  - **`showAddImageSettingsDialog`**: معاينة حية وإعدادات الحجم، التدوير، الشفافية، الحواف الدائرية، الإطار، ومكان الإدراج.
+  - **`InlineEditBottomPanel`**: يدعم الوضع الأفقي والعمودي (`BarDock`), زر `مكان`, إخفاء/إظهار الأدوات داخل **`ترتيب وإظهار/إخفاء أدوات التعديل`**، وشريط سياق مخصّص للملاحظة والصورة.
+- **`lib/pdf_tools.dart`**:
+  - **`addPageToPdfDialog`**: إضافة صفحات (بيضاء / مسطّرة / مربعات / منقّطة / من صورة)، مقاس (`نفس الحالي` / `A4` / `Letter` / `A3` / `A5`)، اتجاه (`طولي` / `عرضي`)، لون الورقة، عدد `1..20`، ومكان الإدراج (`قبل`/`بعد`/`البداية`/`النهاية`).
+  - `PdfToolsScreen`: إضافة `add_img` و`add_page`، دعم `hiddenPdfHubTools` ومفاتيح إظهار/إخفاء داخل شاشة الترتيب، وشبكة متجاوبة للتابلت.
 - **`lib/viewers.dart`**:
-  - `PdfScreen`: إخفاء تلقائي لشريط التنقل الجانبي والأزرار العلوية/السفلية (`▲`/`▼` و`PdfViewerScrollThumb`) بعد 1.5 ثانية من التوقف عن الحركة، مع ظهور فوري عند التمرير من فوق لتحت أو العكس (واستمرار الظهور الدائم عند تفعيل خيار الإعدادات `scrollbarAlways`). تم الحفاظ على `Positioned` و`PdfViewerScrollThumb` كأبناء مباشرين للـ `Stack` لتفادي أخطاء التخطيط.
-- **`lib/other_viewers.dart`**: لف جميع العوارض القابلة للتمرير (`CodeViewerScreen`, `ArchiveViewerScreen`, `OfficeViewerScreen`, `EpubViewerScreen`) بـ **`AppScrollbar`** لاحترام إعداد شريط التنقل.
-- باقي الملفات (`lib/pdf_editor.dart`, `lib/pdf_tools.dart`, `lib/pdf_convert.dart`, `lib/image_convert.dart`, `lib/tool_thumbs.dart`, `lib/tts_helper.dart`) كما في `v1.4.0+5`.
+  - `PdfScreen`: وضع **ملء الشاشة بضغطة واحدة** (`onGeneralTap` + `SystemUiMode.immersiveSticky` مع استعادة `edgeToEdge` في `dispose()`)، تحريك الشريط الرئيسي وشريط التعديل للجهات الأربع (`Row(textDirection: TextDirection.ltr)` لضبط اليمين واليسار الفعليين في الواجهة العربية)، زر **`ترتيب وإخفاء`** في **`أدوات وخيارات PDF`** مع `add_img` و`add_page`، فتح الملاحظة بالضغط عليها، وشبكة مصغّرات متجاوبة للتابلت.
+- **`lib/pdf_convert.dart`**: شبكات `ImageGridPickerScreen` و`PdfToImagesScreen` متجاوبة عبر `adaptiveCols`.
+- **`lib/main.dart`**:
+  - `ViewAllApp`: تحجيم خط التطبيق حياً عبر `TextScaler.linear(AppState.fontScale.value)`.
+  - `Shell`: استماع `onVolumesChanged`، دعم `NavigationRail` على التابلت (`width >= 720`)، و`PopScope` لـ `isVolumeRoot` و`catFolderFilter`.
+  - `FileTile` مخصّص (بدون قيد `56px` الخاص بـ `ListTile`) يعرض الصور المصغّرة بالحجم الفعلي `thumbSize`.
+  - `SelectableFileList` موحّد (الأقسام، المفضلة، البحث، آخر الملفات) مع زر تحديد صريح وشريط `MultiSelectActionBar`.
+  - تجميع كل قسم ملفات حسب المجلدات (`catFolderFilter` + `AppState.categoryByFolder`) مع تحديد متعدد للمجلدات وخيار التبديل للعرض المسطّح.
+  - `FilesTab`: بطاقات لكل وحدات التخزين (الهاتف / SD / USB) مع شريط مساحة وزر `فحص SD/USB`.
+  - `SettingsTab`: التحكم بحجم الخط، حجم الصور المصغّرة، تجميع الأقسام، ملء الشاشة بضغطة على PDF، ومكان الأشرطة.
+- باقي الملفات (`lib/other_viewers.dart`, `lib/image_convert.dart`, `lib/tts_helper.dart`) كما في `v1.5.0+6`.
 
 ### مفاتيح `SharedPreferences`
 | المفتاح | النوع | المعنى |
@@ -126,13 +127,16 @@
 | `theme` / `lang` / `lock` | `int` / `String` / `bool` | المظهر / اللغة (`ar` افتراضي) / قفل البصمة/PIN |
 | `favs` / `recents` | `List<String>` | المفضلة / آخر 50 ملفاً |
 | `sort` / `asc` | `int` / `bool` | معيار واتجاه الفرز |
-| `scrollbarAlways` *(جديد v1.5)* | `bool` | `false` يظهر مع الحركة ويختفي تلقائياً (افتراضي) / `true` دائم الظهور |
-| `filesGridView` *(جديد v1.5)* | `bool` | عرض الملفات شبكة أم قائمة |
-| `showHiddenFiles` *(جديد v1.5)* | `bool` | إظهار/إخفاء الملفات التي تبدأ بنقطة |
-| `pdfSaveMode` | `int` | `0` اسألني في البداية، `1` نفس الملف دائماً، `2` نسخة جديدة دائماً |
-| `autoSavePdf` | `bool` | الحفظ التلقائي الصامت بعد كل تعديل في PDF (افتراضي `true`) |
+| `scrollbarAlways` | `bool` | `false` مع الحركة (افتراضي) / `true` دائم الظهور |
+| `filesGridView` / `showHiddenFiles` | `bool` | عرض قائمة/شبكة / إظهار الملفات المخفية |
+| `fontScale` *(جديد v1.6)* | `double` | معامل حجم خط التطبيق (`0.80..1.45`، الافتراضي `1.0`) |
+| `thumbSize` *(جديد v1.6)* | `double` | حجم الصورة المصغّرة بالبكسل (`44..104`، الافتراضي `62`) |
+| `categoryByFolder` *(جديد v1.6)* | `bool` | `true` تجميع الأقسام حسب المجلدات (افتراضي) / `false` مسطّح |
+| `pdfBarDock` / `editBarDock` *(جديد v1.6)* | `int` | موضع الشريطين (`0` فوق، `1` تحت، `2` يمين، `3` يسار) |
+| `tapPdfFullscreen` *(جديد v1.6)* | `bool` | إخفاء/إظهار أشرطة PDF بضغطة عادية (افتراضي `true`) |
+| `hiddenEditTools` / `hiddenPdfMenuTools` / `hiddenPdfHubTools` *(جديد v1.6)* | `List<String>` | الأدوات المخفية من كل لوحة |
+| `pdfSaveMode` / `autoSavePdf` / `confirmCommands` | `int` / `bool` | خيار حفظ PDF / الحفظ التلقائي / تأكيد الأوامر |
 | `editToolsOrder` / `pdfMenuOrder` / `pdfHubOrder` | `List<String>` | ترتيب الأدوات المخصص |
-| `confirmCommands` | `bool` | تأكيد قبل فتح الأدوات (افتراضي `false`) |
 | `pdfSaveFile:<path>` / `pg:<path>` / `bm:<path>` | `int` / `int` / `List<String>` | قواعد قديمة / آخر صفحة / العلامات المرجعية |
 
 ---
@@ -144,20 +148,27 @@
 - **`v1.2.0+3` (`ViewAll-v1.2.apk` — commit `522ac79`):** خط `Tajawal` Bold/ExtraBold، Undo/Redo، محرر PDF متكامل، منظم صفحات مع صفحة بيضاء وإدراج صور، TTS أصلي، علامة مائية، ترقيم صفحات، استخراج نص، محوّلات PDF↔صور بمصغّرات ومعاينة.
 - **`v1.3.0+4` (`ViewAll-v1.3.apk` — commit `a714f81`):** التعديل المباشر متعدد الصفحات، اختيار بداية التعديل، كشف `View-Only` مع زر `إنشاء نسخة`، `ToolThumb`، شريط تمرير جانبي، أزرار فعلية في الواجهة، وأداة تحويل صيغ الصور.
 - **`v1.4.0+5` (`ViewAll-v1.4.apk` — commit `6d5f61a`):** `Open With` / `Share` لكل أنواع الملفات، عوارض الفيديو/الصوت/Office/الكود/الأرشيف/EPUB/APK، 8 خطوط عربية/إنجليزية، صف دائم لـ `حجم الخط`، إعادة الضغط للرجوع للتصفح، إعادة ترتيب كل الأدوات، والحفظ التلقائي الصامت للـ PDF.
-- **`v1.5.0+6` (`ViewAll-v1.5.apk` — commit `0015923` — الحالية):**
-  - **شريط التنقل الجانبي مع الحركة** (إخفاء تلقائي بعد 1.5 ثانية من التوقف في `PdfScreen` وعبر `AppScrollbar` في باقي القوائم والعوارض) + **خيار في الإعدادات** (`مع الحركة` / `دائم الظهور`).
-  - **مدير ملفات رسمي كامل** (`lib/file_manager.dart` + `FilesTab` + `com.viewall/files`): حذف، نقل، نسخ، لصق مع حل التعارضات، تكرار، إعادة تسمية، فتح باستخدام تطبيق آخر، مشاركة مفردة ومتعددة، مفضلة، تحديد متعدد، ضغط إلى `ZIP` وفك الضغط هنا، إنشاء مجلد/ملف نصي، إظهار المخفية، شريط `Breadcrumbs`، بطاقة المساحة واختصارات المجلدات، عرض قائمة/شبكة، ومعلومات تفصيلية حسب نوع الملف.
-  - **صور مصغّرة حقيقية ومخصصة لكل ملف** (`lib/file_thumbs.dart`): معاينات الصور الفعلية، الصفحة الأولى من كل PDF، لقطة من الفيديو، غلاف الألبوم أو بطاقة الصوتيات، أيقونة APK الفعلية، غلاف EPUB، أول الأسطر الفعلية لملفات النص والكود، بطاقات Office المرسومة (`W`/`X`/`P`/`RTF`)، وأرشيفات `ZIP/RAR/7Z/TAR/GZ`.
-  - **أيقونة تطبيق جديدة ومميزة لـ View All** (Adaptive Icon + Round + Legacy + داخل الشاشة الرئيسية) بتصميم 4 بطاقات ملفات ملونة خلف حرف `V` أبيض وعدسة عرض زجاجية زرقاء/سماوية.
+- **`v1.5.0+6` (`ViewAll-v1.5.apk` — commit `0015923`):** شريط التنقل الجانبي التلقائي مع خيار الإعدادات، مدير ملفات رسمي كامل، صور مصغّرة حقيقية لكل نوع ملف، وأيقونة تطبيق مخصصة.
+- **`v1.6.0+7` (`ViewAll-v1.6.apk` — commit `7359f1b` — الحالية):**
+  - دعم **بطاقات SD وفلاشات USB OTG** بالكامل مع اكتشاف تلقائي عند التركيب/الفصل وفهرسة شاملة وبطاقات مساحة وتنقل سريع بين وحدات التخزين.
+  - **التحديد المتعدد الصريح** وإجراءات الدُفعات الكاملة في كل الأقسام (المتصفح، الأقسام، داخل المجلدات، المفضلة، البحث، آخر الملفات) بما يشمل النقل/النسخ المباشر عبر متصفح مجلدات متعدد الوحدات.
+  - **تصميم متجاوب للتابلت** (`NavigationRail` وشبكات بأعمدة ديناميكية).
+  - **تحجيم خط التطبيق** (`80%..145%`) مع معاينة وزر استعادة للحجم الأصلي، و**تكبير/تحجيم الصور المصغّرة للملفات** (`44..104 px`، الافتراضي `62 px`) بدقة عالية.
+  - **تجميع كل قسم ملفات حسب المجلدات افتراضياً** مع `CategoryFolderThumbnail` وتحديد المجلدات وخيار العودة للعرض المسطّح من الإعدادات أو شريط القسم.
+  - **تحريك شريط التحكم الرئيسي وشريط أدوات التعديل في PDF** بين **الأعلى / الأسفل / اليمين / اليسار**.
+  - **أداة الملاحظة الغنية (`ملاحظة`)** في PDF (نص + إضافة صور + رسم بالقلم + وضع البطاقة أو أيقونة الدبوس) مع دمجها في الحفظ التلقائي واليدوي.
+  - **أداتا `إضافة صورة` و`إضافة صفحة`** بمختلف إعداداتهما داخل شريط التعديل وقائمة `أدوات وخيارات PDF` وأدوات PDF الشاملة.
+  - **إظهار/إخفاء الأدوات** مدمجاً مع الترتيب ومحفوظاً في جميع قوائم PDF (مع إصلاح فهرس السحب عند الإخفاء).
+  - **خيار في الإعدادات لوضع ملء الشاشة بضغطة واحدة على PDF** لإخفاء/إظهار جميع الأشرطة والخيارات.
 
 ---
 
 ## 5. النقطة الحالية والقيود التقنية المعروفة (اللي وقفنا عنده)
 
 ### نقطة التوقف الحالية
-- تم رفع الكود (`0015923`) على GitHub (`main`)، ورفع `ViewAll-v1.5.apk` (`90.2 MB`) إلى Google Drive، وتحديث `HANDOFF.md`.
-- **حالة التحقق:** `flutter analyze` نجح بـ **0 أخطاء و0 تحذيرات** (17 ملاحظة `info` فقط لـ deprecations معروفة في Flutter 3.50 لـ `material.dart` و`onReorder`)، و`flutter build apk --release` نجح (`90.2 MB`). **لم يُختبر التطبيق بعد على هاتف أندرويد فعلي أو محاكي.**
-- **الخطوة التالية المباشرة:** تجربة `ViewAll-v1.5.apk` على هاتف أندرويد (شكل الأيقونة الجديدة على الشاشة الرئيسية، الصور المصغّرة الفعلية للـ PDF والصور والفيديو وAPK والكود، اختفاء/ظهور شريط التنقل الجانبي مع التمرير وخيار الإعدادات، وجميع عمليات مدير الملفات: نسخ/نقل/لصق/حذف/إعادة تسمية/فتح باستخدام/معلومات/ZIP)، ثم تحديد أولويات التحسينات القادمة.
+- تم رفع الكود (`7359f1b`) على GitHub (`main`)، ورفع `ViewAll-v1.6.apk` (`91.2 MB` / `91,241,658` B) إلى Google Drive، وتحديث `HANDOFF.md` و`README.md`.
+- **حالة التحقق:** `flutter analyze` نجح بـ **0 أخطاء و0 تحذيرات** (17 ملاحظة `info` فقط لـ deprecations معروفة في Flutter 3.50 لـ `material.dart` و`onReorder`)، و`flutter build apk --release` نجح (`91.2 MB`). **لم يُختبر التطبيق بعد على هاتف/تابلت أندرويد فعلي أو محاكي.**
+- **الخطوة التالية المباشرة:** تجربة `ViewAll-v1.6.apk` عملياً على جهاز أندرويد (اكتشاف SD/USB عند التوصيل، التحديد المتعدد في كل الأقسام، التابلت، حجم الخط والصور المصغّرة، تجميع الأقسام بالمجلدات، تحريك الأشرطة يمين/يسار/أعلى/أسفل، أداة الملاحظة بالصور والقلم، إضافة صورة وصفحة، إخفاء/إظهار الأدوات، ووضع ملء الشاشة بضغطة على PDF).
 
 ### القيود التقنية المعروفة
 1. **تحويل الصفحات المعدّلة إلى صور (Rasterization):** في التعديل المباشر تتحوّل الصفحات *المعدّلة فقط* عند الحفظ إلى JPEG عالي الدقة.
