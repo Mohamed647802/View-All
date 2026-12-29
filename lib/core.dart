@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui' show PointerDeviceKind;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -265,6 +266,36 @@ String fmtSize(int b) {
 
 enum PdfSaveMode { ask, same, copy }
 enum BarDock { top, bottom, right, left }
+enum StylusMode { navigate, selectText, write, highlight, eraser, laser, note }
+
+/// Enables smooth S Pen / stylus / mouse dragging across every scrollable widget in the app.
+class AppScrollBehavior extends MaterialScrollBehavior {
+  const AppScrollBehavior();
+
+  @override
+  Set<PointerDeviceKind> get dragDevices => const {
+        PointerDeviceKind.touch,
+        PointerDeviceKind.stylus,
+        PointerDeviceKind.invertedStylus,
+        PointerDeviceKind.mouse,
+        PointerDeviceKind.trackpad,
+      };
+}
+
+const kDefaultFolderColor = Color(0xFFF59E0B);
+
+const kFolderColorPresets = <(Color, String, String)>[
+  (Color(0xFFF59E0B), 'كهرماني ذهبي', 'Classic Amber'),
+  (Color(0xFF1E88E5), 'أزرق ملكي', 'Royal Blue'),
+  (Color(0xFF00ACC1), 'سماوي', 'Sky Cyan'),
+  (Color(0xFF2E7D32), 'أخضر زمردي', 'Emerald Green'),
+  (Color(0xFF00897B), 'تركواز داكن', 'Deep Teal'),
+  (Color(0xFF7B1FA2), 'بنفسجي', 'Vivid Purple'),
+  (Color(0xFF3949AB), 'نيلي', 'Indigo'),
+  (Color(0xFFD81B60), 'وردي', 'Rose Pink'),
+  (Color(0xFFD32F2F), 'أحمر قرمزي', 'Crimson Red'),
+  (Color(0xFF546E7A), 'رمادي أزرق', 'Slate Grey'),
+];
 
 /// App-wide persisted state.
 class AppState {
@@ -287,6 +318,12 @@ class AppState {
   static final thumbSize = ValueNotifier<double>(62.0);
   static final hideThumbYellowBorder = ValueNotifier<bool>(true);
   static final cleanFolderIcon = ValueNotifier<bool>(false);
+  static final folderColor = ValueNotifier<Color>(kDefaultFolderColor);
+  static final defaultStylusMode = ValueNotifier<StylusMode>(StylusMode.navigate);
+  static final stylusPalmRejection = ValueNotifier<bool>(true);
+  static final stylusPressure = ValueNotifier<bool>(true);
+  static final stylusSideButtonEraser = ValueNotifier<bool>(true);
+  static final stylusHoverCursor = ValueNotifier<bool>(true);
   static final categoryByFolder = ValueNotifier<bool>(true);
   static final pdfBarDock = ValueNotifier<BarDock>(BarDock.top);
   static final editBarDock = ValueNotifier<BarDock>(BarDock.bottom);
@@ -296,7 +333,7 @@ class AppState {
     'whiteout', 'eraser', 'shape', 'sign', 'stamp',
   ];
   static const defaultPdfMenuOrder = <String>[
-    'annotate', 'add_img', 'add_page', 'organize', 'extract', 'watermark',
+    'annotate', 'spen', 'add_img', 'add_page', 'organize', 'extract', 'watermark',
     'numbers', 'split', 'compress', 'images', 'unlock', 'panel', 'night',
     'goto', 'bookmark', 'tts', 'fav', 'share', 'tools',
   ];
@@ -349,6 +386,14 @@ class AppState {
     thumbSize.value = (prefs.getDouble('thumbSize') ?? 62.0).clamp(44.0, 104.0);
     hideThumbYellowBorder.value = prefs.getBool('hideThumbYellowBorder') ?? true;
     cleanFolderIcon.value = prefs.getBool('cleanFolderIcon') ?? false;
+    final fc = prefs.getInt('folderColor');
+    folderColor.value = fc != null ? Color(fc) : kDefaultFolderColor;
+    final smIdx = prefs.getInt('defaultStylusMode') ?? StylusMode.navigate.index;
+    defaultStylusMode.value = StylusMode.values[smIdx.clamp(0, StylusMode.values.length - 1)];
+    stylusPalmRejection.value = prefs.getBool('stylusPalmRejection') ?? true;
+    stylusPressure.value = prefs.getBool('stylusPressure') ?? true;
+    stylusSideButtonEraser.value = prefs.getBool('stylusSideButtonEraser') ?? true;
+    stylusHoverCursor.value = prefs.getBool('stylusHoverCursor') ?? true;
     categoryByFolder.value = prefs.getBool('categoryByFolder') ?? true;
     final pDockIdx = prefs.getInt('pdfBarDock') ?? BarDock.top.index;
     pdfBarDock.value = BarDock.values[pDockIdx.clamp(0, BarDock.values.length - 1)];
@@ -439,6 +484,39 @@ class AppState {
   static void setCleanFolderIcon(bool v) {
     cleanFolderIcon.value = v;
     prefs.setBool('cleanFolderIcon', v);
+  }
+
+  static void setFolderColor(Color c) {
+    folderColor.value = c;
+    prefs.setInt('folderColor', c.toARGB32());
+    if (cleanFolderIcon.value) setCleanFolderIcon(false);
+  }
+
+  static void resetFolderColor() => setFolderColor(kDefaultFolderColor);
+
+  static void setDefaultStylusMode(StylusMode m) {
+    defaultStylusMode.value = m;
+    prefs.setInt('defaultStylusMode', m.index);
+  }
+
+  static void setStylusPalmRejection(bool v) {
+    stylusPalmRejection.value = v;
+    prefs.setBool('stylusPalmRejection', v);
+  }
+
+  static void setStylusPressure(bool v) {
+    stylusPressure.value = v;
+    prefs.setBool('stylusPressure', v);
+  }
+
+  static void setStylusSideButtonEraser(bool v) {
+    stylusSideButtonEraser.value = v;
+    prefs.setBool('stylusSideButtonEraser', v);
+  }
+
+  static void setStylusHoverCursor(bool v) {
+    stylusHoverCursor.value = v;
+    prefs.setBool('stylusHoverCursor', v);
   }
 
   static void setCategoryByFolder(bool v) {

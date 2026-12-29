@@ -11,6 +11,7 @@ import 'package:pdfrx/pdfrx.dart';
 import 'core.dart';
 import 'pdf_convert.dart';
 import 'pdf_editor.dart';
+import 'safe_save.dart';
 import 'tool_thumbs.dart';
 import 'viewers.dart';
 
@@ -233,39 +234,49 @@ Future<String?> promptViewOnlyCreateCopy(BuildContext c, String path, {PdfDocume
   if (create != true || !c.mounted) return null;
 
   final base = p.basenameWithoutExtension(path);
-  final created = await busy<String>(c, (st) async {
+  final created = await busy<SafeSaveResult>(c, (st) async {
     st(tr('جاري إنشاء نسخة محلية قابلة للتعديل...', 'Creating local editable copy...'));
-    Uint8List? bytes;
+    final dst = await uniquePath(await outDirPath(), '${base}_copy.pdf');
+    final target = PdfSaveTarget(path: dst, overwrite: false);
     if (doc != null) {
       try {
-        bytes = await doc.encodePdf(removeSecurity: true);
+        return await streamSavePdfDocument(
+          doc: await PdfDocument.openFile(path),
+          target: target,
+          removeSecurity: true,
+          onProgress: (b) => st('${tr('جاري إنشاء النسخة...', 'Creating copy...')} ${fmtSize(b)}'),
+        );
       } catch (_) {}
-    }
-    if (bytes == null) {
+    } else {
       try {
         final opened = await PdfDocument.openFile(path);
-        try {
-          bytes = await opened.encodePdf(removeSecurity: true);
-        } finally {
-          opened.dispose();
-        }
+        return await streamSavePdfDocument(
+          doc: opened,
+          target: target,
+          removeSecurity: true,
+          onProgress: (b) => st('${tr('جاري إنشاء النسخة...', 'Creating copy...')} ${fmtSize(b)}'),
+        );
       } catch (_) {}
     }
-    bytes ??= await File(path).readAsBytes();
-    final saved = await saveBytes(bytes, '${base}_copy.pdf');
-    AppState.bumpFileRev(saved);
-    return saved;
+    await streamCopyFile(
+      path,
+      dst,
+      onProgress: (copied, total) => st('${tr('جاري النسخ...', 'Copying...')} ${fmtSize(copied)} / ${fmtSize(total)}'),
+    );
+    AppState.bumpFileRev(dst);
+    loadIndex(silent: true);
+    return SafeSaveResult(path: dst);
   });
 
   if (created != null && c.mounted) {
     notifyCmd(
       c,
-      tr('تم إنشاء نسخة محلية قابلة للتعديل: ${p.basename(created)}',
-          'Created editable local copy: ${p.basename(created)}'),
+      tr('تم إنشاء نسخة محلية قابلة للتعديل: ${p.basename(created.path)}',
+          'Created editable local copy: ${p.basename(created.path)}'),
       icon: Icons.check_circle,
     );
   }
-  return created;
+  return created?.path;
 }
 
 Widget _editModeCard({
@@ -401,64 +412,32 @@ Future<PdfSaveTarget?> preparePdfEditSession(
   return PdfSaveTarget(path: copyPath, overwrite: false);
 }
 
-Future<String> writePdfToTarget(Uint8List bytes, PdfSaveTarget target, {bool bumpRev = true}) async {
-  if (!target.overwrite) {
-    final f = File(target.path);
-    await f.writeAsBytes(bytes, flush: true);
-    if (bumpRev) {
-      AppState.bumpFileRev(target.path);
-      loadIndex();
-    }
-    return target.path;
-  }
-
-  final tmpPath = '${target.path}.tmp_${DateTime.now().microsecondsSinceEpoch}';
-  try {
-    final tmp = File(tmpPath);
-    await tmp.writeAsBytes(bytes, flush: true);
-    await tmp.rename(target.path);
-    if (bumpRev) {
-      AppState.bumpFileRev(target.path);
-      loadIndex();
-    }
-    return target.path;
-  } catch (_) {
-    try {
-      final tmp = File(tmpPath);
-      if (await tmp.exists()) await tmp.delete();
-    } catch (_) {}
-    try {
-      await File(target.path).writeAsBytes(bytes, flush: true);
-      if (bumpRev) {
-        AppState.bumpFileRev(target.path);
-        loadIndex();
-      }
-      return target.path;
-    } catch (_) {
-      final fallback = await saveBytes(bytes, p.basename(target.path));
-      if (bumpRev) AppState.bumpFileRev(fallback);
-      return fallback;
-    }
-  }
-}
-
 // ───────────────────────── PDF Operations ─────────────────────────
 
 Future<String> mergePdfs(BuildContext c, List<String> paths, void Function(String) st) async {
   final docs = <PdfDocument>[];
   try {
+    var estBytes = 0;
     for (final x in paths) {
       st(p.basename(x));
+      try {
+        estBytes += await File(x).length();
+      } catch (_) {}
+      if (!c.mounted) throw 'cancelled';
       final d = await openDoc(c, x);
       if (d == null) throw 'cannot open ${p.basename(x)}';
       docs.add(d);
     }
     final out = await PdfDocument.createNew(sourceName: 'merged_${DateTime.now().microsecondsSinceEpoch}.pdf');
     out.pages = [for (final d in docs) ...d.pages];
-    st('...');
-    final b = await out.encodePdf();
-    out.dispose();
-    return await saveBytes(b, 'merged.pdf');
+    final target = await uniquePath(await outDirPath(), 'merged.pdf');
+    final saved = await streamSavePdfDocument(
+      doc: out,
+      target: PdfSaveTarget(path: target, overwrite: false),
+      estimatedBytes: estBytes,
+      onProgress: (b) => st('${tr('جاري الحفظ...', 'Saving...')} ${fmtSize(b)}'),
+    );
+    return saved.path;
   } finally {
     for (final d in docs) {
       d.dispose();
@@ -483,14 +462,20 @@ Future<List<String>> splitPdf(
     if (nums.isEmpty) throw tr('لا توجد صفحات صالحة', 'No valid pages');
     final groups = each ? [for (final n in nums) [n]] : [nums];
     final res = <String>[];
+    final outDir = await outDirPath();
     for (final g in groups) {
       st('${res.length + 1}/${groups.length}');
       final out = await PdfDocument.createNew(sourceName: 'split_${DateTime.now().microsecondsSinceEpoch}.pdf');
       out.pages = [for (final n in g) d.pages[n - 1]];
-      final b = await out.encodePdf();
-      out.dispose();
-      res.add(await saveBytes(b, each ? '${base}_p${g.first}.pdf' : '${base}_extract.pdf'));
+      final dst = await uniquePath(outDir, each ? '${base}_p${g.first}.pdf' : '${base}_extract.pdf');
+      final saved = await streamSavePdfDocument(
+        doc: out,
+        target: PdfSaveTarget(path: dst, overwrite: false),
+        bumpRev: false,
+      );
+      res.add(saved.path);
     }
+    loadIndex(silent: true);
     return res;
   } finally {
     d.dispose();
@@ -500,28 +485,35 @@ Future<List<String>> splitPdf(
 Future<String?> unlockPdf(BuildContext c, String path) async {
   final dest = await preparePdfEditSession(c, path, 'unlocked');
   if (dest == null || !c.mounted) return null;
-  return busy<String>(c, (st) async {
+  SafeSaveResult? saved;
+  saved = await busy<SafeSaveResult>(c, (st) async {
     final d = await openDoc(c, path);
     if (d == null) throw 'cannot open';
-    try {
-      final b = await d.encodePdf(removeSecurity: true);
-      return await writePdfToTarget(b, dest);
-    } finally {
-      d.dispose();
-    }
+    final est = await File(path).length().catchError((_) => 0);
+    return streamSavePdfDocument(
+      doc: d,
+      target: dest,
+      removeSecurity: true,
+      estimatedBytes: est,
+      onProgress: (b) => st('${tr('جاري الحفظ...', 'Saving...')} ${fmtSize(b)}'),
+    );
   });
+  if (saved != null && c.mounted) notifySaveResult(c, saved);
+  return saved?.path;
 }
 
 Future<String?> compressPdf(BuildContext c, String path, int preset, PdfSaveTarget dest) async {
   final scale = [1.0, 1.5, 2.0][preset], q = [45, 65, 80][preset];
-  return busy<String>(c, (st) async {
-    final d = await openDoc(c, path);
+  final saved = await busy<SafeSaveResult>(c, (st) async {
+    PdfDocument? d = await openDoc(c, path);
     if (d == null) throw 'cannot open';
     final parts = <PdfDocument>[];
     try {
       for (final pg in d.pages) {
         st('${pg.pageNumber}/${d.pages.length}');
-        final im = await renderPage(pg, scale);
+        final maxSide = math.max(pg.width, pg.height);
+        final safeScale = math.min(scale, 2000.0 / math.max(1.0, maxSide));
+        final im = await renderPage(pg, safeScale);
         if (im == null) throw 'render failed';
         final jpg = await compute(_encJpg, [im.pixels, im.width, im.height, q, img.ChannelOrder.bgra]);
         im.dispose();
@@ -529,16 +521,28 @@ Future<String?> compressPdf(BuildContext c, String path, int preset, PdfSaveTarg
       }
       final out = await PdfDocument.createNew(sourceName: 'compressed_${DateTime.now().microsecondsSinceEpoch}.pdf');
       out.pages = [for (final x in parts) x.pages.first];
-      final b = await out.encodePdf();
-      out.dispose();
-      return await writePdfToTarget(b, dest);
+      return await streamSavePdfDocument(
+        doc: out,
+        target: dest,
+        onProgress: (b) => st('${tr('جاري الحفظ...', 'Saving...')} ${fmtSize(b)}'),
+        beforeSwap: () async {
+          for (final x in parts) {
+            x.dispose();
+          }
+          parts.clear();
+          d?.dispose();
+          d = null;
+        },
+      );
     } finally {
       for (final x in parts) {
         x.dispose();
       }
-      d.dispose();
+      d?.dispose();
     }
   });
+  if (saved != null && c.mounted) notifySaveResult(c, saved);
+  return saved?.path;
 }
 
 Future<String?> _applyOverlayPerPage(
@@ -547,8 +551,8 @@ Future<String?> _applyOverlayPerPage(
   PdfSaveTarget dest,
   void Function(Canvas cv, Size s, int pageNum, int total) drawOverlay,
 ) async {
-  return busy<String>(c, (st) async {
-    final d = await openDoc(c, path);
+  final saved = await busy<SafeSaveResult>(c, (st) async {
+    PdfDocument? d = await openDoc(c, path);
     if (d == null) throw 'cannot open';
     final parts = <PdfDocument>[];
     try {
@@ -556,7 +560,7 @@ Future<String?> _applyOverlayPerPage(
       for (var i = 0; i < total; i++) {
         st('${i + 1}/$total');
         final pg = d.pages[i];
-        final sc = math.min(2.2, 1800 / pg.width);
+        final sc = math.min(2.2, 1800 / math.max(pg.width, pg.height));
         final im = (await renderPage(pg, sc))!;
         final base = await im.createImage();
         final w = im.width, h = im.height;
@@ -574,16 +578,28 @@ Future<String?> _applyOverlayPerPage(
       }
       final out = await PdfDocument.createNew(sourceName: 'ov_out_${DateTime.now().microsecondsSinceEpoch}.pdf');
       out.pages = [for (final x in parts) x.pages.first];
-      final b = await out.encodePdf();
-      out.dispose();
-      return await writePdfToTarget(b, dest);
+      return await streamSavePdfDocument(
+        doc: out,
+        target: dest,
+        onProgress: (b) => st('${tr('جاري الحفظ...', 'Saving...')} ${fmtSize(b)}'),
+        beforeSwap: () async {
+          for (final x in parts) {
+            x.dispose();
+          }
+          parts.clear();
+          d?.dispose();
+          d = null;
+        },
+      );
     } finally {
       for (final x in parts) {
         x.dispose();
       }
-      d.dispose();
+      d?.dispose();
     }
   });
+  if (saved != null && c.mounted) notifySaveResult(c, saved);
+  return saved?.path;
 }
 
 Future<String?> watermarkPdfDialog(BuildContext c, String path, {PdfDocument? doc, bool forcedViewOnly = false}) async {
@@ -1203,7 +1219,7 @@ Future<(String, int)?> addPageToPdfDialog(
   if (dest == null || !c.mounted) return null;
 
   final srcPath = dest.overwrite && File(dest.path).existsSync() ? dest.path : path;
-  final result = await busy<(String, int)>(c, (st) async {
+  final result = await busy<(SafeSaveResult, int)>(c, (st) async {
     st(tr('جاري إضافة الصفحات...', 'Adding pages...'));
     final d = await openDoc(c, srcPath);
     if (d == null) throw 'cannot open';
@@ -1296,21 +1312,32 @@ Future<(String, int)?> addPageToPdfDialog(
       mergedPages.insertAll(insertIdx, extras.map((x) => x.pages.first));
       final out = await PdfDocument.createNew(sourceName: 'addpg_out_${DateTime.now().microsecondsSinceEpoch}.pdf');
       out.pages = mergedPages;
-      final bytes = await out.encodePdf();
-      out.dispose();
-      final saved = await writePdfToTarget(bytes, dest);
+      final saved = await streamSavePdfDocument(
+        doc: out,
+        target: dest,
+        onProgress: (b) => st('${tr('جاري الحفظ...', 'Saving...')} ${fmtSize(b)}'),
+        beforeSwap: () async {
+          for (final x in extras) {
+            x.dispose();
+          }
+          extras.clear();
+          d.dispose();
+        },
+      );
       return (saved, insertIdx + 1);
     } finally {
       for (final x in extras) {
         x.dispose();
       }
-      d.dispose();
+      try {
+        d.dispose();
+      } catch (_) {}
     }
   });
   if (result != null && c.mounted) {
-    notifyCmd(c, tr('تمت إضافة الصفحة بنجاح', 'Page(s) added'), icon: Icons.note_add);
+    notifySaveResult(c, result.$1, okMessage: tr('تمت إضافة الصفحة بنجاح', 'Page(s) added'));
   }
-  return result;
+  return result == null ? null : (result.$1.path, result.$2);
 }
 
 (Uint8List, double, double)? _encodePickedImgForPage(Uint8List raw) {

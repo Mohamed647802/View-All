@@ -3,7 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -59,6 +59,7 @@ Future<String?> _decodeExoticImageToCache(Map<String, String> args) async {
     final outPath = args['out']!;
     final outFile = File(outPath);
     if (await outFile.exists() && await outFile.length() > 0) return outPath;
+    if (await File(src).length() > 50 * 1024 * 1024) return null;
     final bytes = await File(src).readAsBytes();
     final decoded = img.decodeImage(bytes);
     if (decoded == null) return null;
@@ -75,13 +76,14 @@ Future<String?> _decodeExoticImageToCache(Map<String, String> args) async {
 }
 
 Future<String?> _extractEpubCoverToCache(Map<String, String> args) async {
+  InputFileStream? inp;
   try {
     final src = args['src']!;
     final outPath = args['out']!;
     final outFile = File(outPath);
     if (await outFile.exists() && await outFile.length() > 0) return outPath;
-    final bytes = await File(src).readAsBytes();
-    final arc = ZipDecoder().decodeBytes(bytes);
+    inp = InputFileStream(src);
+    final arc = ZipDecoder().decodeStream(inp);
 
     ArchiveFile? coverEntry;
     final container = arc.findFile('META-INF/container.xml');
@@ -123,17 +125,102 @@ Future<String?> _extractEpubCoverToCache(Map<String, String> args) async {
     }).firstOrNull;
 
     if (coverEntry == null) return null;
-    final raw = coverEntry.content;
-    if (raw.isEmpty) return null;
     await outFile.parent.create(recursive: true);
-    await outFile.writeAsBytes(raw, flush: true);
+    final out = OutputFileStream(outPath);
+    try {
+      coverEntry.writeContent(out);
+    } finally {
+      await out.close();
+    }
+    if (await outFile.length() == 0) {
+      await outFile.delete().catchError((_) => outFile);
+      return null;
+    }
     return outPath;
   } catch (_) {
     return null;
+  } finally {
+    await inp?.close();
   }
 }
 
-/// Official Files App-style rounded folder thumbnail.
+class _FolderGraphicPainter extends CustomPainter {
+  final Color base;
+  _FolderGraphicPainter(this.base);
+
+  @override
+  void paint(Canvas c, Size s) {
+    final w = s.width, h = s.height;
+    final backColor = Color.lerp(base, Colors.black, 0.14)!;
+    final topColor = Color.lerp(base, Colors.white, 0.22)!;
+    final botColor = Color.lerp(base, Colors.black, 0.16)!;
+    final rim = w * 0.09;
+
+    // Soft drop shadow
+    final shadowRr = RRect.fromRectAndRadius(
+      Rect.fromLTWH(w * 0.07, h * 0.28, w * 0.86, h * 0.63),
+      Radius.circular(rim),
+    );
+    c.drawRRect(
+      shadowRr,
+      Paint()
+        ..color = Colors.black.withValues(alpha: 0.22)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.5),
+    );
+
+    // Back plate + folder tab
+    final backPath = Path()
+      ..moveTo(w * 0.06, h * 0.24)
+      ..quadraticBezierTo(w * 0.06, h * 0.14, w * 0.16, h * 0.14)
+      ..lineTo(w * 0.36, h * 0.14)
+      ..quadraticBezierTo(w * 0.42, h * 0.14, w * 0.46, h * 0.20)
+      ..lineTo(w * 0.51, h * 0.25)
+      ..lineTo(w * 0.84, h * 0.25)
+      ..quadraticBezierTo(w * 0.94, h * 0.25, w * 0.94, h * 0.35)
+      ..lineTo(w * 0.94, h * 0.78)
+      ..quadraticBezierTo(w * 0.94, h * 0.88, w * 0.84, h * 0.88)
+      ..lineTo(w * 0.16, h * 0.88)
+      ..quadraticBezierTo(w * 0.06, h * 0.88, w * 0.06, h * 0.78)
+      ..close();
+    c.drawPath(backPath, Paint()..color = backColor);
+
+    // Subtle crisp paper sheet peeking inside the folder mouth
+    final paper = RRect.fromRectAndRadius(
+      Rect.fromLTWH(w * 0.13, h * 0.28, w * 0.74, h * 0.22),
+      Radius.circular(w * 0.045),
+    );
+    c.drawRRect(paper, Paint()..color = Colors.white.withValues(alpha: 0.88));
+
+    // Glossy 2-tone front pocket
+    final frontRect = Rect.fromLTWH(w * 0.06, h * 0.34, w * 0.88, h * 0.54);
+    final frontRr = RRect.fromRectAndRadius(frontRect, Radius.circular(rim));
+    c.drawRRect(
+      frontRr,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [topColor, base, botColor],
+          stops: const [0.0, 0.45, 1.0],
+        ).createShader(frontRect),
+    );
+
+    // Delicate top highlight sheen line
+    c.drawLine(
+      Offset(w * 0.14, h * 0.365),
+      Offset(w * 0.86, h * 0.365),
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.40)
+        ..strokeWidth = (h * 0.025).clamp(1.0, 2.2)
+        ..strokeCap = StrokeCap.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _FolderGraphicPainter old) => old.base != base;
+}
+
+/// Customizable folder thumbnail artwork driven by `AppState.folderColor`.
 class FolderThumbnail extends StatelessWidget {
   final double size;
   final double radius;
@@ -141,43 +228,37 @@ class FolderThumbnail extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<bool>(
-      valueListenable: AppState.cleanFolderIcon,
-      builder: (context, clean, _) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([AppState.folderColor, AppState.cleanFolderIcon]),
+      builder: (context, _) {
+        final col = AppState.folderColor.value;
+        final clean = AppState.cleanFolderIcon.value;
         if (clean) {
-          final cs = Theme.of(context).colorScheme;
           return Container(
             width: size,
             height: size,
             decoration: BoxDecoration(
-              color: cs.primaryContainer.withValues(alpha: 0.75),
+              color: col.withValues(alpha: 0.15),
               borderRadius: BorderRadius.circular(radius),
             ),
-            child: Icon(Icons.folder_rounded, color: cs.primary, size: size * 0.64),
+            child: Icon(Icons.folder_rounded, color: col, size: size * 0.68),
           );
         }
-        return Container(
+        return SizedBox(
           width: size,
           height: size,
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [Color(0xFFFFCA28), Color(0xFFF57C00)],
-            ),
-            borderRadius: BorderRadius.circular(radius),
-            boxShadow: [
-              BoxShadow(color: const Color(0xFFF57C00).withValues(alpha: 0.28), blurRadius: 4, offset: const Offset(0, 2)),
-            ],
+          child: CustomPaint(
+            painter: _FolderGraphicPainter(col),
+            size: Size(size, size),
           ),
-          child: Icon(Icons.folder_rounded, color: Colors.white, size: size * 0.62),
         );
       },
     );
   }
 }
 
-/// Folder thumbnail showing a miniature preview of the lead file + matching count badge.
+/// Category folder thumbnail: ALWAYS shows an actual colored Folder picture
+/// (NEVER a PDF/file page preview), with a small category icon badge and file count pill.
 class CategoryFolderThumbnail extends StatelessWidget {
   final FInfo leadFile;
   final int count;
@@ -194,80 +275,55 @@ class CategoryFolderThumbnail extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final accent = colorOf(leadFile.type);
-    return ValueListenableBuilder<bool>(
-      valueListenable: AppState.hideThumbYellowBorder,
-      builder: (_, hideYellow, _) => SizedBox(
-        width: size,
-        height: size,
-        child: Stack(clipBehavior: Clip.none, children: [
-          if (hideYellow)
-            FileThumbnail(
-              leadFile,
-              size: size,
-              radius: radius,
-            )
-          else
-            Container(
-              width: size,
-              height: size,
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [Color(0xFFFFCA28), Color(0xFFF57C00)],
-                ),
-                borderRadius: BorderRadius.circular(radius),
-                boxShadow: [
-                  BoxShadow(
-                    color: const Color(0xFFF57C00).withValues(alpha: 0.28),
-                    blurRadius: 4,
-                    offset: const Offset(0, 2),
-                  ),
-                ],
-              ),
-              child: Center(
-                child: Container(
-                  width: size * 0.72,
-                  height: size * 0.72,
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular((radius * 0.7).clamp(4.0, 12.0)),
-                    boxShadow: [
-                      BoxShadow(color: Colors.black.withValues(alpha: 0.2), blurRadius: 3),
-                    ],
-                  ),
-                  child: FileThumbnail(
-                    leadFile,
-                    size: size * 0.72,
-                    radius: (radius * 0.7).clamp(4.0, 12.0),
-                  ),
-                ),
-              ),
+    final badgeSz = (size * 0.36).clamp(18.0, 34.0);
+    return SizedBox(
+      width: size,
+      height: size,
+      child: Stack(clipBehavior: Clip.none, children: [
+        FolderThumbnail(size: size, radius: radius),
+        Positioned(
+          right: -2,
+          bottom: -1,
+          child: Container(
+            width: badgeSz,
+            height: badgeSz,
+            decoration: BoxDecoration(
+              color: Colors.white,
+              shape: BoxShape.circle,
+              border: Border.all(color: accent.withValues(alpha: 0.45), width: 1.2),
+              boxShadow: [
+                BoxShadow(color: Colors.black.withValues(alpha: 0.2), blurRadius: 3),
+              ],
             ),
-          Positioned(
-            left: -2,
-            top: -2,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-              decoration: BoxDecoration(
-                color: accent,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: Colors.white, width: 1.3),
-              ),
-              child: Text(
-                '$count',
-                style: TextStyle(
-                  fontFamily: 'Tajawal',
-                  color: Colors.white,
-                  fontSize: (size * 0.165).clamp(8.5, 11.5),
-                  fontWeight: FontWeight.w900,
-                  height: 1.05,
-                ),
+            child: Icon(iconOf(leadFile.type), color: accent, size: badgeSz * 0.6),
+          ),
+        ),
+        Positioned(
+          left: -2,
+          top: -1,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+            decoration: BoxDecoration(
+              color: accent,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.white, width: 1.3),
+              boxShadow: [
+                BoxShadow(color: Colors.black.withValues(alpha: 0.16), blurRadius: 2),
+              ],
+            ),
+            child: Text(
+              '$count',
+              style: TextStyle(
+                fontFamily: 'Tajawal',
+                color: Colors.white,
+                fontSize: (size * 0.165).clamp(8.5, 11.5),
+                fontWeight: FontWeight.w900,
+                height: 1.05,
               ),
             ),
           ),
-        ]),
-      ),
+        ),
+      ]),
     );
   }
 }

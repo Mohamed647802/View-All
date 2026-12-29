@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,7 +10,10 @@ import 'package:html/parser.dart' as html_parser;
 import 'package:path/path.dart' as p;
 import 'package:xml/xml.dart';
 import 'core.dart';
+import 'file_thumbs.dart';
 import 'pdf_tools.dart';
+import 'safe_save.dart';
+import 'stylus_support.dart';
 import 'viewers.dart';
 
 // ───────────────────────── Media Viewer (Video + Audio) ─────────────────────────
@@ -311,13 +314,18 @@ class CodeViewerScreen extends StatefulWidget {
 }
 
 class _CodeViewerScreenState extends State<CodeViewerScreen> {
+  static const _kWindowBytes = 1536 * 1024; // 1.5 MB window per chunk for giant logs/CSVs
   String _raw = '';
+  int _totalBytes = 0;
+  int _windowOffset = 0;
   bool _loading = true;
   bool _editing = false;
   bool _lineNumbers = true;
   bool _prettyJson = false;
   bool _csvTable = false;
   bool _searching = false;
+  bool _sPenActive = false;
+  StylusMode _sPenMode = StylusMode.navigate;
   double _fontSize = 14;
   String _query = '';
   String? _error;
@@ -327,6 +335,7 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
   String get _ext => p.extension(widget.file.path).replaceFirst('.', '').toLowerCase();
   bool get _isJson => _ext == 'json';
   bool get _isCsv => _ext == 'csv';
+  bool get _isWindowed => _totalBytes > _kWindowBytes;
   bool get _isReadOnly => widget.forceViewOnly || widget.file.path.contains('/cache/incoming/');
 
   @override
@@ -336,17 +345,34 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
     _load();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({int offset = 0}) async {
     try {
-      final bytes = await File(widget.file.path).readAsBytes();
+      final f = File(widget.file.path);
+      final total = await f.length();
+      final safeOffset = total == 0 ? 0 : offset.clamp(0, math.max(0, total - 1)).toInt();
+      final toRead = math.min(_kWindowBytes, math.max(0, total - safeOffset));
+      Uint8List bytes;
+      if (total <= _kWindowBytes && safeOffset == 0) {
+        bytes = await f.readAsBytes();
+      } else {
+        final raf = await f.open(mode: FileMode.read);
+        try {
+          await raf.setPosition(safeOffset);
+          bytes = await raf.read(toRead);
+        } finally {
+          await raf.close().catchError((_) {});
+        }
+      }
       String text;
       try {
-        text = utf8.decode(bytes);
+        text = utf8.decode(bytes, allowMalformed: total > _kWindowBytes);
       } catch (_) {
         text = latin1.decode(bytes);
       }
       if (!mounted) return;
       setState(() {
+        _totalBytes = total;
+        _windowOffset = safeOffset;
         _raw = text;
         _editCtrl.text = text;
         _loading = false;
@@ -361,7 +387,7 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
   }
 
   String _displayText() {
-    if (_isJson && _prettyJson) {
+    if (_isJson && _prettyJson && !_isWindowed) {
       try {
         return const JsonEncoder.withIndent('  ').convert(jsonDecode(_raw));
       } catch (_) {}
@@ -371,29 +397,30 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
 
   Future<void> _save() async {
     final text = _editCtrl.text;
+    final saveAsCopy = _isReadOnly || _isWindowed;
     try {
-      if (_isReadOnly) {
-        final saved = await saveBytes(Uint8List.fromList(utf8.encode(text)), widget.file.name);
-        if (mounted) {
-          setState(() {
-            _raw = text;
-            _editing = false;
-          });
-          savedSnack(context, saved);
-        }
+      final res = await atomicWriteString(
+        targetPath: widget.file.path,
+        content: text,
+        isReadOnly: saveAsCopy,
+        fallbackName: _isWindowed
+            ? '${p.basenameWithoutExtension(widget.file.path)}_part.${_ext.isEmpty ? 'txt' : _ext}'
+            : widget.file.name,
+      );
+      if (!mounted) return;
+      setState(() {
+        _raw = text;
+        _editing = false;
+      });
+      if (saveAsCopy || res.usedFallback) {
+        savedSnack(context, res.path);
       } else {
-        await File(widget.file.path).writeAsString(text, flush: true);
-        if (mounted) {
-          setState(() {
-            _raw = text;
-            _editing = false;
-          });
-          notifyCmd(context, tr('تم حفظ التعديلات', 'Saved changes'), icon: Icons.check_circle);
-        }
+        notifyCmd(context, tr('تم حفظ التعديلات بأمان', 'Saved changes safely'), icon: Icons.check_circle);
       }
     } catch (e) {
-      final saved = await saveBytes(Uint8List.fromList(utf8.encode(text)), widget.file.name);
-      if (mounted) savedSnack(context, saved);
+      if (mounted) {
+        notifyCmd(context, '${tr('خطأ في الحفظ', 'Save error')}: $e', icon: Icons.error_outline);
+      }
     }
   }
 
@@ -454,6 +481,55 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
     final matchCount = _query.isEmpty
         ? 0
         : lines.where((l) => l.toLowerCase().contains(_query)).length;
+    final selectTextMode = _sPenActive && _sPenMode == StylusMode.selectText;
+    final endByte = math.min(_totalBytes, _windowOffset + _kWindowBytes);
+
+    final readerContent = _isCsv && _csvTable
+        ? _buildCsvView()
+        : Directionality(
+            textDirection: RegExp(r'[\u0600-\u06FF]').hasMatch(text.length > 200 ? text.substring(0, 200) : text)
+                ? TextDirection.rtl
+                : TextDirection.ltr,
+            child: AppScrollbar(
+              builder: (_, sc) => ListView.builder(
+                controller: sc,
+                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
+                itemCount: lines.length,
+                itemBuilder: (_, i) {
+                  final line = lines[i];
+                  final hit = _query.isNotEmpty && line.toLowerCase().contains(_query);
+                  return Container(
+                    color: hit ? Colors.amber.withValues(alpha: 0.35) : null,
+                    padding: const EdgeInsets.symmetric(vertical: 1.5),
+                    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      if (_lineNumbers)
+                        SizedBox(
+                          width: 42,
+                          child: Text(
+                            '${i + 1}',
+                            style: TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: _fontSize - 2,
+                              color: Colors.grey,
+                            ),
+                          ),
+                        ),
+                      Expanded(
+                        child: AdaptiveStylusText(
+                          line.isEmpty ? ' ' : line,
+                          selectTextMode: selectTextMode,
+                          style: TextStyle(
+                            fontFamily: _ext == 'txt' || _ext == 'md' ? 'Tajawal' : 'monospace',
+                            fontSize: _fontSize,
+                          ),
+                        ),
+                      ),
+                    ]),
+                  );
+                },
+              ),
+            ),
+          );
 
     return Scaffold(
       appBar: AppBar(
@@ -482,10 +558,28 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
           if (_editing)
             FilledButton.icon(
               icon: const Icon(Icons.save, size: 17),
-              label: Text(tr('حفظ', 'Save')),
+              label: Text(_isWindowed ? tr('حفظ جزء كنسخة', 'Save chunk') : tr('حفظ', 'Save')),
               onPressed: _save,
             )
           else ...[
+            IconButton(
+              tooltip: tr('أداة القلم S Pen', 'S Pen tool'),
+              icon: Icon(
+                Icons.draw_rounded,
+                color: _sPenActive ? const Color(0xFF0288D1) : null,
+              ),
+              onPressed: () {
+                setState(() {
+                  _sPenActive = !_sPenActive;
+                  if (_sPenActive) _sPenMode = AppState.defaultStylusMode.value;
+                });
+                notifyCmd(
+                  context,
+                  _sPenActive ? stylusModeDesc(_sPenMode) : tr('تم إيقاف شريط S Pen', 'S Pen toolbar hidden'),
+                  icon: Icons.draw_rounded,
+                );
+              },
+            ),
             IconButton(
               tooltip: t('search'),
               icon: const Icon(Icons.search),
@@ -523,7 +617,7 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
                 PopupMenuItem(value: 'inc', child: Text(tr('تكبير الخط +', 'Font +'))),
                 PopupMenuItem(value: 'dec', child: Text(tr('تصغير الخط -', 'Font -'))),
                 CheckedPopupMenuItem(value: 'lines', checked: _lineNumbers, child: Text(tr('أرقام الأسطر', 'Line numbers'))),
-                if (_isJson) CheckedPopupMenuItem(value: 'json', checked: _prettyJson, child: Text(tr('تنسيق JSON', 'Pretty JSON'))),
+                if (_isJson && !_isWindowed) CheckedPopupMenuItem(value: 'json', checked: _prettyJson, child: Text(tr('تنسيق JSON', 'Pretty JSON'))),
                 if (_isCsv) CheckedPopupMenuItem(value: 'csv', checked: _csvTable, child: Text(tr('عرض جدول CSV', 'CSV Table'))),
                 PopupMenuItem(value: 'copy', child: Text(tr('نسخ الكل', 'Copy all'))),
                 PopupMenuItem(value: 'share', child: Text(t('share'))),
@@ -537,58 +631,68 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
           : _error != null
               ? Center(child: Text(_error!))
               : _editing
-                  ? Padding(
-                      padding: const EdgeInsets.all(10),
-                      child: TextField(
-                        controller: _editCtrl,
-                        maxLines: null,
-                        expands: true,
-                        style: TextStyle(fontFamily: 'monospace', fontSize: _fontSize),
-                        decoration: const InputDecoration(border: OutlineInputBorder()),
-                      ),
-                    )
-                  : _isCsv && _csvTable
-                      ? _buildCsvView()
-                      : Directionality(
-                          textDirection: RegExp(r'[\u0600-\u06FF]').hasMatch(text.length > 200 ? text.substring(0, 200) : text)
-                              ? TextDirection.rtl
-                              : TextDirection.ltr,
-                          child: AppScrollbar(
-                            builder: (_, sc) => ListView.builder(
-                              controller: sc,
-                              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
-                              itemCount: lines.length,
-                              itemBuilder: (_, i) {
-                                final line = lines[i];
-                                final hit = _query.isNotEmpty && line.toLowerCase().contains(_query);
-                                return Container(
-                                  color: hit ? Colors.amber.withValues(alpha: 0.35) : null,
-                                  padding: const EdgeInsets.symmetric(vertical: 1.5),
-                                  child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                                    if (_lineNumbers)
-                                      SizedBox(
-                                        width: 42,
-                                        child: Text(
-                                          '${i + 1}',
-                                          style: TextStyle(
-                                            fontFamily: 'monospace',
-                                            fontSize: _fontSize - 2,
-                                            color: Colors.grey,
-                                          ),
-                                        ),
-                                      ),
-                                    Expanded(
-                                      child: SelectableText(
-                                        line.isEmpty ? ' ' : line,
-                                        style: TextStyle(fontFamily: _ext == 'txt' || _ext == 'md' ? 'Tajawal' : 'monospace', fontSize: _fontSize),
-                                      ),
-                                    ),
-                                  ]),
-                                );
-                              },
-                            ),
+                  ? Column(children: [
+                      if (_isWindowed)
+                        Container(
+                          width: double.infinity,
+                          color: Colors.amber.withValues(alpha: 0.2),
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          child: Text(
+                            tr('ملف كبير جداً: سيُحفظ هذا الجزء كنسخة جديدة لحماية الملف الأصلي.',
+                                'Large file: this chunk will be saved as a new copy to protect the original.'),
+                            style: const TextStyle(fontSize: 12),
                           ),
                         ),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.all(10),
+                          child: TextField(
+                            controller: _editCtrl,
+                            maxLines: null,
+                            expands: true,
+                            style: TextStyle(fontFamily: 'monospace', fontSize: _fontSize),
+                            decoration: const InputDecoration(border: OutlineInputBorder()),
+                          ),
+                        ),
+                      ),
+                    ])
+                  : Column(children: [
+                      if (_isWindowed)
+                        Container(
+                          color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          child: Row(children: [
+                            Expanded(
+                              child: Text(
+                                '${tr('ملف كبير', 'Large file')} (${fmtSize(_totalBytes)}) • ${fmtSize(_windowOffset)}–${fmtSize(endByte)}',
+                                style: const TextStyle(fontSize: 11.5),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(Icons.chevron_right),
+                              onPressed: _windowOffset > 0 ? () => _load(offset: math.max(0, _windowOffset - _kWindowBytes)) : null,
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(Icons.chevron_left),
+                              onPressed: endByte < _totalBytes ? () => _load(offset: _windowOffset + _kWindowBytes) : null,
+                            ),
+                          ]),
+                        ),
+                      Expanded(
+                        child: StylusSmartWorkspace(
+                          filePath: widget.file.path,
+                          sectionKey: 'code_$_windowOffset',
+                          barVisible: _sPenActive,
+                          mode: _sPenMode,
+                          onModeChanged: (m) => setState(() => _sPenMode = m),
+                          onCloseBar: () => setState(() => _sPenActive = false),
+                          child: readerContent,
+                        ),
+                      ),
+                    ]),
     );
   }
 }
@@ -602,71 +706,109 @@ class _ArcEntry {
   _ArcEntry(this.name, this.size, this.isFile);
 }
 
-List<_ArcEntry> _readArchiveEntries(String path) {
-  final bytes = File(path).readAsBytesSync();
-  final ext = p.extension(path).toLowerCase();
-  Archive? arc;
+Future<List<_ArcEntry>> _readArchiveEntries(String path) async {
+  final low = path.toLowerCase();
+  final ext = p.extension(low);
   if (ext == '.zip' || ext == '.epub') {
-    arc = ZipDecoder().decodeBytes(bytes);
-  } else if (ext == '.tar') {
-    arc = TarDecoder().decodeBytes(bytes);
-  } else if (ext == '.gz' || ext == '.tgz') {
-    final decoded = GZipDecoder().decodeBytes(bytes);
-    if (path.toLowerCase().endsWith('.tar.gz') || ext == '.tgz') {
-      arc = TarDecoder().decodeBytes(decoded);
-    } else {
-      return [_ArcEntry(p.basenameWithoutExtension(path), decoded.length, true)];
+    final inp = InputFileStream(path);
+    try {
+      final arc = ZipDecoder().decodeStream(inp);
+      return [for (final f in arc.files) _ArcEntry(f.name, f.size, f.isFile)];
+    } finally {
+      await inp.close();
     }
+  } else if (ext == '.tar') {
+    final inp = InputFileStream(path);
+    try {
+      final arc = TarDecoder().decodeStream(inp);
+      return [for (final f in arc.files) _ArcEntry(f.name, f.size, f.isFile)];
+    } finally {
+      await inp.close();
+    }
+  } else if (ext == '.gz' || ext == '.tgz') {
+    if (low.endsWith('.tar.gz') || ext == '.tgz') {
+      final tmp = File(p.join(Directory.systemTemp.path, 'va_arc_${DateTime.now().microsecondsSinceEpoch}.tar'));
+      final inp = InputFileStream(path);
+      final out = OutputFileStream(tmp.path);
+      try {
+        GZipDecoder().decodeStream(inp, out);
+      } finally {
+        await inp.close();
+        await out.close();
+      }
+      final tInp = InputFileStream(tmp.path);
+      try {
+        final arc = TarDecoder().decodeStream(tInp);
+        return [for (final f in arc.files) _ArcEntry(f.name, f.size, f.isFile)];
+      } finally {
+        await tInp.close();
+        await tmp.delete().catchError((_) => tmp);
+      }
+    }
+    return [_ArcEntry(p.basenameWithoutExtension(path), await File(path).length(), true)];
   }
-  if (arc == null) return [];
-  return [
-    for (final f in arc.files) _ArcEntry(f.name, f.size, f.isFile),
-  ];
+  return [];
 }
 
 Future<String?> _extractSingleEntry(Map<String, String> args) async {
   final path = args['path']!;
   final entryName = args['entry']!;
   final outDir = args['outDir']!;
-  final bytes = File(path).readAsBytesSync();
-  final ext = p.extension(path).toLowerCase();
-  if (ext == '.zip') {
-    final arc = ZipDecoder().decodeBytes(bytes);
+  final low = path.toLowerCase();
+  final ext = p.extension(low);
+
+  Future<String?> pickFromArchive(Archive arc) async {
     for (final f in arc.files) {
       if (f.name == entryName && f.isFile) {
         final target = File(p.join(outDir, p.basename(f.name)));
         await target.parent.create(recursive: true);
-        await target.writeAsBytes(f.content, flush: true);
+        final out = OutputFileStream(target.path);
+        try {
+          f.writeContent(out);
+        } finally {
+          await out.close();
+        }
         return target.path;
       }
+    }
+    return null;
+  }
+
+  if (ext == '.zip') {
+    final inp = InputFileStream(path);
+    try {
+      return await pickFromArchive(ZipDecoder().decodeStream(inp));
+    } finally {
+      await inp.close();
     }
   } else if (ext == '.tar') {
-    final arc = TarDecoder().decodeBytes(bytes);
-    for (final f in arc.files) {
-      if (f.name == entryName && f.isFile) {
-        final target = File(p.join(outDir, p.basename(f.name)));
-        await target.parent.create(recursive: true);
-        await target.writeAsBytes(f.content, flush: true);
-        return target.path;
-      }
+    final inp = InputFileStream(path);
+    try {
+      return await pickFromArchive(TarDecoder().decodeStream(inp));
+    } finally {
+      await inp.close();
     }
   } else if (ext == '.gz' || ext == '.tgz') {
-    final decoded = GZipDecoder().decodeBytes(bytes);
-    if (path.toLowerCase().endsWith('.tar.gz') || ext == '.tgz') {
-      final arc = TarDecoder().decodeBytes(decoded);
-      for (final f in arc.files) {
-        if (f.name == entryName && f.isFile) {
-          final target = File(p.join(outDir, p.basename(f.name)));
-          await target.parent.create(recursive: true);
-          await target.writeAsBytes(f.content, flush: true);
-          return target.path;
-        }
-      }
-    } else {
-      final target = File(p.join(outDir, p.basenameWithoutExtension(path)));
-      await target.parent.create(recursive: true);
-      await target.writeAsBytes(decoded, flush: true);
-      return target.path;
+    final isTarGz = low.endsWith('.tar.gz') || ext == '.tgz';
+    final tmpPath = isTarGz
+        ? p.join(Directory.systemTemp.path, 'va_arc_${DateTime.now().microsecondsSinceEpoch}.tar')
+        : p.join(outDir, p.basenameWithoutExtension(path));
+    await File(tmpPath).parent.create(recursive: true);
+    final inp = InputFileStream(path);
+    final out = OutputFileStream(tmpPath);
+    try {
+      GZipDecoder().decodeStream(inp, out);
+    } finally {
+      await inp.close();
+      await out.close();
+    }
+    if (!isTarGz) return tmpPath;
+    final tInp = InputFileStream(tmpPath);
+    try {
+      return await pickFromArchive(TarDecoder().decodeStream(tInp));
+    } finally {
+      await tInp.close();
+      await File(tmpPath).delete().catchError((_) => File(tmpPath));
     }
   }
   return null;
@@ -675,39 +817,69 @@ Future<String?> _extractSingleEntry(Map<String, String> args) async {
 Future<int> _extractAllArchive(Map<String, String> args) async {
   final path = args['path']!;
   final outDir = args['outDir']!;
-  final bytes = File(path).readAsBytesSync();
-  final ext = p.extension(path).toLowerCase();
-  Archive? arc;
+  final low = path.toLowerCase();
+  final ext = p.extension(low);
+
+  Future<int> dump(Archive arc) async {
+    var count = 0;
+    for (final f in arc.files) {
+      final safeRel = f.name.replaceAll('..', '_');
+      final targetPath = p.join(outDir, safeRel);
+      if (f.isFile) {
+        final file = File(targetPath);
+        await file.parent.create(recursive: true);
+        final out = OutputFileStream(targetPath);
+        try {
+          f.writeContent(out);
+        } finally {
+          await out.close();
+        }
+        count++;
+      } else {
+        await Directory(targetPath).create(recursive: true);
+      }
+    }
+    return count;
+  }
+
   if (ext == '.zip') {
-    arc = ZipDecoder().decodeBytes(bytes);
+    final inp = InputFileStream(path);
+    try {
+      return await dump(ZipDecoder().decodeStream(inp));
+    } finally {
+      await inp.close();
+    }
   } else if (ext == '.tar') {
-    arc = TarDecoder().decodeBytes(bytes);
+    final inp = InputFileStream(path);
+    try {
+      return await dump(TarDecoder().decodeStream(inp));
+    } finally {
+      await inp.close();
+    }
   } else if (ext == '.gz' || ext == '.tgz') {
-    final decoded = GZipDecoder().decodeBytes(bytes);
-    if (path.toLowerCase().endsWith('.tar.gz') || ext == '.tgz') {
-      arc = TarDecoder().decodeBytes(decoded);
-    } else {
-      final target = File(p.join(outDir, p.basenameWithoutExtension(path)));
-      await target.parent.create(recursive: true);
-      await target.writeAsBytes(decoded, flush: true);
-      return 1;
+    final isTarGz = low.endsWith('.tar.gz') || ext == '.tgz';
+    final tmpPath = isTarGz
+        ? p.join(outDir, '.va_tmp.tar')
+        : p.join(outDir, p.basenameWithoutExtension(path));
+    await File(tmpPath).parent.create(recursive: true);
+    final inp = InputFileStream(path);
+    final out = OutputFileStream(tmpPath);
+    try {
+      GZipDecoder().decodeStream(inp, out);
+    } finally {
+      await inp.close();
+      await out.close();
+    }
+    if (!isTarGz) return 1;
+    final tInp = InputFileStream(tmpPath);
+    try {
+      return await dump(TarDecoder().decodeStream(tInp));
+    } finally {
+      await tInp.close();
+      await File(tmpPath).delete().catchError((_) => File(tmpPath));
     }
   }
-  if (arc == null) return 0;
-  var count = 0;
-  for (final f in arc.files) {
-    final safeRel = f.name.replaceAll('..', '_');
-    final targetPath = p.join(outDir, safeRel);
-    if (f.isFile) {
-      final file = File(targetPath);
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(f.content, flush: true);
-      count++;
-    } else {
-      await Directory(targetPath).create(recursive: true);
-    }
-  }
-  return count;
+  return 0;
 }
 
 class ArchiveViewerScreen extends StatefulWidget {
@@ -829,10 +1001,9 @@ class _ArchiveViewerScreenState extends State<ArchiveViewerScreen> {
                               final e = _entries[i];
                               final ft = e.isFile ? typeOf(e.name) : FType.other;
                               return ListTile(
-                                leading: Icon(
-                                  e.isFile ? iconOf(ft) : Icons.folder,
-                                  color: e.isFile ? colorOf(ft) : Colors.amber,
-                                ),
+                                leading: e.isFile
+                                    ? Icon(iconOf(ft), color: colorOf(ft))
+                                    : const FolderThumbnail(size: 36, radius: 8),
                                 title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
                                 subtitle: e.isFile ? Text(fmtSize(e.size)) : null,
                                 onTap: e.isFile ? () => _openEntry(e) : null,
@@ -884,119 +1055,143 @@ int _colIdx(String ref) {
   return math.max(0, idx - 1);
 }
 
-_OfficeData _parseOfficeFile(String path) {
-  final bytes = File(path).readAsBytesSync();
+Future<_OfficeData> _parseOfficeFile(String path) async {
   final ext = p.extension(path).toLowerCase();
 
   if (ext == '.docx') {
-    final arc = ZipDecoder().decodeBytes(bytes);
-    final docXml = arc.findFile('word/document.xml');
-    if (docXml == null) return _OfficeData(kind: 'docx');
-    final xml = XmlDocument.parse(utf8.decode(docXml.content, allowMalformed: true));
-    final body = xml.findAllElements('body', namespace: '*').firstOrNull;
-    final blocks = <_DocxBlock>[];
-    if (body != null) {
-      for (final node in body.childElements) {
-        if (node.name.local == 'p') {
-          final txt = node.findAllElements('t', namespace: '*').map((e) => e.innerText).join();
-          if (txt.trim().isEmpty) continue;
-          final pStyle = node.findAllElements('pStyle', namespace: '*').firstOrNull?.getAttribute('w:val') ?? '';
-          final isH = pStyle.toLowerCase().contains('head') || pStyle.toLowerCase().contains('title');
-          blocks.add(_DocxBlock(isHeading: isH, text: txt));
-        } else if (node.name.local == 'tbl') {
-          final rows = <List<String>>[];
-          for (final tr in node.findElements('tr', namespace: '*')) {
-            final row = <String>[];
-            for (final tc in tr.findElements('tc', namespace: '*')) {
-              final ct = tc.findAllElements('t', namespace: '*').map((e) => e.innerText).join(' ');
-              row.add(ct.trim());
+    final inp = InputFileStream(path);
+    try {
+      final arc = ZipDecoder().decodeStream(inp);
+      final docXml = arc.findFile('word/document.xml');
+      if (docXml == null) return _OfficeData(kind: 'docx');
+      final xml = XmlDocument.parse(utf8.decode(docXml.content, allowMalformed: true));
+      final body = xml.findAllElements('body', namespace: '*').firstOrNull;
+      final blocks = <_DocxBlock>[];
+      if (body != null) {
+        for (final node in body.childElements) {
+          if (node.name.local == 'p') {
+            final txt = node.findAllElements('t', namespace: '*').map((e) => e.innerText).join();
+            if (txt.trim().isEmpty) continue;
+            final pStyle = node.findAllElements('pStyle', namespace: '*').firstOrNull?.getAttribute('w:val') ?? '';
+            final isH = pStyle.toLowerCase().contains('head') || pStyle.toLowerCase().contains('title');
+            blocks.add(_DocxBlock(isHeading: isH, text: txt));
+          } else if (node.name.local == 'tbl') {
+            final rows = <List<String>>[];
+            for (final tr in node.findElements('tr', namespace: '*')) {
+              final row = <String>[];
+              for (final tc in tr.findElements('tc', namespace: '*')) {
+                final ct = tc.findAllElements('t', namespace: '*').map((e) => e.innerText).join(' ');
+                row.add(ct.trim());
+              }
+              if (row.isNotEmpty) rows.add(row);
             }
-            if (row.isNotEmpty) rows.add(row);
+            if (rows.isNotEmpty) blocks.add(_DocxBlock(isTable: true, rows: rows));
           }
-          if (rows.isNotEmpty) blocks.add(_DocxBlock(isTable: true, rows: rows));
         }
       }
+      return _OfficeData(kind: 'docx', docBlocks: blocks);
+    } finally {
+      await inp.close();
     }
-    return _OfficeData(kind: 'docx', docBlocks: blocks);
   }
 
   if (ext == '.xlsx') {
-    final arc = ZipDecoder().decodeBytes(bytes);
-    final shared = <String>[];
-    final ssFile = arc.findFile('xl/sharedStrings.xml');
-    if (ssFile != null) {
-      final doc = XmlDocument.parse(utf8.decode(ssFile.content, allowMalformed: true));
-      for (final si in doc.findAllElements('si', namespace: '*')) {
-        shared.add(si.findAllElements('t', namespace: '*').map((e) => e.innerText).join());
+    final inp = InputFileStream(path);
+    try {
+      final arc = ZipDecoder().decodeStream(inp);
+      final shared = <String>[];
+      final ssFile = arc.findFile('xl/sharedStrings.xml');
+      if (ssFile != null) {
+        final doc = XmlDocument.parse(utf8.decode(ssFile.content, allowMalformed: true));
+        for (final si in doc.findAllElements('si', namespace: '*')) {
+          shared.add(si.findAllElements('t', namespace: '*').map((e) => e.innerText).join());
+        }
       }
-    }
-    final names = <String>[];
-    final wbFile = arc.findFile('xl/workbook.xml');
-    if (wbFile != null) {
-      final doc = XmlDocument.parse(utf8.decode(wbFile.content, allowMalformed: true));
-      for (final sh in doc.findAllElements('sheet', namespace: '*')) {
-        names.add(sh.getAttribute('name') ?? 'Sheet');
+      final names = <String>[];
+      final wbFile = arc.findFile('xl/workbook.xml');
+      if (wbFile != null) {
+        final doc = XmlDocument.parse(utf8.decode(wbFile.content, allowMalformed: true));
+        for (final sh in doc.findAllElements('sheet', namespace: '*')) {
+          names.add(sh.getAttribute('name') ?? 'Sheet');
+        }
       }
-    }
-    final sheetFiles = arc.files
-        .where((f) => f.isFile && RegExp(r'^xl/worksheets/sheet\d+\.xml$').hasMatch(f.name))
-        .toList()
-      ..sort((a, b) => a.name.compareTo(b.name));
-    final sheets = <_XlsxSheet>[];
-    for (var i = 0; i < sheetFiles.length; i++) {
-      final xml = XmlDocument.parse(utf8.decode(sheetFiles[i].content, allowMalformed: true));
-      final rows = <List<String>>[];
-      for (final rowEl in xml.findAllElements('row', namespace: '*').take(250)) {
-        final cells = <int, String>{};
-        var maxC = -1;
-        for (final c in rowEl.findElements('c', namespace: '*')) {
-          final r = c.getAttribute('r') ?? '';
-          final idx = r.isNotEmpty ? _colIdx(r) : (maxC + 1);
-          final ty = c.getAttribute('t');
-          var val = '';
-          if (ty == 's') {
-            final sIdx = int.tryParse(c.findElements('v', namespace: '*').firstOrNull?.innerText ?? '');
-            if (sIdx != null && sIdx >= 0 && sIdx < shared.length) val = shared[sIdx];
-          } else if (ty == 'inlineStr') {
-            val = c.findAllElements('t', namespace: '*').map((e) => e.innerText).join();
-          } else {
-            val = c.findElements('v', namespace: '*').firstOrNull?.innerText ?? '';
+      final sheetFiles = arc.files
+          .where((f) => f.isFile && RegExp(r'^xl/worksheets/sheet\d+\.xml$').hasMatch(f.name))
+          .toList()
+        ..sort((a, b) => a.name.compareTo(b.name));
+      final sheets = <_XlsxSheet>[];
+      for (var i = 0; i < sheetFiles.length; i++) {
+        final xml = XmlDocument.parse(utf8.decode(sheetFiles[i].content, allowMalformed: true));
+        final rows = <List<String>>[];
+        for (final rowEl in xml.findAllElements('row', namespace: '*').take(250)) {
+          final cells = <int, String>{};
+          var maxC = -1;
+          for (final c in rowEl.findElements('c', namespace: '*')) {
+            final r = c.getAttribute('r') ?? '';
+            final idx = r.isNotEmpty ? _colIdx(r) : (maxC + 1);
+            final ty = c.getAttribute('t');
+            var val = '';
+            if (ty == 's') {
+              final sIdx = int.tryParse(c.findElements('v', namespace: '*').firstOrNull?.innerText ?? '');
+              if (sIdx != null && sIdx >= 0 && sIdx < shared.length) val = shared[sIdx];
+            } else if (ty == 'inlineStr') {
+              val = c.findAllElements('t', namespace: '*').map((e) => e.innerText).join();
+            } else {
+              val = c.findElements('v', namespace: '*').firstOrNull?.innerText ?? '';
+            }
+            cells[idx] = val;
+            if (idx > maxC) maxC = idx;
           }
-          cells[idx] = val;
-          if (idx > maxC) maxC = idx;
+          if (maxC >= 0) {
+            rows.add([for (var k = 0; k <= math.min(maxC, 40); k++) cells[k] ?? '']);
+          }
         }
-        if (maxC >= 0) {
-          rows.add([for (var k = 0; k <= math.min(maxC, 40); k++) cells[k] ?? '']);
-        }
+        sheets.add(_XlsxSheet(i < names.length ? names[i] : 'Sheet ${i + 1}', rows));
       }
-      sheets.add(_XlsxSheet(i < names.length ? names[i] : 'Sheet ${i + 1}', rows));
+      return _OfficeData(kind: 'xlsx', sheets: sheets);
+    } finally {
+      await inp.close();
     }
-    return _OfficeData(kind: 'xlsx', sheets: sheets);
   }
 
   if (ext == '.pptx') {
-    final arc = ZipDecoder().decodeBytes(bytes);
-    final slideFiles = arc.files
-        .where((f) => f.isFile && RegExp(r'^ppt/slides/slide\d+\.xml$').hasMatch(f.name))
-        .toList()
-      ..sort((a, b) {
-        int n(String s) => int.tryParse(RegExp(r'slide(\d+)\.xml').firstMatch(s)?.group(1) ?? '0') ?? 0;
-        return n(a.name).compareTo(n(b.name));
-      });
-    final slides = <List<String>>[];
-    for (final sf in slideFiles) {
-      final xml = XmlDocument.parse(utf8.decode(sf.content, allowMalformed: true));
-      final paras = <String>[];
-      for (final pEl in xml.findAllElements('p', namespace: '*')) {
-        final t = pEl.findAllElements('t', namespace: '*').map((e) => e.innerText).join().trim();
-        if (t.isNotEmpty) paras.add(t);
+    final inp = InputFileStream(path);
+    try {
+      final arc = ZipDecoder().decodeStream(inp);
+      final slideFiles = arc.files
+          .where((f) => f.isFile && RegExp(r'^ppt/slides/slide\d+\.xml$').hasMatch(f.name))
+          .toList()
+        ..sort((a, b) {
+          int n(String s) => int.tryParse(RegExp(r'slide(\d+)\.xml').firstMatch(s)?.group(1) ?? '0') ?? 0;
+          return n(a.name).compareTo(n(b.name));
+        });
+      final slides = <List<String>>[];
+      for (final sf in slideFiles) {
+        final xml = XmlDocument.parse(utf8.decode(sf.content, allowMalformed: true));
+        final paras = <String>[];
+        for (final pEl in xml.findAllElements('p', namespace: '*')) {
+          final t = pEl.findAllElements('t', namespace: '*').map((e) => e.innerText).join().trim();
+          if (t.isNotEmpty) paras.add(t);
+        }
+        slides.add(paras);
       }
-      slides.add(paras);
+      return _OfficeData(kind: 'pptx', slides: slides);
+    } finally {
+      await inp.close();
     }
-    return _OfficeData(kind: 'pptx', slides: slides);
   }
 
-  // Legacy .doc / .xls / .ppt / .rtf readable text extraction fallback
+  // Legacy .doc / .xls / .ppt / .rtf readable text extraction fallback (capped at 8 MB to prevent OOM)
+  final f = File(path);
+  final total = await f.length();
+  final toRead = math.min(total, 8 * 1024 * 1024);
+  final raf = await f.open(mode: FileMode.read);
+  Uint8List bytes;
+  try {
+    bytes = await raf.read(toRead);
+  } finally {
+    await raf.close().catchError((_) {});
+  }
   if (ext == '.rtf') {
     var txt = latin1.decode(bytes);
     txt = txt.replaceAll(RegExp(r'\\[a-zA-Z]+-?\d* ?'), '').replaceAll(RegExp(r'[{}]'), '');
@@ -1027,6 +1222,9 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
   _OfficeData? _data;
   bool _loading = true;
   bool _pcLayout = false;
+  bool _sPenActive = false;
+  StylusMode _sPenMode = StylusMode.navigate;
+  int _sheetIdx = 0;
   String? _error;
 
   @override
@@ -1052,7 +1250,7 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
     }
   }
 
-  Widget _renderDocx(_OfficeData d) {
+  Widget _renderDocx(_OfficeData d, bool selectTextMode) {
     if (d.docBlocks.isEmpty) return Center(child: Text(t('empty')));
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1079,8 +1277,9 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
           else
             Padding(
               padding: EdgeInsets.only(bottom: b.isHeading ? 10 : 6, top: b.isHeading ? 10 : 0),
-              child: SelectableText(
+              child: AdaptiveStylusText(
                 b.text,
+                selectTextMode: selectTextMode,
                 textDirection: RegExp(r'[\u0600-\u06FF]').hasMatch(b.text) ? TextDirection.rtl : TextDirection.ltr,
                 style: TextStyle(
                   fontSize: b.isHeading ? 19 : 15,
@@ -1125,6 +1324,7 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
       child: Column(children: [
         TabBar(
           isScrollable: true,
+          onTap: (i) => setState(() => _sheetIdx = i),
           tabs: [for (final s in d.sheets) Tab(text: s.name)],
         ),
         Expanded(
@@ -1166,7 +1366,7 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
     );
   }
 
-  Widget _renderPptx(_OfficeData d) {
+  Widget _renderPptx(_OfficeData d, bool selectTextMode) {
     if (d.slides.isEmpty) return Center(child: Text(t('empty')));
     return AppScrollbar(
       builder: (_, sc) => ListView.builder(
@@ -1191,7 +1391,11 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
                           for (final txt in paras)
                             Padding(
                               padding: const EdgeInsets.only(bottom: 6),
-                              child: SelectableText(txt, style: const TextStyle(color: Colors.black87, fontSize: 15)),
+                              child: AdaptiveStylusText(
+                                txt,
+                                selectTextMode: selectTextMode,
+                                style: const TextStyle(color: Colors.black87, fontSize: 15),
+                              ),
                             ),
                         ]),
                       ),
@@ -1208,7 +1412,11 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
                         for (final txt in paras)
                           Padding(
                             padding: const EdgeInsets.only(bottom: 6),
-                            child: SelectableText(txt, style: const TextStyle(fontSize: 14.5, height: 1.45)),
+                            child: AdaptiveStylusText(
+                              txt,
+                              selectTextMode: selectTextMode,
+                              style: const TextStyle(fontSize: 14.5, height: 1.45),
+                            ),
                           ),
                     ]),
                   ),
@@ -1221,10 +1429,31 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
   @override
   Widget build(BuildContext context) {
     final d = _data;
+    final selectTextMode = _sPenActive && _sPenMode == StylusMode.selectText;
+    final sectionKey = d == null ? 'office' : (d.kind == 'xlsx' ? 'xlsx_$_sheetIdx' : d.kind);
+
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.file.name, overflow: TextOverflow.ellipsis),
         actions: [
+          IconButton(
+            tooltip: tr('أداة القلم S Pen', 'S Pen tool'),
+            icon: Icon(
+              Icons.draw_rounded,
+              color: _sPenActive ? const Color(0xFF0288D1) : null,
+            ),
+            onPressed: () {
+              setState(() {
+                _sPenActive = !_sPenActive;
+                if (_sPenActive) _sPenMode = AppState.defaultStylusMode.value;
+              });
+              notifyCmd(
+                context,
+                _sPenActive ? stylusModeDesc(_sPenMode) : tr('تم إيقاف شريط S Pen', 'S Pen toolbar hidden'),
+                icon: Icons.draw_rounded,
+              );
+            },
+          ),
           if (d != null && (d.kind == 'docx' || d.kind == 'pptx'))
             IconButton(
               tooltip: _pcLayout ? tr('وضع الموبايل', 'Mobile view') : tr('وضع الكمبيوتر', 'PC layout'),
@@ -1240,20 +1469,32 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
               ? Center(child: Padding(padding: const EdgeInsets.all(20), child: Text('$_error', textAlign: TextAlign.center)))
               : d == null
                   ? Center(child: Text(t('empty')))
-                  : switch (d.kind) {
-                      'docx' => _renderDocx(d),
-                      'xlsx' => _renderXlsx(d),
-                      'pptx' => _renderPptx(d),
-                      _ => d.legacyText.isEmpty
-                          ? Center(child: Text(tr('تعذّر قراءة هذا التنسيق القديم، يمكنك مشاركته', 'Cannot parse legacy file')))
-                          : AppScrollbar(
-                              builder: (_, sc) => SingleChildScrollView(
-                                controller: sc,
-                                padding: const EdgeInsets.all(14),
-                                child: SelectableText(d.legacyText, style: const TextStyle(fontSize: 14, height: 1.45)),
+                  : StylusSmartWorkspace(
+                      filePath: widget.file.path,
+                      sectionKey: sectionKey,
+                      barVisible: _sPenActive,
+                      mode: _sPenMode,
+                      onModeChanged: (m) => setState(() => _sPenMode = m),
+                      onCloseBar: () => setState(() => _sPenActive = false),
+                      child: switch (d.kind) {
+                        'docx' => _renderDocx(d, selectTextMode),
+                        'xlsx' => _renderXlsx(d),
+                        'pptx' => _renderPptx(d, selectTextMode),
+                        _ => d.legacyText.isEmpty
+                            ? Center(child: Text(tr('تعذّر قراءة هذا التنسيق القديم، يمكنك مشاركته', 'Cannot parse legacy file')))
+                            : AppScrollbar(
+                                builder: (_, sc) => SingleChildScrollView(
+                                  controller: sc,
+                                  padding: const EdgeInsets.all(14),
+                                  child: AdaptiveStylusText(
+                                    d.legacyText,
+                                    selectTextMode: selectTextMode,
+                                    style: const TextStyle(fontSize: 14, height: 1.45),
+                                  ),
+                                ),
                               ),
-                            ),
-                    },
+                      },
+                    ),
     );
   }
 }
@@ -1266,42 +1507,46 @@ class _EpubChapter {
   _EpubChapter(this.title, this.text);
 }
 
-List<_EpubChapter> _parseEpub(String path) {
-  final bytes = File(path).readAsBytesSync();
-  final arc = ZipDecoder().decodeBytes(bytes);
-  final container = arc.findFile('META-INF/container.xml');
-  if (container == null) return [];
-  final cXml = XmlDocument.parse(utf8.decode(container.content, allowMalformed: true));
-  final opfPath = cXml.findAllElements('rootfile', namespace: '*').firstOrNull?.getAttribute('full-path');
-  if (opfPath == null) return [];
-  final opfFile = arc.findFile(opfPath);
-  if (opfFile == null) return [];
-  final opfDir = p.posix.dirname(opfPath);
-  final opfXml = XmlDocument.parse(utf8.decode(opfFile.content, allowMalformed: true));
-  final manifest = <String, String>{};
-  for (final item in opfXml.findAllElements('item', namespace: '*')) {
-    final id = item.getAttribute('id');
-    final href = item.getAttribute('href');
-    if (id != null && href != null) manifest[id] = Uri.decodeFull(href);
-  }
-  final chapters = <_EpubChapter>[];
-  var idx = 1;
-  for (final ref in opfXml.findAllElements('itemref', namespace: '*')) {
-    final idref = ref.getAttribute('idref');
-    final href = manifest[idref];
-    if (href == null) continue;
-    final full = opfDir == '.' ? href : p.posix.normalize(p.posix.join(opfDir, href));
-    final entry = arc.findFile(full);
-    if (entry == null) continue;
-    final html = html_parser.parse(utf8.decode(entry.content, allowMalformed: true));
-    final title = html.querySelector('title, h1, h2')?.text.trim();
-    final body = html.body?.text.replaceAll(RegExp(r'\n{3,}'), '\n\n').trim() ?? '';
-    if (body.isNotEmpty) {
-      chapters.add(_EpubChapter((title?.isNotEmpty == true ? title! : 'Chapter $idx'), body));
-      idx++;
+Future<List<_EpubChapter>> _parseEpub(String path) async {
+  final inp = InputFileStream(path);
+  try {
+    final arc = ZipDecoder().decodeStream(inp);
+    final container = arc.findFile('META-INF/container.xml');
+    if (container == null) return [];
+    final cXml = XmlDocument.parse(utf8.decode(container.content, allowMalformed: true));
+    final opfPath = cXml.findAllElements('rootfile', namespace: '*').firstOrNull?.getAttribute('full-path');
+    if (opfPath == null) return [];
+    final opfFile = arc.findFile(opfPath);
+    if (opfFile == null) return [];
+    final opfDir = p.posix.dirname(opfPath);
+    final opfXml = XmlDocument.parse(utf8.decode(opfFile.content, allowMalformed: true));
+    final manifest = <String, String>{};
+    for (final item in opfXml.findAllElements('item', namespace: '*')) {
+      final id = item.getAttribute('id');
+      final href = item.getAttribute('href');
+      if (id != null && href != null) manifest[id] = Uri.decodeFull(href);
     }
+    final chapters = <_EpubChapter>[];
+    var idx = 1;
+    for (final ref in opfXml.findAllElements('itemref', namespace: '*')) {
+      final idref = ref.getAttribute('idref');
+      final href = manifest[idref];
+      if (href == null) continue;
+      final full = opfDir == '.' ? href : p.posix.normalize(p.posix.join(opfDir, href));
+      final entry = arc.findFile(full);
+      if (entry == null) continue;
+      final html = html_parser.parse(utf8.decode(entry.content, allowMalformed: true));
+      final title = html.querySelector('title, h1, h2')?.text.trim();
+      final body = html.body?.text.replaceAll(RegExp(r'\n{3,}'), '\n\n').trim() ?? '';
+      if (body.isNotEmpty) {
+        chapters.add(_EpubChapter((title?.isNotEmpty == true ? title! : 'Chapter $idx'), body));
+        idx++;
+      }
+    }
+    return chapters;
+  } finally {
+    await inp.close();
   }
-  return chapters;
 }
 
 class EpubViewerScreen extends StatefulWidget {
@@ -1317,6 +1562,8 @@ class _EpubViewerScreenState extends State<EpubViewerScreen> {
   int _themeMode = 0; // 0 light, 1 sepia, 2 night
   double _fontSize = 17;
   bool _loading = true;
+  bool _sPenActive = false;
+  StylusMode _sPenMode = StylusMode.navigate;
   String? _error;
 
   @override
@@ -1368,11 +1615,30 @@ class _EpubViewerScreenState extends State<EpubViewerScreen> {
   Widget build(BuildContext context) {
     final ch = _chapters.isNotEmpty ? _chapters[_cur] : null;
     final rtl = ch != null && RegExp(r'[\u0600-\u06FF]').hasMatch(ch.text.length > 200 ? ch.text.substring(0, 200) : ch.text);
+    final selectTextMode = _sPenActive && _sPenMode == StylusMode.selectText;
     return Scaffold(
       backgroundColor: _bg,
       appBar: AppBar(
         title: Text(ch?.title ?? widget.file.name, overflow: TextOverflow.ellipsis),
         actions: [
+          IconButton(
+            tooltip: tr('أداة القلم S Pen', 'S Pen tool'),
+            icon: Icon(
+              Icons.draw_rounded,
+              color: _sPenActive ? const Color(0xFF0288D1) : null,
+            ),
+            onPressed: () {
+              setState(() {
+                _sPenActive = !_sPenActive;
+                if (_sPenActive) _sPenMode = AppState.defaultStylusMode.value;
+              });
+              notifyCmd(
+                context,
+                _sPenActive ? stylusModeDesc(_sPenMode) : tr('تم إيقاف شريط S Pen', 'S Pen toolbar hidden'),
+                icon: Icons.draw_rounded,
+              );
+            },
+          ),
           if (_chapters.isNotEmpty)
             IconButton(tooltip: tr('الفصول', 'Chapters'), icon: const Icon(Icons.menu_book), onPressed: _showChapters),
           IconButton(icon: const Icon(Icons.text_decrease), onPressed: () => setState(() => _fontSize = (_fontSize - 2).clamp(12, 30))),
@@ -1390,14 +1656,23 @@ class _EpubViewerScreenState extends State<EpubViewerScreen> {
               ? Center(child: Text(_error!))
               : ch == null
                   ? Center(child: Text(t('empty')))
-                  : AppScrollbar(
-                      builder: (_, sc) => SingleChildScrollView(
-                        controller: sc,
-                        padding: const EdgeInsets.all(18),
-                        child: SelectableText(
-                          ch.text,
-                          textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
-                          style: TextStyle(fontFamily: 'Amiri', fontSize: _fontSize, height: 1.7, color: _fg),
+                  : StylusSmartWorkspace(
+                      filePath: widget.file.path,
+                      sectionKey: 'epub_ch_$_cur',
+                      barVisible: _sPenActive,
+                      mode: _sPenMode,
+                      onModeChanged: (m) => setState(() => _sPenMode = m),
+                      onCloseBar: () => setState(() => _sPenActive = false),
+                      child: AppScrollbar(
+                        builder: (_, sc) => SingleChildScrollView(
+                          controller: sc,
+                          padding: const EdgeInsets.all(18),
+                          child: AdaptiveStylusText(
+                            ch.text,
+                            selectTextMode: selectTextMode,
+                            textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
+                            style: TextStyle(fontFamily: 'Amiri', fontSize: _fontSize, height: 1.7, color: _fg),
+                          ),
                         ),
                       ),
                     ),

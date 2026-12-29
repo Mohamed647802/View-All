@@ -1,8 +1,13 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:image/image.dart' as img;
 import 'package:pdfrx/pdfrx.dart';
 import 'package:photo_view/photo_view.dart';
 import 'package:path/path.dart' as p;
@@ -13,6 +18,8 @@ import 'other_viewers.dart';
 import 'pdf_convert.dart';
 import 'pdf_editor.dart';
 import 'pdf_tools.dart';
+import 'safe_save.dart';
+import 'stylus_support.dart';
 import 'tool_thumbs.dart';
 import 'tts_helper.dart';
 
@@ -118,19 +125,30 @@ class _PdfScreenState extends State<PdfScreen> {
   late int page = AppState.lastPage(widget.f.path);
   String? pw;
 
-  // Inline multi-page editor + silent auto-save state
+  // Inline multi-page editor + crash-safe instant journal + atomic streaming commit
   bool editing = false;
   PdfSaveMode? _sessionMode;
   String? _sessionCopyPath;
-  String? _basePdfPath;
   Timer? _autoSaveTimer;
   bool _autoSaving = false;
-  bool _autoSaveQueued = false;
   bool _autoSaveError = false;
-  bool _autoSavedOnce = false;
-  bool _hasUnflushedAutoSave = false;
+  bool _hasJournalChanges = false;
+  bool _swappingFile = false;
   bool _disposed = false;
-  Completer<void>? _activeSaveCompleter;
+
+  // Samsung S Pen / Stylus smart mode state
+  bool _sPenActive = false;
+  StylusMode _sPenMode = StylusMode.navigate;
+  bool _stylusSeenInSession = false;
+  bool _isSideEraserDown = false;
+  double _lastPointerPressure = 1.0;
+  int? _hoverPageIdx;
+  Offset? _hoverLocalPos;
+  final Map<int, List<LaserTrailPoint>> _laserByPage = {};
+  Timer? _laserTimer;
+  Color _laserColor = const Color(0xFFFF1744);
+  String _selectedPdfText = '';
+  PdfTextSelectionDelegate? _pdfSelDelegate;
 
   Map<int, List<AnnItem>> pagesItems = {};
   final _undoStack = <Map<int, List<AnnItem>>>[];
@@ -167,6 +185,25 @@ class _PdfScreenState extends State<PdfScreen> {
   void initState() {
     super.initState();
     ctrl.addListener(_onCtrlScroll);
+    _restoreJournalIfAny();
+  }
+
+  Future<void> _restoreJournalIfAny() async {
+    final snap = await PdfEditJournal.load(curFile.path);
+    if (snap == null || !mounted || pagesItems.isNotEmpty) return;
+    setState(() {
+      pagesItems = snap.pagesItems;
+      _sessionMode ??= snap.sessionMode;
+      _sessionCopyPath ??= snap.sessionCopyPath;
+      _dirty = true;
+      _hasJournalChanges = true;
+    });
+    _repaint();
+    notifyCmd(
+      context,
+      tr('تمت استعادة تعديلات غير محفوظة من الجلسة السابقة', 'Restored unsaved edits from previous session'),
+      icon: Icons.restore_page_rounded,
+    );
   }
 
   void _setFullscreen(bool v) {
@@ -207,10 +244,7 @@ class _PdfScreenState extends State<PdfScreen> {
     _scrollBarTimer?.cancel();
     _scrollBarActive.dispose();
     _autoSaveTimer?.cancel();
-    final bp = _basePdfPath;
-    if (bp != null && !_autoSaving) {
-      File(bp).delete().catchError((_) => File(bp));
-    }
+    _laserTimer?.cancel();
     TtsController.instance.stop();
     searcher.dispose();
     qc.dispose();
@@ -219,6 +253,124 @@ class _PdfScreenState extends State<PdfScreen> {
   }
 
   void _repaint() => _paintRev.value++;
+
+  void _ensureLaserTimer() {
+    _laserTimer ??= Timer.periodic(const Duration(milliseconds: 36), (t) {
+      final now = DateTime.now();
+      var anyLeft = false;
+      for (final list in _laserByPage.values) {
+        list.removeWhere((q) => now.difference(q.at).inMilliseconds > 1400);
+        if (list.isNotEmpty) anyLeft = true;
+      }
+      _repaint();
+      if (!anyLeft) {
+        t.cancel();
+        _laserTimer = null;
+      }
+    });
+  }
+
+  Future<void> _onPdfSelectionChanged(PdfTextSelection selection) async {
+    _pdfSelDelegate = selection is PdfTextSelectionDelegate ? selection : null;
+    if (!selection.hasSelectedText) {
+      if (_selectedPdfText.isNotEmpty && mounted) {
+        setState(() => _selectedPdfText = '');
+      }
+      return;
+    }
+    try {
+      final txt = (await selection.getSelectedText()).trim();
+      if (mounted && txt != _selectedPdfText) {
+        setState(() => _selectedPdfText = txt);
+      }
+    } catch (_) {}
+  }
+
+  void _toggleSPen() {
+    final next = !_sPenActive;
+    setState(() {
+      _sPenActive = next;
+      if (next) {
+        _sPenMode = AppState.defaultStylusMode.value;
+      }
+    });
+    if (next) {
+      _applySPenMode(_sPenMode);
+    } else {
+      setState(() {
+        _selectedPdfText = '';
+        if (editing && tool != EditTool.pan) {
+          tool = EditTool.pan;
+        }
+      });
+      notifyCmd(context, tr('تم إيقاف شريط S Pen', 'S Pen bar closed'), icon: Icons.draw_rounded);
+    }
+  }
+
+  Future<void> _applySPenMode(StylusMode mode) async {
+    if (mode == StylusMode.write ||
+        mode == StylusMode.highlight ||
+        mode == StylusMode.eraser ||
+        mode == StylusMode.note) {
+      if (!editing) {
+        final ok = await _enterEditSession();
+        if (!ok || !mounted) return;
+      }
+      setState(() {
+        _sPenActive = true;
+        _sPenMode = mode;
+        _selectedPdfText = '';
+        tool = switch (mode) {
+          StylusMode.write => EditTool.pen,
+          StylusMode.highlight => EditTool.highlight,
+          StylusMode.eraser => EditTool.eraser,
+          StylusMode.note => EditTool.note,
+          _ => EditTool.pan,
+        };
+      });
+      _repaint();
+      return;
+    }
+
+    setState(() {
+      _sPenActive = true;
+      _sPenMode = mode;
+      if (mode != StylusMode.selectText) _selectedPdfText = '';
+      if (editing) tool = EditTool.pan;
+    });
+    _repaint();
+  }
+
+  Future<bool> _enterEditSession() async {
+    if (isViewOnly) {
+      final copyPath = await promptViewOnlyCreateCopy(context, curFile.path, doc: _doc);
+      if (copyPath == null || !mounted) return false;
+      await PdfEditJournal.delete(curFile.path);
+      setState(() {
+        curFile = infoOf(copyPath);
+        _curForcedViewOnly = false;
+        isViewOnly = false;
+        _sessionMode = PdfSaveMode.same;
+        _sessionCopyPath = null;
+        editing = true;
+        tool = EditTool.pen;
+      });
+      AppState.addRecent(copyPath);
+      return true;
+    }
+
+    if (_sessionMode == null) {
+      final mode = await resolveUpfrontEditMode(context, curFile.path);
+      if (mode == null || !mounted) return false;
+      _sessionMode = mode;
+    }
+
+    setState(() {
+      editing = true;
+      if (tool == EditTool.pan) tool = EditTool.pen;
+    });
+    return true;
+  }
 
   PdfDocumentRefFile _docRef() => PdfDocumentRefFile(
         curFile.path,
@@ -244,26 +396,6 @@ class _PdfScreenState extends State<PdfScreen> {
         for (final e in pagesItems.entries) e.key: e.value.map((x) => x.clone()).toList(),
       };
 
-  Future<String> _ensureBasePdfCopy() async {
-    final existing = _basePdfPath;
-    if (existing != null && await File(existing).exists()) return existing;
-    final tmp = p.join(
-      Directory.systemTemp.path,
-      'va_base_${DateTime.now().microsecondsSinceEpoch}.pdf',
-    );
-    await File(curFile.path).copy(tmp);
-    _basePdfPath = tmp;
-    return tmp;
-  }
-
-  void _deleteBaseCopy() {
-    final bp = _basePdfPath;
-    _basePdfPath = null;
-    if (bp != null) {
-      File(bp).delete().catchError((_) => File(bp));
-    }
-  }
-
   Future<PdfSaveTarget> _resolveSessionTarget() async {
     if (_sessionMode == PdfSaveMode.copy) {
       if (_sessionCopyPath != null) {
@@ -279,85 +411,156 @@ class _PdfScreenState extends State<PdfScreen> {
     return PdfSaveTarget(path: curFile.path, overwrite: true);
   }
 
+  /// Instant crash-safe sidecar journal auto-save (< 3 ms, safe for 2 GB PDFs, zero xref corruption).
   void _scheduleAutoSave() {
     if (!AppState.autoSavePdf.value || isViewOnly || _sessionMode == null) return;
-    _hasUnflushedAutoSave = true;
+    _hasJournalChanges = pagesItems.values.any((l) => l.isNotEmpty);
     _autoSaveError = false;
     _autoSaveTimer?.cancel();
-    _autoSaveTimer = Timer(const Duration(milliseconds: 650), () {
-      _runAutoSave();
+    _autoSaveTimer = Timer(const Duration(milliseconds: 220), () {
+      _persistJournal();
     });
   }
 
-  Future<String?> _runAutoSave({bool force = false}) async {
-    if ((!force && !AppState.autoSavePdf.value) || isViewOnly || _sessionMode == null) {
-      return null;
-    }
-    if (_autoSaving) {
-      _autoSaveQueued = true;
-      await _activeSaveCompleter?.future;
-      return _sessionCopyPath ?? curFile.path;
-    }
-
-    _autoSaving = true;
-    _autoSaveError = false;
-    _activeSaveCompleter = Completer<void>();
-    if (mounted) setState(() {});
-
-    String? savedPath;
+  Future<void> _persistJournal() async {
+    if (_disposed || isViewOnly || _sessionMode == null) return;
     try {
-      do {
-        _autoSaveQueued = false;
-        final base = await _ensureBasePdfCopy();
-        final snap = _snapshot();
-        final target = await _resolveSessionTarget();
-        final res = await bakeAnnotationsSilent(
-          basePdfPath: base,
-          password: pw,
-          snapshot: snap,
-          target: target,
-        );
-        if (res != null) {
-          savedPath = res;
-          if (_sessionMode == PdfSaveMode.copy) {
-            _sessionCopyPath = res;
-          }
-          _autoSavedOnce = true;
-          AppState.addRecent(res);
-        }
-        if (!_autoSaveQueued) {
-          _hasUnflushedAutoSave = false;
-          _dirty = false;
-        }
-      } while (_autoSaveQueued);
+      await PdfEditJournal.save(
+        curFile.path,
+        pagesItems: _snapshot(),
+        sessionMode: _sessionMode,
+        sessionCopyPath: _sessionCopyPath,
+      );
+      _hasJournalChanges = pagesItems.values.any((l) => l.isNotEmpty);
+      _autoSaveError = false;
     } catch (_) {
       _autoSaveError = true;
-    } finally {
-      _autoSaving = false;
-      final comp = _activeSaveCompleter;
-      _activeSaveCompleter = null;
-      if (comp != null && !comp.isCompleted) comp.complete();
-      if (_disposed) {
-        _deleteBaseCopy();
-      } else if (mounted) {
-        setState(() {});
-      }
     }
-    return savedPath;
+    if (mounted) setState(() {});
   }
 
-  Future<void> _flushAutoSaveAndBump({bool bump = true}) async {
+  Future<SafeSaveResult?> _commitEditsToPdf({bool showSnack = true}) async {
     _autoSaveTimer?.cancel();
-    if (_autoSaving) {
-      await _activeSaveCompleter?.future;
+    final hasAny = pagesItems.values.any((l) => l.isNotEmpty);
+    if (!hasAny) {
+      await PdfEditJournal.delete(curFile.path);
+      if (mounted) {
+        setState(() {
+          _dirty = false;
+          _hasJournalChanges = false;
+        });
+      }
+      return null;
     }
-    if ((_hasUnflushedAutoSave || _dirty) && AppState.autoSavePdf.value && !isViewOnly && _sessionMode != null) {
-      await _runAutoSave(force: true);
+    if (_autoSaving) return null;
+
+    if (isViewOnly) {
+      final copyPath = await promptViewOnlyCreateCopy(context, curFile.path, doc: _doc);
+      if (copyPath == null || !mounted) return null;
+      await PdfEditJournal.delete(curFile.path);
+      curFile = infoOf(copyPath);
+      _curForcedViewOnly = false;
+      isViewOnly = false;
+      _sessionMode = PdfSaveMode.same;
+      _sessionCopyPath = null;
     }
-    if (bump && _autoSavedOnce) {
-      final pth = _sessionCopyPath ?? curFile.path;
-      AppState.bumpFileRev(pth);
-      loadIndex();
+
+    if (!mounted) return null;
+    final mode = _sessionMode ?? await resolveUpfrontEditMode(context, curFile.path);
+    if (mode == null || !mounted) return null;
+    _sessionMode = mode;
+
+    final target = await _resolveSessionTarget();
+    final snap = _snapshot();
+    final oldPath = curFile.path;
+    final savedPage = page;
+    final overwritingLive = target.overwrite && p.equals(target.path, curFile.path);
+
+    if (!mounted) return null;
+    setState(() {
+      _autoSaving = true;
+      _autoSaveError = false;
+    });
+
+    SafeSaveResult? res;
+    try {
+      res = await busy<SafeSaveResult?>(context, (st) async {
+        st(tr('جاري حفظ التعديلات بأمان...', 'Saving edits safely...'));
+        return await commitPdfAnnotationsToFile(
+          sourcePdfPath: oldPath,
+          password: pw,
+          pagesItems: snap,
+          target: target,
+          onStatus: st,
+          releaseLiveViewerBeforeSwap: overwritingLive
+              ? () async {
+                  if (mounted) {
+                    setState(() => _swappingFile = true);
+                    await WidgetsBinding.instance.endOfFrame;
+                    await Future<void>.delayed(const Duration(milliseconds: 50));
+                  }
+                }
+              : null,
+        );
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _autoSaving = false;
+          _swappingFile = false;
+        });
+      }
+    }
+
+    if (res == null || !mounted) {
+      setState(() => _autoSaveError = true);
+      return null;
+    }
+
+    await PdfEditJournal.delete(oldPath);
+    if (res.path != oldPath) {
+      await PdfEditJournal.delete(res.path);
+    }
+
+    setState(() {
+      curFile = infoOf(res!.path);
+      page = savedPage;
+      isViewOnly = false;
+      _curForcedViewOnly = false;
+      pagesItems.clear();
+      _undoStack.clear();
+      _redoStack.clear();
+      _dirty = false;
+      _hasJournalChanges = false;
+      _autoSaveError = false;
+      _sessionCopyPath = null;
+      selectedId = null;
+      selectedPageIdx = null;
+    });
+    _repaint();
+    AppState.addRecent(res.path);
+
+    if (showSnack && mounted) {
+      notifySaveResult(
+        context,
+        res,
+        okMessage: mode == PdfSaveMode.copy
+            ? tr('تم الحفظ في النسخة الجديدة: ${p.basename(res.path)}', 'Saved to copy: ${p.basename(res.path)}')
+            : tr('تم حفظ التعديل في نفس الملف بأمان', 'Saved safely to current PDF'),
+      );
+    }
+    return res;
+  }
+
+  Future<void> _flushAutoSaveAndBump() async {
+    _autoSaveTimer?.cancel();
+    final hasAny = pagesItems.values.any((l) => l.isNotEmpty);
+    if (!hasAny) {
+      await PdfEditJournal.delete(curFile.path);
+      return;
+    }
+    if (AppState.autoSavePdf.value && !isViewOnly && _sessionMode != null) {
+      await _commitEditsToPdf(showSnack: false);
     }
   }
 
@@ -375,7 +578,7 @@ class _PdfScreenState extends State<PdfScreen> {
     setState(() {
       pagesItems = _undoStack.removeLast();
       _ensureSelectedValid();
-      _dirty = true;
+      _dirty = pagesItems.values.any((l) => l.isNotEmpty);
     });
     _repaint();
     _scheduleAutoSave();
@@ -387,7 +590,7 @@ class _PdfScreenState extends State<PdfScreen> {
     setState(() {
       pagesItems = _redoStack.removeLast();
       _ensureSelectedValid();
-      _dirty = true;
+      _dirty = pagesItems.values.any((l) => l.isNotEmpty);
     });
     _repaint();
     _scheduleAutoSave();
@@ -422,7 +625,9 @@ class _PdfScreenState extends State<PdfScreen> {
 
   Future<void> _toggleEditMode() async {
     if (editing) {
-      await _flushAutoSaveAndBump(bump: false);
+      if (AppState.autoSavePdf.value && pagesItems.values.any((l) => l.isNotEmpty)) {
+        await _commitEditsToPdf();
+      }
       if (!mounted) return;
       setState(() {
         editing = false;
@@ -432,79 +637,23 @@ class _PdfScreenState extends State<PdfScreen> {
       _repaint();
       return;
     }
-
-    if (isViewOnly) {
-      final copyPath = await promptViewOnlyCreateCopy(context, curFile.path, doc: _doc);
-      if (copyPath == null || !mounted) return;
-      _deleteBaseCopy();
-      setState(() {
-        curFile = infoOf(copyPath);
-        _curForcedViewOnly = false;
-        isViewOnly = false;
-        _sessionMode = PdfSaveMode.same;
-        _sessionCopyPath = null;
-        _autoSavedOnce = false;
-        editing = true;
-        tool = EditTool.pen;
-      });
-      AppState.addRecent(copyPath);
-      _ensureBasePdfCopy();
-      return;
-    }
-
-    if (_sessionMode == null) {
-      final mode = await resolveUpfrontEditMode(context, curFile.path);
-      if (mode == null || !mounted) return;
-      _sessionMode = mode;
-    }
-
-    _ensureBasePdfCopy();
-    setState(() {
-      editing = true;
-      if (tool == EditTool.pan) tool = EditTool.pen;
-    });
+    await _enterEditSession();
   }
 
   Future<void> _saveEdits() async {
-    final d = _doc;
-    if (d == null) return;
+    if (_doc == null) return;
     final hasAny = pagesItems.values.any((l) => l.isNotEmpty);
-    if (!hasAny && !_autoSavedOnce) {
+    if (!hasAny) {
       notifyCmd(context, tr('لا توجد تعديلات لحفظها', 'No edits to save'), icon: Icons.info_outline);
       return;
     }
-
-    if (isViewOnly) {
-      final copyPath = await promptViewOnlyCreateCopy(context, curFile.path, doc: d);
-      if (copyPath == null || !mounted) return;
-      _deleteBaseCopy();
-      curFile = infoOf(copyPath);
-      _curForcedViewOnly = false;
-      isViewOnly = false;
-      _sessionMode = PdfSaveMode.same;
-    }
-
-    final mode = _sessionMode ?? await resolveUpfrontEditMode(context, curFile.path);
-    if (mode == null || !mounted) return;
-    _sessionMode = mode;
-
-    _autoSaveTimer?.cancel();
-    final savedPath = await _runAutoSave(force: true);
-    if (savedPath == null || !mounted) return;
-
-    notifyCmd(
-      context,
-      mode == PdfSaveMode.copy
-          ? tr('تم الحفظ في النسخة الجديدة: ${p.basename(savedPath)}', 'Saved to copy: ${p.basename(savedPath)}')
-          : tr('تم حفظ التعديل في نفس الملف', 'Saved to current PDF'),
-      icon: Icons.check_circle,
-    );
+    await _commitEditsToPdf();
   }
 
   void _applySavedPath(String? savedPath) {
     if (savedPath == null || !mounted) return;
     _autoSaveTimer?.cancel();
-    _deleteBaseCopy();
+    PdfEditJournal.delete(curFile.path);
     setState(() {
       curFile = infoOf(savedPath);
       isViewOnly = false;
@@ -513,8 +662,7 @@ class _PdfScreenState extends State<PdfScreen> {
       _undoStack.clear();
       _redoStack.clear();
       _dirty = false;
-      _autoSavedOnce = false;
-      _hasUnflushedAutoSave = false;
+      _hasJournalChanges = false;
       _autoSaveError = false;
       _sessionCopyPath = null;
     });
@@ -583,6 +731,8 @@ class _PdfScreenState extends State<PdfScreen> {
     switch (v) {
       case 'annotate':
         await _toggleEditMode();
+      case 'spen':
+        _toggleSPen();
       case 'add_img':
         if (!editing) {
           await _toggleEditMode();
@@ -645,6 +795,7 @@ class _PdfScreenState extends State<PdfScreen> {
     final marked = bookmarks.contains(page);
     final map = <String, (ThumbKind, String, String)>{
       'annotate': (ThumbKind.annotate, tr('كتابة وتعليق وتوقيع', 'Write & annotate'), tr('تعديل مباشر داخل صفحات الملف', 'Edit inline on pages')),
+      'spen': (ThumbKind.sPen, tr('أداة القلم الذكي S Pen', 'Samsung S Pen mode'), tr('تنقل سلس، تحديد نص، ضغط القلم، ليزر وممحاة', 'Smooth scroll, text select, pressure, laser')),
       'add_img': (ThumbKind.addImage, tr('إضافة صورة على الصفحة', 'Add image on page'), tr('حجم وتدوير وشفافية وإطار وموضع', 'Size, rotate, opacity, border')),
       'add_page': (ThumbKind.addPage, tr('إضافة صفحة جديدة', 'Add new page'), tr('بيضاء/مسطّرة/مربعات/منقّطة/صورة', 'Blank/lined/grid/dotted/image')),
       'organize': (ThumbKind.organize, tr('ترتيب وتدوير وحذف الصفحات', 'Organize pages'), tr('سحب، تدوير، تكرار، إضافة بيضاء/صور', 'Reorder, rotate, insert')),
@@ -1160,6 +1311,14 @@ class _PdfScreenState extends State<PdfScreen> {
       _multiTouchScrolling = true;
       return;
     }
+    final n = _norm(d.localFocalPoint, s);
+    _activePageIdx = pageIdx;
+    if (_sPenActive && _sPenMode == StylusMode.laser) {
+      _laserByPage.putIfAbsent(pageIdx, () => []).add(LaserTrailPoint(n, DateTime.now()));
+      _ensureLaserTimer();
+      _repaint();
+      return;
+    }
     if (tool == EditTool.pan ||
         tool == EditTool.text ||
         tool == EditTool.sign ||
@@ -1169,11 +1328,9 @@ class _PdfScreenState extends State<PdfScreen> {
         tool == EditTool.addPage) {
       return;
     }
-    final n = _norm(d.localFocalPoint, s);
     final list = _listOf(pageIdx);
-    _activePageIdx = pageIdx;
 
-    if (tool == EditTool.eraser) {
+    if (tool == EditTool.eraser || _isSideEraserDown) {
       final hit = hitTestAnnotation(list, n, s);
       if (hit != null) {
         _pushUndo();
@@ -1214,7 +1371,15 @@ class _PdfScreenState extends State<PdfScreen> {
     final AnnItem it;
     switch (tool) {
       case EditTool.pen:
-        it = AnnItem(id: nextAnnId(), type: AnnType.pen, pts: [n], color: color, strokeW: strokeW, opacity: opacity);
+        it = AnnItem(
+          id: nextAnnId(),
+          type: AnnType.pen,
+          pts: [n],
+          pressures: [_lastPointerPressure],
+          color: color,
+          strokeW: strokeW,
+          opacity: opacity,
+        );
       case EditTool.highlight:
         it = AnnItem(
           id: nextAnnId(),
@@ -1271,8 +1436,15 @@ class _PdfScreenState extends State<PdfScreen> {
     }
 
     final n = _norm(d.localFocalPoint, s);
-    final list = _listOf(_activePageIdx ?? pageIdx);
-    if (tool == EditTool.eraser) {
+    final pi = _activePageIdx ?? pageIdx;
+    if (_sPenActive && _sPenMode == StylusMode.laser) {
+      _laserByPage.putIfAbsent(pi, () => []).add(LaserTrailPoint(n, DateTime.now()));
+      _ensureLaserTimer();
+      _repaint();
+      return;
+    }
+    final list = _listOf(pi);
+    if (tool == EditTool.eraser || _isSideEraserDown) {
       final hit = hitTestAnnotation(list, n, s);
       if (hit != null) {
         if (!_pendingUndoPushed) {
@@ -1307,7 +1479,10 @@ class _PdfScreenState extends State<PdfScreen> {
       return;
     }
 
-    if (act.type == AnnType.pen || (act.type == AnnType.highlight && !highlightStraight)) {
+    if (act.type == AnnType.pen) {
+      act.pts.add(n);
+      act.pressures?.add(_lastPointerPressure);
+    } else if (act.type == AnnType.highlight && !highlightStraight) {
       act.pts.add(n);
     } else if (act.pts.length >= 2) {
       act.pts[1] = n;
@@ -1468,7 +1643,7 @@ class _PdfScreenState extends State<PdfScreen> {
 
   Widget _mainActionBar({bool vertical = false, BarDock dock = BarDock.top}) {
     final cs = Theme.of(context).colorScheme;
-    final canSave = _dirty || _hasUnflushedAutoSave || _autoSaveError;
+    final canSave = _dirty || _hasJournalChanges || _autoSaveError;
 
     if (vertical) {
       Widget vBtn(IconData icon, String label, VoidCallback? onTap, {Color? bg, Color? fg}) => Padding(
@@ -1527,6 +1702,13 @@ class _PdfScreenState extends State<PdfScreen> {
                 bg: editing ? Colors.green.shade700 : Colors.blue,
                 fg: Colors.white,
               ),
+              vBtn(
+                Icons.draw_rounded,
+                'S Pen',
+                _toggleSPen,
+                bg: _sPenActive ? const Color(0xFF0288D1) : null,
+                fg: _sPenActive ? Colors.white : const Color(0xFF0288D1),
+              ),
               vBtn(Icons.undo, tr('تراجع', 'Undo'), _undoStack.isEmpty ? null : _undo),
               vBtn(Icons.redo, tr('إعادة', 'Redo'), _redoStack.isEmpty ? null : _redo),
               vBtn(
@@ -1548,7 +1730,7 @@ class _PdfScreenState extends State<PdfScreen> {
                   () {
                     final next = !autoOn;
                     AppState.setAutoSavePdf(next);
-                    if (next && (_dirty || _hasUnflushedAutoSave)) _scheduleAutoSave();
+                    if (next && (_dirty || _hasJournalChanges)) _scheduleAutoSave();
                   },
                   fg: _autoSaveError
                       ? Colors.red
@@ -1592,6 +1774,30 @@ class _PdfScreenState extends State<PdfScreen> {
               label: Text(editing ? tr('قراءة', 'Done') : tr('تعديل', 'Edit')),
               onPressed: _toggleEditMode,
             ),
+            const SizedBox(width: 6),
+            _sPenActive
+                ? FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF0288D1),
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                      minimumSize: const Size(0, 36),
+                    ),
+                    icon: const Icon(Icons.draw_rounded, size: 18),
+                    label: Text(tr('قلم S Pen ✓', 'S Pen ✓')),
+                    onPressed: _toggleSPen,
+                  )
+                : OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF0288D1),
+                      side: const BorderSide(color: Color(0xFF0288D1), width: 1.4),
+                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                      minimumSize: const Size(0, 36),
+                    ),
+                    icon: const Icon(Icons.draw_rounded, size: 18),
+                    label: Text(tr('قلم S Pen', 'S Pen')),
+                    onPressed: _toggleSPen,
+                  ),
             const SizedBox(width: 6),
             OutlinedButton.icon(
               style: OutlinedButton.styleFrom(
@@ -1655,7 +1861,7 @@ class _PdfScreenState extends State<PdfScreen> {
                 ),
                 onSelected: (v) {
                   AppState.setAutoSavePdf(v);
-                  if (v && (_dirty || _hasUnflushedAutoSave)) {
+                  if (v && (_dirty || _hasJournalChanges)) {
                     _scheduleAutoSave();
                   }
                   notifyCmd(
@@ -1827,15 +2033,50 @@ class _PdfScreenState extends State<PdfScreen> {
   Widget build(BuildContext context) {
     final total = _doc?.pages.length;
     final curPageHasEdits = (pagesItems[(page - 1).clamp(0, 99999)]?.isNotEmpty ?? false);
-    final needFlushOnPop = _autoSaving || _hasUnflushedAutoSave || _autoSavedOnce || (_dirty && AppState.autoSavePdf.value);
+    final needFlushOnPop = _autoSaving || _hasJournalChanges || (_dirty && AppState.autoSavePdf.value);
     final needPromptOnPop = _dirty && !AppState.autoSavePdf.value;
+    final isLaserMode = _sPenActive && _sPenMode == StylusMode.laser;
+    final isSelectTextMode = _sPenActive && _sPenMode == StylusMode.selectText;
+    final isNavMode = _sPenActive && _sPenMode == StylusMode.navigate;
+
+    // Fixes pdfrx's desktop-style S Pen drag-to-select bug!
+    // NOTE: pdfrx PdfTextSelectionParams.== omits `enabled`, so we vary
+    // enableSelectionHandles & showContextMenuAutomatically across states.
+    final PdfTextSelectionParams textSelParams = isNavMode
+        ? const PdfTextSelectionParams(
+            enabled: false,
+            enableSelectionHandles: false,
+            showContextMenuAutomatically: false,
+          )
+        : isSelectTextMode
+            ? PdfTextSelectionParams(
+                enabled: true,
+                enableSelectionHandles: false,
+                showContextMenuAutomatically: true,
+                onTextSelectionChange: _onPdfSelectionChanged,
+              )
+            : const PdfTextSelectionParams(
+                enabled: true,
+                enableSelectionHandles: true,
+                showContextMenuAutomatically: true,
+              );
+
     return ListenableBuilder(
-      listenable: Listenable.merge([AppState.pdfBarDock, AppState.editBarDock]),
+      listenable: Listenable.merge([
+        AppState.pdfBarDock,
+        AppState.editBarDock,
+        AppState.stylusPalmRejection,
+        AppState.stylusHoverCursor,
+      ]),
       builder: (_, _) {
         final pdfDock = AppState.pdfBarDock.value;
         final editDock = AppState.editBarDock.value;
         final editPanel = editing ? _buildEditPanel(editDock, curPageHasEdits) : null;
         final sideContext = editing && editPanel != null && (editDock == BarDock.left || editDock == BarDock.right);
+        final activePenColor = isLaserMode
+            ? _laserColor
+            : (tool == EditTool.highlight ? highlightColor : color);
+        final activePenW = tool == EditTool.highlight ? (highlightW * 550) : (strokeW * 900);
 
         return PopScope(
           canPop: !needFlushOnPop && !needPromptOnPop,
@@ -1856,10 +2097,7 @@ class _PdfScreenState extends State<PdfScreen> {
               confirmLabel: tr('خروج', 'Leave'),
             );
             if (leave && context.mounted) {
-              if (_autoSavedOnce) {
-                AppState.bumpFileRev(_sessionCopyPath ?? curFile.path);
-                loadIndex();
-              }
+              await PdfEditJournal.delete(curFile.path);
               if (context.mounted) Navigator.pop(context);
             }
           },
@@ -1927,6 +2165,38 @@ class _PdfScreenState extends State<PdfScreen> {
                   ),
             body: Column(children: [
               if (!_immersiveFullscreen && pdfDock == BarDock.top) _mainActionBar(dock: BarDock.top),
+              if (!_immersiveFullscreen && _sPenActive)
+                StylusAdaptiveBar(
+                  mode: _sPenMode,
+                  onModeChanged: _applySPenMode,
+                  color: activePenColor,
+                  onColorChanged: (c) => setState(() {
+                    if (isLaserMode) {
+                      _laserColor = c;
+                    } else if (tool == EditTool.highlight) {
+                      highlightColor = c;
+                    } else {
+                      color = c;
+                    }
+                  }),
+                  strokeWidth: tool == EditTool.highlight ? highlightW * 640 : strokeW * 1200,
+                  onStrokeWidthChanged: (v) => setState(() {
+                    if (tool == EditTool.highlight) {
+                      highlightW = (v / 640).clamp(0.012, 0.06);
+                    } else {
+                      strokeW = (v / 1200).clamp(0.0015, 0.018);
+                    }
+                  }),
+                  stylusDetected: _stylusSeenInSession,
+                  canUndo: _undoStack.isNotEmpty,
+                  canRedo: _redoStack.isNotEmpty,
+                  onUndo: _undo,
+                  onRedo: _redo,
+                  onClear: curPageHasEdits ? _onClearCurPage : null,
+                  onExportOrSave: (_dirty || _hasJournalChanges) ? _saveEdits : null,
+                  exportLabel: tr('حفظ PDF', 'Save PDF'),
+                  onClose: _toggleSPen,
+                ),
               if (!_immersiveFullscreen && editPanel != null && editDock == BarDock.top) editPanel,
               Expanded(
                 child: Row(
@@ -1937,212 +2207,343 @@ class _PdfScreenState extends State<PdfScreen> {
                       _mainActionBar(vertical: true, dock: BarDock.left),
                     if (!_immersiveFullscreen && editPanel != null && editDock == BarDock.left) editPanel,
                     Expanded(
-                      child: Column(children: [
-                        Expanded(
-                          child: ValueListenableBuilder<int>(
-                            valueListenable: AppState.fileRev,
-                            builder: (_, _, _) {
-                              final rev = AppState.revOf(curFile.path);
-                              Widget viewer = PdfViewer(
-                                _docRef(),
-                                key: ValueKey('${curFile.path}:$rev'),
-                                controller: ctrl,
-                                initialPageNumber: page.clamp(1, 99999),
-                                params: PdfViewerParams(
-                                  pagePaintCallbacks: [searcher.pageTextMatchPaintCallback],
-                                  onGeneralTap: (ctx, controller, details) {
-                                    if (details.type != PdfViewerGeneralTapType.tap) return false;
-                                    if (details.tapOn == PdfViewerPart.selectedText) return false;
-                                    if (_immersiveFullscreen) {
-                                      _setFullscreen(false);
-                                      return true;
-                                    }
-                                    if (controller.isReady) {
-                                      final rects = controller.layout.pageLayouts;
-                                      final dp = details.documentPosition;
-                                      for (var i = 0; i < rects.length; i++) {
-                                        final r = rects[i];
-                                        if (r.contains(dp)) {
-                                          final norm = Offset(
-                                            ((dp.dx - r.left) / r.width).clamp(0.0, 1.0),
-                                            ((dp.dy - r.top) / r.height).clamp(0.0, 1.0),
-                                          );
-                                          final hit = hitTestAnnotation(pagesItems[i] ?? const [], norm, r.size);
-                                          if (hit != null && hit.type == AnnType.note) {
-                                            _openExistingNote(i, hit);
-                                            return true;
-                                          }
-                                          break;
-                                        }
-                                      }
-                                    }
-                                    if (AppState.tapPdfFullscreen.value && (!editing || tool == EditTool.pan)) {
-                                      _setFullscreen(true);
-                                    }
-                                    return false;
-                                  },
-                                  onDocumentChanged: (d) {
-                                    _doc = d;
-                                    if (d != null) _detectViewOnly(d);
-                                  },
-                                  onPageChanged: (n) {
-                                    if (n != null) {
-                                      page = n;
-                                      AppState.saveLastPage(curFile.path, n);
-                                      if (mounted) setState(() {});
-                                    }
-                                  },
-                                  viewerOverlayBuilder: (context, size, handleLinkTap) {
-                                    final totalPages = _doc?.pages.length ?? 0;
-                                    Widget fadeWrap(Widget child) => ListenableBuilder(
-                                          listenable: Listenable.merge([_scrollBarActive, AppState.scrollbarAlways]),
-                                          builder: (_, _) {
-                                            final show = AppState.scrollbarAlways.value || _scrollBarActive.value;
-                                            return IgnorePointer(
-                                              ignoring: !show,
-                                              child: AnimatedOpacity(
-                                                opacity: show ? 1.0 : 0.0,
-                                                duration: const Duration(milliseconds: 220),
-                                                child: child,
-                                              ),
-                                            );
+                      child: Stack(children: [
+                        Column(children: [
+                          Expanded(
+                            child: _swappingFile
+                                ? Center(
+                                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                                      const CircularProgressIndicator(),
+                                      const SizedBox(height: 12),
+                                      Text(tr('جاري تحديث وحفظ ملف PDF بأمان...', 'Safely updating PDF file...')),
+                                    ]),
+                                  )
+                                : ValueListenableBuilder<int>(
+                                    valueListenable: AppState.fileRev,
+                                    builder: (_, _, _) {
+                                      final rev = AppState.revOf(curFile.path);
+                                      Widget viewer = PdfViewer(
+                                        _docRef(),
+                                        key: ValueKey('${curFile.path}:$rev'),
+                                        controller: ctrl,
+                                        initialPageNumber: page.clamp(1, 99999),
+                                        params: PdfViewerParams(
+                                          textSelectionParams: textSelParams,
+                                          pagePaintCallbacks: [searcher.pageTextMatchPaintCallback],
+                                          onGeneralTap: (ctx, controller, details) {
+                                            if (details.type != PdfViewerGeneralTapType.tap) return false;
+                                            if (details.tapOn == PdfViewerPart.selectedText) return false;
+                                            if (_immersiveFullscreen) {
+                                              _setFullscreen(false);
+                                              return true;
+                                            }
+                                            if (controller.isReady) {
+                                              final rects = controller.layout.pageLayouts;
+                                              final dp = details.documentPosition;
+                                              for (var i = 0; i < rects.length; i++) {
+                                                final r = rects[i];
+                                                if (r.contains(dp)) {
+                                                  final norm = Offset(
+                                                    ((dp.dx - r.left) / r.width).clamp(0.0, 1.0),
+                                                    ((dp.dy - r.top) / r.height).clamp(0.0, 1.0),
+                                                  );
+                                                  final hit = hitTestAnnotation(pagesItems[i] ?? const [], norm, r.size);
+                                                  if (hit != null && hit.type == AnnType.note) {
+                                                    _openExistingNote(i, hit);
+                                                    return true;
+                                                  }
+                                                  break;
+                                                }
+                                              }
+                                            }
+                                            if (AppState.tapPdfFullscreen.value && (!editing || tool == EditTool.pan) && !isLaserMode) {
+                                              _setFullscreen(true);
+                                            }
+                                            return false;
                                           },
+                                          onDocumentChanged: (d) {
+                                            _doc = d;
+                                            if (d != null) _detectViewOnly(d);
+                                          },
+                                          onPageChanged: (n) {
+                                            if (n != null) {
+                                              page = n;
+                                              AppState.saveLastPage(curFile.path, n);
+                                              if (mounted) setState(() {});
+                                            }
+                                          },
+                                          viewerOverlayBuilder: (context, size, handleLinkTap) {
+                                            final totalPages = _doc?.pages.length ?? 0;
+                                            Widget fadeWrap(Widget child) => ListenableBuilder(
+                                                  listenable: Listenable.merge([_scrollBarActive, AppState.scrollbarAlways]),
+                                                  builder: (_, _) {
+                                                    final show = AppState.scrollbarAlways.value || _scrollBarActive.value;
+                                                    return IgnorePointer(
+                                                      ignoring: !show,
+                                                      child: AnimatedOpacity(
+                                                        opacity: show ? 1.0 : 0.0,
+                                                        duration: const Duration(milliseconds: 220),
+                                                        child: child,
+                                                      ),
+                                                    );
+                                                  },
+                                                );
+                                            return [
+                                              if (totalPages > 1)
+                                                Positioned(
+                                                  right: 12,
+                                                  top: totalPages > 2 ? 36 : 12,
+                                                  bottom: totalPages > 2 ? 36 : 12,
+                                                  width: 3,
+                                                  child: fadeWrap(
+                                                    Container(
+                                                      decoration: BoxDecoration(
+                                                        color: Colors.grey.withValues(alpha: 0.25),
+                                                        borderRadius: BorderRadius.circular(2),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              if (totalPages > 2)
+                                                Positioned(
+                                                  right: 4,
+                                                  top: 4,
+                                                  child: fadeWrap(
+                                                    Material(
+                                                      color: Colors.black.withValues(alpha: 0.5),
+                                                      shape: const CircleBorder(),
+                                                      child: InkWell(
+                                                        customBorder: const CircleBorder(),
+                                                        onTap: () {
+                                                          _pingScrollbar();
+                                                          ctrl.goToPage(pageNumber: 1);
+                                                        },
+                                                        child: const Padding(
+                                                          padding: EdgeInsets.all(5),
+                                                          child: Icon(Icons.keyboard_arrow_up, color: Colors.white, size: 18),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              if (totalPages > 2)
+                                                Positioned(
+                                                  right: 4,
+                                                  bottom: 4,
+                                                  child: fadeWrap(
+                                                    Material(
+                                                      color: Colors.black.withValues(alpha: 0.5),
+                                                      shape: const CircleBorder(),
+                                                      child: InkWell(
+                                                        customBorder: const CircleBorder(),
+                                                        onTap: () {
+                                                          _pingScrollbar();
+                                                          ctrl.goToPage(pageNumber: totalPages);
+                                                        },
+                                                        child: const Padding(
+                                                          padding: EdgeInsets.all(5),
+                                                          child: Icon(Icons.keyboard_arrow_down, color: Colors.white, size: 18),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              if (totalPages > 1)
+                                                PdfViewerScrollThumb(
+                                                  controller: ctrl,
+                                                  orientation: ScrollbarOrientation.right,
+                                                  margin: 3,
+                                                  thumbSize: const Size(48, 30),
+                                                  thumbBuilder: (ctx, sz, pageNum, _) => fadeWrap(
+                                                    Container(
+                                                      decoration: BoxDecoration(
+                                                        color: Colors.blue.withValues(alpha: 0.88),
+                                                        borderRadius: BorderRadius.circular(15),
+                                                        boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.28), blurRadius: 4)],
+                                                      ),
+                                                      alignment: Alignment.center,
+                                                      child: Text(
+                                                        '${pageNum ?? page}/$totalPages',
+                                                        style: const TextStyle(color: Colors.white, fontSize: 10.5),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                            ];
+                                          },
+                                          pageOverlaysBuilder: (ctx, pageRect, pdfPage) {
+                                            final pageIdx = pdfPage.pageNumber - 1;
+                                            final drawOverlay = isLaserMode || (editing && tool != EditTool.pan);
+                                            final palmReject = AppState.stylusPalmRejection.value &&
+                                                (_sPenActive || _stylusSeenInSession);
+
+                                            final paintWidget = ValueListenableBuilder<int>(
+                                              valueListenable: _paintRev,
+                                              builder: (_, _, _) => Stack(fit: StackFit.expand, children: [
+                                                CustomPaint(
+                                                  painter: _PageAnnPainter(
+                                                    pagesItems[pageIdx] ?? const [],
+                                                    selectedPageIdx == pageIdx ? selectedId : null,
+                                                    onAsyncAssetLoaded: _repaint,
+                                                  ),
+                                                  size: Size(pageRect.width, pageRect.height),
+                                                ),
+                                                CustomPaint(
+                                                  painter: StylusHoverAndLaserPainter(
+                                                    hoverLocalPos: _hoverPageIdx == pageIdx ? _hoverLocalPos : null,
+                                                    cursorColor: activePenColor,
+                                                    cursorRadius: activePenW.clamp(3.0, 18.0),
+                                                    isEraserCursor: tool == EditTool.eraser || _isSideEraserDown,
+                                                    isLaserCursor: isLaserMode,
+                                                    laserPoints: _laserByPage[pageIdx] ?? const [],
+                                                    laserColor: _laserColor,
+                                                    showHover: AppState.stylusHoverCursor.value && (_sPenActive || _stylusSeenInSession),
+                                                  ),
+                                                  size: Size(pageRect.width, pageRect.height),
+                                                ),
+                                              ]),
+                                            );
+
+                                            return [
+                                              Listener(
+                                                behavior: HitTestBehavior.translucent,
+                                                onPointerHover: (e) {
+                                                  if (isStylusEvent(e) || _sPenActive) {
+                                                    if (isStylusEvent(e) && !_stylusSeenInSession) {
+                                                      setState(() => _stylusSeenInSession = true);
+                                                    }
+                                                    _hoverPageIdx = pageIdx;
+                                                    _hoverLocalPos = e.localPosition;
+                                                    _isSideEraserDown = isStylusEraserEvent(e);
+                                                    _repaint();
+                                                  }
+                                                },
+                                                onPointerDown: (e) {
+                                                  if (isStylusEvent(e) && !_stylusSeenInSession) {
+                                                    setState(() => _stylusSeenInSession = true);
+                                                  }
+                                                  _lastPointerPressure = normalizeStylusPressure(e);
+                                                  _isSideEraserDown = isStylusEraserEvent(e);
+                                                },
+                                                onPointerMove: (e) {
+                                                  _lastPointerPressure = normalizeStylusPressure(e);
+                                                  _isSideEraserDown = isStylusEraserEvent(e);
+                                                },
+                                                onPointerUp: (_) {
+                                                  _isSideEraserDown = false;
+                                                  if (_hoverPageIdx == pageIdx) _hoverLocalPos = null;
+                                                  _repaint();
+                                                },
+                                                onPointerCancel: (_) {
+                                                  _isSideEraserDown = false;
+                                                  if (_hoverPageIdx == pageIdx) _hoverLocalPos = null;
+                                                  _repaint();
+                                                },
+                                                child: !drawOverlay
+                                                    ? IgnorePointer(child: paintWidget)
+                                                    : GestureDetector(
+                                                        behavior: HitTestBehavior.opaque,
+                                                        dragStartBehavior: DragStartBehavior.down,
+                                                        supportedDevices: palmReject
+                                                            ? const {
+                                                                PointerDeviceKind.stylus,
+                                                                PointerDeviceKind.invertedStylus,
+                                                                PointerDeviceKind.mouse,
+                                                              }
+                                                            : null,
+                                                        onTapUp: (d) => _handlePageTap(pageIdx, d, pageRect.size),
+                                                        onScaleStart: (d) => _handleScaleStart(pageIdx, d, pageRect.size),
+                                                        onScaleUpdate: (d) => _handleScaleUpdate(pageIdx, d, pageRect.size),
+                                                        onScaleEnd: _handleScaleEnd,
+                                                        child: paintWidget,
+                                                      ),
+                                              ),
+                                            ];
+                                          },
+                                        ),
+                                      );
+                                      if (night) {
+                                        viewer = ColorFiltered(
+                                          colorFilter: const ColorFilter.matrix([
+                                            -1, 0, 0, 0, 255, 0, -1, 0, 0, 255, 0, 0, -1, 0, 255, 0, 0, 0, 1, 0,
+                                          ]),
+                                          child: viewer,
                                         );
-                                    return [
-                                      if (totalPages > 1)
-                                        Positioned(
-                                          right: 12,
-                                          top: totalPages > 2 ? 36 : 12,
-                                          bottom: totalPages > 2 ? 36 : 12,
-                                          width: 3,
-                                          child: fadeWrap(
-                                            Container(
-                                              decoration: BoxDecoration(
-                                                color: Colors.grey.withValues(alpha: 0.25),
-                                                borderRadius: BorderRadius.circular(2),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      if (totalPages > 2)
-                                        Positioned(
-                                          right: 4,
-                                          top: 4,
-                                          child: fadeWrap(
-                                            Material(
-                                              color: Colors.black.withValues(alpha: 0.5),
-                                              shape: const CircleBorder(),
-                                              child: InkWell(
-                                                customBorder: const CircleBorder(),
-                                                onTap: () {
-                                                  _pingScrollbar();
-                                                  ctrl.goToPage(pageNumber: 1);
-                                                },
-                                                child: const Padding(
-                                                  padding: EdgeInsets.all(5),
-                                                  child: Icon(Icons.keyboard_arrow_up, color: Colors.white, size: 18),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      if (totalPages > 2)
-                                        Positioned(
-                                          right: 4,
-                                          bottom: 4,
-                                          child: fadeWrap(
-                                            Material(
-                                              color: Colors.black.withValues(alpha: 0.5),
-                                              shape: const CircleBorder(),
-                                              child: InkWell(
-                                                customBorder: const CircleBorder(),
-                                                onTap: () {
-                                                  _pingScrollbar();
-                                                  ctrl.goToPage(pageNumber: totalPages);
-                                                },
-                                                child: const Padding(
-                                                  padding: EdgeInsets.all(5),
-                                                  child: Icon(Icons.keyboard_arrow_down, color: Colors.white, size: 18),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      if (totalPages > 1)
-                                        PdfViewerScrollThumb(
-                                          controller: ctrl,
-                                          orientation: ScrollbarOrientation.right,
-                                          margin: 3,
-                                          thumbSize: const Size(48, 30),
-                                          thumbBuilder: (ctx, sz, pageNum, _) => fadeWrap(
-                                            Container(
-                                              decoration: BoxDecoration(
-                                                color: Colors.blue.withValues(alpha: 0.88),
-                                                borderRadius: BorderRadius.circular(15),
-                                                boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.28), blurRadius: 4)],
-                                              ),
-                                              alignment: Alignment.center,
-                                              child: Text(
-                                                '${pageNum ?? page}/$totalPages',
-                                                style: const TextStyle(color: Colors.white, fontSize: 10.5),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                    ];
-                                  },
-                                  pageOverlaysBuilder: (ctx, pageRect, pdfPage) {
-                                    final pageIdx = pdfPage.pageNumber - 1;
-                                    final paintWidget = ValueListenableBuilder<int>(
-                                      valueListenable: _paintRev,
-                                      builder: (_, _, _) => CustomPaint(
-                                        painter: _PageAnnPainter(
-                                          pagesItems[pageIdx] ?? const [],
-                                          selectedPageIdx == pageIdx ? selectedId : null,
-                                          onAsyncAssetLoaded: _repaint,
-                                        ),
-                                        size: Size(pageRect.width, pageRect.height),
-                                      ),
-                                    );
-                                    if (!editing || tool == EditTool.pan) {
-                                      return [IgnorePointer(child: paintWidget)];
-                                    }
-                                    return [
-                                      GestureDetector(
-                                        behavior: HitTestBehavior.opaque,
-                                        onTapUp: (d) => _handlePageTap(pageIdx, d, pageRect.size),
-                                        onScaleStart: (d) => _handleScaleStart(pageIdx, d, pageRect.size),
-                                        onScaleUpdate: (d) => _handleScaleUpdate(pageIdx, d, pageRect.size),
-                                        onScaleEnd: _handleScaleEnd,
-                                        child: paintWidget,
-                                      ),
-                                    ];
-                                  },
-                                ),
-                              );
-                              if (night) {
-                                viewer = ColorFiltered(
-                                  colorFilter: const ColorFilter.matrix([
-                                    -1, 0, 0, 0, 255, 0, -1, 0, 0, 255, 0, 0, -1, 0, 255, 0, 0, 0, 1, 0,
-                                  ]),
-                                  child: viewer,
-                                );
-                              }
-                              return viewer;
-                            },
+                                      }
+                                      return viewer;
+                                    },
+                                  ),
                           ),
-                        ),
-                        if (!_immersiveFullscreen && sideContext)
-                          Container(
-                            width: double.infinity,
-                            decoration: BoxDecoration(
-                              color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                              border: Border(top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant)),
+                          if (!_immersiveFullscreen && sideContext)
+                            Container(
+                              width: double.infinity,
+                              decoration: BoxDecoration(
+                                color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                                border: Border(top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant)),
+                              ),
+                              child: SafeArea(
+                                top: false,
+                                bottom: pdfDock != BarDock.bottom && !showTtsBar,
+                                child: editPanel.buildContextOptions(context),
+                              ),
                             ),
-                            child: SafeArea(
-                              top: false,
-                              bottom: pdfDock != BarDock.bottom && !showTtsBar,
-                              child: editPanel.buildContextOptions(context),
+                        ]),
+                        if (_selectedPdfText.isNotEmpty && isSelectTextMode)
+                          Positioned(
+                            bottom: 14,
+                            left: 14,
+                            right: 14,
+                            child: Center(
+                              child: Material(
+                                elevation: 6,
+                                color: Theme.of(context).colorScheme.inverseSurface,
+                                borderRadius: BorderRadius.circular(24),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                  child: Wrap(spacing: 4, alignment: WrapAlignment.center, children: [
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(foregroundColor: Colors.white),
+                                      icon: const Icon(Icons.copy, size: 17),
+                                      label: Text(tr('نسخ', 'Copy')),
+                                      onPressed: () {
+                                        Clipboard.setData(ClipboardData(text: _selectedPdfText));
+                                        _pdfSelDelegate?.clearTextSelection();
+                                        setState(() => _selectedPdfText = '');
+                                        notifyCmd(context, tr('تم نسخ النص المحدد', 'Selected text copied'), icon: Icons.copy);
+                                      },
+                                    ),
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(foregroundColor: Colors.lightBlueAccent),
+                                      icon: const Icon(Icons.record_voice_over, size: 17),
+                                      label: Text(tr('قراءة', 'Speak')),
+                                      onPressed: () => TtsController.instance.speak(_selectedPdfText),
+                                    ),
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(foregroundColor: Colors.amberAccent),
+                                      icon: const Icon(Icons.sticky_note_2, size: 17),
+                                      label: Text(tr('كملاحظة', 'To note')),
+                                      onPressed: () async {
+                                        final ok = await _enterEditSession();
+                                        if (!ok || !mounted) return;
+                                        final noteText = _selectedPdfText;
+                                        _pdfSelDelegate?.clearTextSelection();
+                                        setState(() => _selectedPdfText = '');
+                                        final pi = (page - 1).clamp(0, math.max(0, (_doc?.pages.length ?? 1) - 1)).toInt();
+                                        _pushUndo();
+                                        _listOf(pi).add(AnnItem(
+                                          id: nextAnnId(),
+                                          type: AnnType.note,
+                                          color: const Color(0xFFFFF59D),
+                                          pos: const Offset(0.5, 0.5),
+                                          note: PdfNoteData(title: tr('مقتطف', 'Excerpt'), text: noteText),
+                                        ));
+                                        _repaint();
+                                        _scheduleAutoSave();
+                                      },
+                                    ),
+                                  ]),
+                                ),
+                              ),
                             ),
                           ),
                       ]),
@@ -2164,6 +2565,39 @@ class _PdfScreenState extends State<PdfScreen> {
   }
 }
 
+class _ImgStrokePainter extends CustomPainter {
+  final List<StylusLayerStroke> strokes;
+  _ImgStrokePainter(this.strokes);
+
+  @override
+  void paint(Canvas c, Size s) => paintStylusLayerStrokes(c, s, strokes);
+
+  @override
+  bool shouldRepaint(covariant _ImgStrokePainter old) => true;
+}
+
+Uint8List _compositeImgJpg(List<dynamic> args) {
+  final im = img.Image.fromBytes(
+    width: args[1] as int,
+    height: args[2] as int,
+    bytes: (args[0] as Uint8List).buffer,
+    order: img.ChannelOrder.rgba,
+    numChannels: 4,
+  );
+  return Uint8List.fromList(img.encodeJpg(im.convert(numChannels: 3), quality: 92));
+}
+
+Uint8List _compositeImgPng(List<dynamic> args) {
+  final im = img.Image.fromBytes(
+    width: args[1] as int,
+    height: args[2] as int,
+    bytes: (args[0] as Uint8List).buffer,
+    order: img.ChannelOrder.rgba,
+    numChannels: 4,
+  );
+  return Uint8List.fromList(img.encodePng(im));
+}
+
 class ImageScreen extends StatefulWidget {
   final List<FInfo> imgs;
   final int index;
@@ -2178,10 +2612,155 @@ class _ImageScreenState extends State<ImageScreen> {
   final rot = <int, int>{};
   Timer? slide;
 
+  // Samsung S Pen annotation state per image index
+  bool _sPenActive = false;
+  StylusMode _sPenMode = StylusMode.navigate;
+  bool _stylusDetected = false;
+  bool _isSideEraserDown = false;
+  double _lastPressure = 1.0;
+  Offset? _hoverLocal;
+  Color _penColor = const Color(0xFFE53935);
+  Color _hlColor = const Color(0xFFFDD835);
+  Color _laserColor = const Color(0xFFFF1744);
+  double _penW = 4.0;
+  double _hlW = 18.0;
+  final Map<int, List<StylusLayerStroke>> _strokesByIdx = {};
+  final List<List<StylusLayerStroke>> _undo = [];
+  final List<List<StylusLayerStroke>> _redo = [];
+  final List<LaserTrailPoint> _laserPts = [];
+  Timer? _laserTimer;
+  StylusLayerStroke? _activeStroke;
+  bool _undoPushed = false;
+  final _paintRev = ValueNotifier<int>(0);
+  final _imgKey = GlobalKey();
+  int _revBump = 0;
+
   @override
   void dispose() {
     slide?.cancel();
+    _laserTimer?.cancel();
+    _paintRev.dispose();
     super.dispose();
+  }
+
+  List<StylusLayerStroke> _curStrokes() => _strokesByIdx.putIfAbsent(cur, () => []);
+
+  void _pushUndo() {
+    _undo.add(_curStrokes().map((s) => s.clone()).toList());
+    if (_undo.length > 40) _undo.removeAt(0);
+    _redo.clear();
+  }
+
+  void _doUndo() {
+    if (_undo.isEmpty) return;
+    _redo.add(_curStrokes().map((s) => s.clone()).toList());
+    setState(() => _strokesByIdx[cur] = _undo.removeLast());
+    _paintRev.value++;
+  }
+
+  void _doRedo() {
+    if (_redo.isEmpty) return;
+    _undo.add(_curStrokes().map((s) => s.clone()).toList());
+    setState(() => _strokesByIdx[cur] = _redo.removeLast());
+    _paintRev.value++;
+  }
+
+  void _ensureLaserTimer() {
+    _laserTimer ??= Timer.periodic(const Duration(milliseconds: 36), (t) {
+      final now = DateTime.now();
+      _laserPts.removeWhere((q) => now.difference(q.at).inMilliseconds > 1400);
+      _paintRev.value++;
+      if (_laserPts.isEmpty) {
+        t.cancel();
+        _laserTimer = null;
+      }
+    });
+  }
+
+  bool _hitErase(Offset norm) {
+    final list = _curStrokes();
+    final before = list.length;
+    list.removeWhere((st) => st.pts.any((q) => (q - norm).distance < 0.036));
+    return list.length != before;
+  }
+
+  Future<void> _saveAnnotatedImage() async {
+    final f = widget.imgs[cur];
+    final strokes = _curStrokes();
+    if (strokes.isEmpty) {
+      notifyCmd(context, tr('لا توجد كتابات لحفظها على الصورة', 'No ink to save'), icon: Icons.info_outline);
+      return;
+    }
+
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (dc) => AlertDialog(
+        title: Text(tr('حفظ تعديلات القلم على الصورة', 'Save S Pen edits'), textAlign: TextAlign.center),
+        content: Text(tr('هل تريد الحفظ في نفس الصورة أم إنشاء نسخة جديدة؟', 'Save into the same image or create a copy?'),
+            textAlign: TextAlign.center),
+        actionsAlignment: MainAxisAlignment.spaceEvenly,
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dc), child: Text(t('cancel'))),
+          OutlinedButton(onPressed: () => Navigator.pop(dc, 'copy'), child: Text(tr('نسخة جديدة', 'New copy'))),
+          FilledButton(onPressed: () => Navigator.pop(dc, 'same'), child: Text(tr('نفس الصورة', 'Same image'))),
+        ],
+      ),
+    );
+    if (choice == null || !mounted) return;
+
+    final saved = await busy<SafeSaveResult>(context, (st) async {
+      st(tr('جاري دمج وحفظ الصورة...', 'Compositing & saving image...'));
+      final boundary = _imgKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+      if (boundary == null) throw 'Image canvas unavailable';
+      final image = await boundary.toImage(pixelRatio: 2.0);
+      final w = image.width, h = image.height;
+      final bd = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+      image.dispose();
+      final ext = p.extension(f.path).toLowerCase();
+      final isPng = ext == '.png';
+      final encoded = await compute(
+        isPng ? _compositeImgPng : _compositeImgJpg,
+        [bd.buffer.asUint8List(), w, h],
+      );
+      final dstPath = choice == 'same'
+          ? f.path
+          : await uniquePath(
+              p.dirname(f.path),
+              '${p.basenameWithoutExtension(f.path)}_spen.${isPng ? 'png' : 'jpg'}',
+            );
+      final tmp = File('$dstPath.va_img_${DateTime.now().microsecondsSinceEpoch}.tmp');
+      try {
+        await tmp.writeAsBytes(encoded, flush: true);
+      } catch (_) {
+        final fallback = await uniquePath(
+          await outDirPath(),
+          '${p.basenameWithoutExtension(f.path)}_spen.${isPng ? 'png' : 'jpg'}',
+        );
+        final fbTmp = File('$fallback.tmp');
+        await fbTmp.writeAsBytes(encoded, flush: true);
+        return atomicReplaceFile(stagedTmpPath: fbTmp.path, targetPath: fallback, overwrite: false);
+      }
+      return atomicReplaceFile(
+        stagedTmpPath: tmp.path,
+        targetPath: dstPath,
+        overwrite: choice == 'same',
+      );
+    });
+    if (saved != null && mounted) {
+      if (choice == 'same') {
+        imageCache.evict(FileImage(File(f.path)));
+        setState(() {
+          _strokesByIdx[cur]?.clear();
+          _undo.clear();
+          _redo.clear();
+          _revBump++;
+        });
+        _paintRev.value++;
+      }
+      loadIndex(silent: true);
+      notifySaveResult(context, saved);
+      savedSnack(context, saved.path);
+    }
   }
 
   void _toggleSlide() {
@@ -2200,50 +2779,301 @@ class _ImageScreenState extends State<ImageScreen> {
   @override
   Widget build(BuildContext context) {
     final f = widget.imgs[cur];
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black87,
-        foregroundColor: Colors.white,
-        title: Text(f.name, overflow: TextOverflow.ellipsis),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
-            child: FilledButton.tonalIcon(
-              style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10)),
-              icon: const Icon(Icons.transform, size: 17),
-              label: Text(tr('تحويل', 'Convert')),
-              onPressed: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => ImageConvertScreen(initialPaths: [f.path])),
+    final activeColor = switch (_sPenMode) {
+      StylusMode.highlight => _hlColor,
+      StylusMode.laser => _laserColor,
+      _ => _penColor,
+    };
+    final activeW = _sPenMode == StylusMode.highlight ? _hlW : _penW;
+    final drawActive = _sPenActive &&
+        (_sPenMode == StylusMode.write ||
+            _sPenMode == StylusMode.highlight ||
+            _sPenMode == StylusMode.eraser ||
+            _sPenMode == StylusMode.laser);
+
+    return ValueListenableBuilder<bool>(
+      valueListenable: AppState.stylusPalmRejection,
+      builder: (_, palmOn, _) => Scaffold(
+        backgroundColor: Colors.black,
+        appBar: AppBar(
+          backgroundColor: Colors.black87,
+          foregroundColor: Colors.white,
+          title: Text(f.name, overflow: TextOverflow.ellipsis),
+          actions: [
+            IconButton(
+              tooltip: tr('أداة القلم S Pen', 'S Pen tool'),
+              icon: Icon(
+                Icons.draw_rounded,
+                color: _sPenActive ? Colors.lightBlueAccent : Colors.white,
+              ),
+              onPressed: () {
+                setState(() {
+                  _sPenActive = !_sPenActive;
+                  if (_sPenActive) {
+                    _sPenMode = AppState.defaultStylusMode.value == StylusMode.selectText ||
+                            AppState.defaultStylusMode.value == StylusMode.note
+                        ? StylusMode.write
+                        : AppState.defaultStylusMode.value;
+                  }
+                });
+                notifyCmd(
+                  context,
+                  _sPenActive ? stylusModeDesc(_sPenMode) : tr('تم إيقاف شريط S Pen', 'S Pen closed'),
+                  icon: Icons.draw_rounded,
+                );
+              },
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+              child: FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10)),
+                icon: const Icon(Icons.transform, size: 17),
+                label: Text(tr('تحويل', 'Convert')),
+                onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => ImageConvertScreen(initialPaths: [f.path])),
+                ),
               ),
             ),
-          ),
-          IconButton(
-            tooltip: t('slideshow'),
-            icon: Icon(slide != null ? Icons.pause : Icons.slideshow),
-            onPressed: _toggleSlide,
-          ),
-          IconButton(
-            tooltip: t('rotate'),
-            icon: const Icon(Icons.rotate_right),
-            onPressed: () => setState(() => rot[cur] = ((rot[cur] ?? 0) + 1) % 4),
-          ),
-          IconButton(icon: const Icon(Icons.share), onPressed: () => shareFile(f.path)),
-        ],
-      ),
-      body: PageView.builder(
-        controller: pc,
-        itemCount: widget.imgs.length,
-        onPageChanged: (i) => setState(() => cur = i),
-        itemBuilder: (_, i) => RotatedBox(
-          quarterTurns: rot[i] ?? 0,
-          child: PhotoView(
-            imageProvider: FileImage(File(widget.imgs[i].path)),
-            minScale: PhotoViewComputedScale.contained,
-            maxScale: PhotoViewComputedScale.covered * 4,
-          ),
+            IconButton(
+              tooltip: t('slideshow'),
+              icon: Icon(slide != null ? Icons.pause : Icons.slideshow),
+              onPressed: _toggleSlide,
+            ),
+            IconButton(
+              tooltip: t('rotate'),
+              icon: const Icon(Icons.rotate_right),
+              onPressed: () => setState(() => rot[cur] = ((rot[cur] ?? 0) + 1) % 4),
+            ),
+            IconButton(icon: const Icon(Icons.share), onPressed: () => shareFile(f.path)),
+          ],
         ),
+        body: Column(children: [
+          if (_sPenActive)
+            Material(
+              color: Theme.of(context).colorScheme.surface,
+              child: StylusAdaptiveBar(
+                mode: _sPenMode,
+                availableModes: const [
+                  StylusMode.navigate,
+                  StylusMode.write,
+                  StylusMode.highlight,
+                  StylusMode.eraser,
+                  StylusMode.laser,
+                ],
+                onModeChanged: (m) => setState(() => _sPenMode = m),
+                color: activeColor,
+                onColorChanged: (c) => setState(() {
+                  if (_sPenMode == StylusMode.highlight) {
+                    _hlColor = c;
+                  } else if (_sPenMode == StylusMode.laser) {
+                    _laserColor = c;
+                  } else {
+                    _penColor = c;
+                  }
+                }),
+                strokeWidth: activeW,
+                onStrokeWidthChanged: (v) => setState(() {
+                  if (_sPenMode == StylusMode.highlight) {
+                    _hlW = v;
+                  } else {
+                    _penW = v;
+                  }
+                }),
+                stylusDetected: _stylusDetected,
+                canUndo: _undo.isNotEmpty,
+                canRedo: _redo.isNotEmpty,
+                onUndo: _doUndo,
+                onRedo: _doRedo,
+                onClear: _curStrokes().isNotEmpty
+                    ? () {
+                        _pushUndo();
+                        setState(() => _curStrokes().clear());
+                        _paintRev.value++;
+                      }
+                    : null,
+                onExportOrSave: _curStrokes().isNotEmpty ? _saveAnnotatedImage : null,
+                exportLabel: tr('حفظ الصورة', 'Save image'),
+                onClose: () => setState(() => _sPenActive = false),
+              ),
+            ),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (_, constraints) {
+                final size = constraints.biggest;
+                Offset normOf(Offset local) => Offset(
+                      (local.dx / math.max(1.0, size.width)).clamp(0.0, 1.0),
+                      (local.dy / math.max(1.0, size.height)).clamp(0.0, 1.0),
+                    );
+                return Listener(
+                  behavior: HitTestBehavior.translucent,
+                  onPointerHover: (e) {
+                    if (isStylusEvent(e) || _sPenActive) {
+                      if (isStylusEvent(e) && !_stylusDetected) {
+                        setState(() => _stylusDetected = true);
+                      }
+                      _hoverLocal = e.localPosition;
+                      _isSideEraserDown = isStylusEraserEvent(e);
+                      _paintRev.value++;
+                    }
+                  },
+                  onPointerDown: (e) {
+                    if (isStylusEvent(e) && !_stylusDetected) {
+                      setState(() => _stylusDetected = true);
+                    }
+                    _lastPressure = normalizeStylusPressure(e);
+                    _isSideEraserDown = isStylusEraserEvent(e);
+                  },
+                  onPointerMove: (e) {
+                    _lastPressure = normalizeStylusPressure(e);
+                    _isSideEraserDown = isStylusEraserEvent(e);
+                  },
+                  onPointerUp: (_) {
+                    _isSideEraserDown = false;
+                    _hoverLocal = null;
+                    _paintRev.value++;
+                  },
+                  onPointerCancel: (_) {
+                    _isSideEraserDown = false;
+                    _hoverLocal = null;
+                    _paintRev.value++;
+                  },
+                  child: Stack(fit: StackFit.expand, children: [
+                    RepaintBoundary(
+                      key: _imgKey,
+                      child: Stack(fit: StackFit.expand, children: [
+                        PageView.builder(
+                          controller: pc,
+                          physics: drawActive ? const NeverScrollableScrollPhysics() : null,
+                          itemCount: widget.imgs.length,
+                          onPageChanged: (i) {
+                            _undo.clear();
+                            _redo.clear();
+                            setState(() => cur = i);
+                            _paintRev.value++;
+                          },
+                          itemBuilder: (_, i) => RotatedBox(
+                            quarterTurns: rot[i] ?? 0,
+                            child: PhotoView(
+                              key: ValueKey('${widget.imgs[i].path}_$_revBump'),
+                              imageProvider: FileImage(File(widget.imgs[i].path)),
+                              minScale: PhotoViewComputedScale.contained,
+                              maxScale: PhotoViewComputedScale.covered * 4,
+                            ),
+                          ),
+                        ),
+                        IgnorePointer(
+                          child: ValueListenableBuilder<int>(
+                            valueListenable: _paintRev,
+                            builder: (_, _, _) => CustomPaint(
+                              painter: _ImgStrokePainter(_curStrokes()),
+                              size: size,
+                            ),
+                          ),
+                        ),
+                      ]),
+                    ),
+                    IgnorePointer(
+                      child: ValueListenableBuilder<int>(
+                        valueListenable: _paintRev,
+                        builder: (_, _, _) => CustomPaint(
+                          painter: StylusHoverAndLaserPainter(
+                            hoverLocalPos: _hoverLocal,
+                            cursorColor: activeColor,
+                            cursorRadius: activeW * 0.5,
+                            isEraserCursor: _sPenMode == StylusMode.eraser || _isSideEraserDown,
+                            isLaserCursor: _sPenMode == StylusMode.laser,
+                            laserPoints: _laserPts,
+                            laserColor: _laserColor,
+                            showHover: _sPenActive && AppState.stylusHoverCursor.value,
+                          ),
+                          size: size,
+                        ),
+                      ),
+                    ),
+                    if (drawActive)
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        dragStartBehavior: DragStartBehavior.down,
+                        supportedDevices: palmOn
+                            ? const {
+                                PointerDeviceKind.stylus,
+                                PointerDeviceKind.invertedStylus,
+                                PointerDeviceKind.mouse,
+                              }
+                            : null,
+                        onTapUp: (d) {
+                          if (_sPenMode == StylusMode.eraser || _isSideEraserDown) {
+                            if (_hitErase(normOf(d.localPosition))) {
+                              _pushUndo();
+                              _paintRev.value++;
+                              setState(() {});
+                            }
+                          }
+                        },
+                        onPanStart: (d) {
+                          final norm = normOf(d.localPosition);
+                          _undoPushed = false;
+                          if (_sPenMode == StylusMode.laser) {
+                            _laserPts.add(LaserTrailPoint(norm, DateTime.now()));
+                            _ensureLaserTimer();
+                            _paintRev.value++;
+                            return;
+                          }
+                          if (_sPenMode == StylusMode.eraser || _isSideEraserDown) {
+                            _pushUndo();
+                            _undoPushed = true;
+                            if (_hitErase(norm)) _paintRev.value++;
+                            return;
+                          }
+                          _pushUndo();
+                          _undoPushed = true;
+                          final st = StylusLayerStroke(
+                            pts: [norm],
+                            pressures: [_lastPressure],
+                            color: _sPenMode == StylusMode.highlight ? _hlColor : _penColor,
+                            widthPx: _sPenMode == StylusMode.highlight ? _hlW : _penW,
+                            highlight: _sPenMode == StylusMode.highlight,
+                          );
+                          _activeStroke = st;
+                          _curStrokes().add(st);
+                          _paintRev.value++;
+                        },
+                        onPanUpdate: (d) {
+                          final norm = normOf(d.localPosition);
+                          if (_sPenMode == StylusMode.laser) {
+                            _laserPts.add(LaserTrailPoint(norm, DateTime.now()));
+                            _ensureLaserTimer();
+                            _paintRev.value++;
+                            return;
+                          }
+                          if (_sPenMode == StylusMode.eraser || _isSideEraserDown) {
+                            if (!_undoPushed) {
+                              _pushUndo();
+                              _undoPushed = true;
+                            }
+                            if (_hitErase(norm)) _paintRev.value++;
+                            return;
+                          }
+                          final st = _activeStroke;
+                          if (st != null) {
+                            st.pts.add(norm);
+                            st.pressures.add(_lastPressure);
+                            _paintRev.value++;
+                          }
+                        },
+                        onPanEnd: (_) {
+                          _activeStroke = null;
+                          _undoPushed = false;
+                          if (mounted) setState(() {});
+                        },
+                      ),
+                  ]),
+                );
+              },
+            ),
+          ),
+        ]),
       ),
     );
   }

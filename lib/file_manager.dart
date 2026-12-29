@@ -1,6 +1,6 @@
 import 'dart:io';
 import 'dart:ui' as ui;
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,6 +13,7 @@ import 'image_convert.dart';
 import 'main.dart';
 import 'pdf_convert.dart';
 import 'pdf_tools.dart';
+import 'safe_save.dart';
 import 'viewers.dart';
 
 const _filesCh = MethodChannel('com.viewall/files');
@@ -120,14 +121,15 @@ void _updateTrackedPaths(String oldPath, String? newPath) {
   invalidateThumbCache(oldPath);
 }
 
-Future<void> _copyDirectorySync(Directory src, Directory dst) async {
+Future<void> _copyDirectorySync(Directory src, Directory dst, {void Function(String)? status}) async {
   await dst.create(recursive: true);
   await for (final entity in src.list(followLinks: false)) {
     final targetPath = p.join(dst.path, p.basename(entity.path));
     if (entity is Directory) {
-      await _copyDirectorySync(entity, Directory(targetPath));
+      await _copyDirectorySync(entity, Directory(targetPath), status: status);
     } else if (entity is File) {
-      await entity.copy(targetPath);
+      status?.call(p.basename(entity.path));
+      await streamCopyFile(entity.path, targetPath);
     }
   }
 }
@@ -153,82 +155,146 @@ Future<void> _deleteTarget(String path) async {
   }
 }
 
-// ───────────────────────── ZIP Compress & Extract Isolates ─────────────────────────
+// ───────────────────────── Streaming ZIP Compress & Extract Isolates ─────────────────────────
 
-int _compressEntitiesIsolate(Map<String, dynamic> args) {
+Future<int> _compressEntitiesIsolate(Map<String, dynamic> args) async {
   final paths = (args['paths'] as List).cast<String>();
   final outZip = args['outZip'] as String;
-  final arc = Archive();
+  final enc = ZipFileEncoder();
+  enc.create(outZip);
   var count = 0;
 
-  void addFile(File f, String arcName) {
-    final bytes = f.readAsBytesSync();
-    arc.addFile(ArchiveFile(arcName, bytes.length, bytes));
-    count++;
-  }
-
-  void addDir(Directory d, String prefix) {
-    for (final e in d.listSync(followLinks: false)) {
+  Future<void> addDir(Directory d, String prefix) async {
+    await for (final e in d.list(followLinks: false)) {
       final name = p.basename(e.path);
       final rel = prefix.isEmpty ? name : '$prefix/$name';
       if (e is Directory) {
-        addDir(e, rel);
+        await addDir(e, rel);
       } else if (e is File) {
-        addFile(e, rel);
+        await enc.addFile(e, rel);
+        count++;
       }
     }
   }
 
-  for (final x in paths) {
-    final ty = FileSystemEntity.typeSync(x, followLinks: false);
-    if (ty == FileSystemEntityType.file) {
-      addFile(File(x), p.basename(x));
-    } else if (ty == FileSystemEntityType.directory) {
-      addDir(Directory(x), p.basename(x));
+  try {
+    for (final x in paths) {
+      final ty = FileSystemEntity.typeSync(x, followLinks: false);
+      if (ty == FileSystemEntityType.file) {
+        await enc.addFile(File(x), p.basename(x));
+        count++;
+      } else if (ty == FileSystemEntityType.directory) {
+        await addDir(Directory(x), p.basename(x));
+      }
     }
+  } finally {
+    await enc.close();
   }
-
-  final encoded = ZipEncoder().encode(arc);
-  File(outZip).writeAsBytesSync(encoded, flush: true);
   return count;
 }
 
-int _extractArchiveHereIsolate(Map<String, String> args) {
+Future<int> _extractArchiveHereIsolate(Map<String, String> args) async {
   final path = args['path']!;
   final outDir = args['outDir']!;
-  final bytes = File(path).readAsBytesSync();
-  final ext = p.extension(path).toLowerCase();
-  Archive? arc;
-  if (ext == '.zip') {
-    arc = ZipDecoder().decodeBytes(bytes);
-  } else if (ext == '.tar') {
-    arc = TarDecoder().decodeBytes(bytes);
-  } else if (ext == '.gz' || ext == '.tgz') {
-    final decoded = GZipDecoder().decodeBytes(bytes);
-    if (path.toLowerCase().endsWith('.tar.gz') || ext == '.tgz') {
-      arc = TarDecoder().decodeBytes(decoded);
-    } else {
-      final target = File(p.join(outDir, p.basenameWithoutExtension(path)));
-      target.parent.createSync(recursive: true);
-      target.writeAsBytesSync(decoded, flush: true);
-      return 1;
-    }
-  }
-  if (arc == null) return 0;
+  final low = path.toLowerCase();
+  final ext = p.extension(low);
   var count = 0;
-  for (final f in arc.files) {
-    final safeRel = f.name.replaceAll('..', '_');
-    final targetPath = p.join(outDir, safeRel);
-    if (f.isFile) {
-      final file = File(targetPath);
-      file.parent.createSync(recursive: true);
-      file.writeAsBytesSync(f.content, flush: true);
-      count++;
-    } else {
-      Directory(targetPath).createSync(recursive: true);
+
+  if (ext == '.zip') {
+    final inp = InputFileStream(path);
+    try {
+      final arc = ZipDecoder().decodeStream(inp);
+      for (final f in arc.files) {
+        final safeRel = f.name.replaceAll('..', '_');
+        final targetPath = p.join(outDir, safeRel);
+        if (f.isFile) {
+          final file = File(targetPath);
+          await file.parent.create(recursive: true);
+          final out = OutputFileStream(targetPath);
+          try {
+            f.writeContent(out);
+          } finally {
+            await out.close();
+          }
+          count++;
+        } else {
+          await Directory(targetPath).create(recursive: true);
+        }
+      }
+    } finally {
+      await inp.close();
     }
+    return count;
   }
-  return count;
+
+  if (ext == '.tar') {
+    final inp = InputFileStream(path);
+    try {
+      final arc = TarDecoder().decodeStream(inp);
+      for (final f in arc.files) {
+        final safeRel = f.name.replaceAll('..', '_');
+        final targetPath = p.join(outDir, safeRel);
+        if (f.isFile) {
+          final file = File(targetPath);
+          await file.parent.create(recursive: true);
+          final out = OutputFileStream(targetPath);
+          try {
+            f.writeContent(out);
+          } finally {
+            await out.close();
+          }
+          count++;
+        } else {
+          await Directory(targetPath).create(recursive: true);
+        }
+      }
+    } finally {
+      await inp.close();
+    }
+    return count;
+  }
+
+  if (ext == '.gz' || ext == '.tgz') {
+    final isTarGz = low.endsWith('.tar.gz') || ext == '.tgz';
+    final tmpRaw = p.join(outDir, isTarGz ? '.va_tmp.tar' : p.basenameWithoutExtension(path));
+    await Directory(outDir).create(recursive: true);
+    final inp = InputFileStream(path);
+    final out = OutputFileStream(tmpRaw);
+    try {
+      GZipDecoder().decodeStream(inp, out);
+    } finally {
+      await inp.close();
+      await out.close();
+    }
+    if (!isTarGz) return 1;
+    final tarInp = InputFileStream(tmpRaw);
+    try {
+      final arc = TarDecoder().decodeStream(tarInp);
+      for (final f in arc.files) {
+        final safeRel = f.name.replaceAll('..', '_');
+        final targetPath = p.join(outDir, safeRel);
+        if (f.isFile) {
+          final file = File(targetPath);
+          await file.parent.create(recursive: true);
+          final eOut = OutputFileStream(targetPath);
+          try {
+            f.writeContent(eOut);
+          } finally {
+            await eOut.close();
+          }
+          count++;
+        } else {
+          await Directory(targetPath).create(recursive: true);
+        }
+      }
+    } finally {
+      await tarInp.close();
+      await File(tmpRaw).delete().catchError((_) => File(tmpRaw));
+    }
+    return count;
+  }
+
+  return 0;
 }
 
 Future<String?> compressEntitiesToZip(BuildContext context, List<String> paths, {String? destDir}) async {
@@ -528,6 +594,12 @@ Future<void> pasteClipboardInto(BuildContext context, String destDir) async {
     if (!context.mounted) return;
     final res = await busy<bool>(context, (st) async {
       st('${i + 1}/${clip.paths.length}: $baseName');
+      if (!isDir) {
+        final sz = await File(src).length().catchError((_) => 0);
+        if (!clip.isMove || volumeForPath(src).path != volumeForPath(destDir).path) {
+          await checkEnoughDiskSpace(destDir, sz);
+        }
+      }
       if (clip.isMove) {
         try {
           if (isDir) {
@@ -537,19 +609,27 @@ Future<void> pasteClipboardInto(BuildContext context, String destDir) async {
           }
         } catch (_) {
           if (isDir) {
-            await _copyDirectorySync(Directory(src), Directory(targetPath));
+            await _copyDirectorySync(Directory(src), Directory(targetPath), status: st);
             await Directory(src).delete(recursive: true);
           } else {
-            await File(src).copy(targetPath);
+            await streamCopyFile(
+              src,
+              targetPath,
+              onProgress: (c, tot) => st('$baseName: ${fmtSize(c)} / ${fmtSize(tot)}'),
+            );
             await File(src).delete();
           }
         }
         _updateTrackedPaths(src, targetPath);
       } else {
         if (isDir) {
-          await _copyDirectorySync(Directory(src), Directory(targetPath));
+          await _copyDirectorySync(Directory(src), Directory(targetPath), status: st);
         } else {
-          await File(src).copy(targetPath);
+          await streamCopyFile(
+            src,
+            targetPath,
+            onProgress: (c, tot) => st('$baseName: ${fmtSize(c)} / ${fmtSize(tot)}'),
+          );
         }
       }
       return true;
@@ -594,12 +674,21 @@ Map<String, int> _scanFolderStats(String path) {
 }
 
 int _countArchiveEntries(String path) {
+  InputFileStream? inp;
   try {
-    final bytes = File(path).readAsBytesSync();
     final ext = p.extension(path).toLowerCase();
-    if (ext == '.zip' || ext == '.epub') return ZipDecoder().decodeBytes(bytes).length;
-    if (ext == '.tar') return TarDecoder().decodeBytes(bytes).length;
-  } catch (_) {}
+    if (ext == '.zip' || ext == '.epub') {
+      inp = InputFileStream(path);
+      return ZipDecoder().decodeStream(inp).length;
+    }
+    if (ext == '.tar') {
+      inp = InputFileStream(path);
+      return TarDecoder().decodeStream(inp).length;
+    }
+  } catch (_) {
+  } finally {
+    inp?.close();
+  }
   return -1;
 }
 
@@ -616,14 +705,16 @@ Future<List<(String, String)>> _loadExtraMeta(String path, bool isDir) async {
   final f = infoOf(path);
   switch (f.type) {
     case FType.image:
-      try {
-        final bytes = await File(path).readAsBytes();
-        final codec = await ui.instantiateImageCodec(bytes);
-        final frame = await codec.getNextFrame();
-        out.add((tr('الأبعاد', 'Dimensions'), '${frame.image.width} × ${frame.image.height} px'));
-        frame.image.dispose();
-        codec.dispose();
-      } catch (_) {}
+      if (f.size <= 35 * 1024 * 1024) {
+        try {
+          final bytes = await File(path).readAsBytes();
+          final codec = await ui.instantiateImageCodec(bytes);
+          final frame = await codec.getNextFrame();
+          out.add((tr('الأبعاد', 'Dimensions'), '${frame.image.width} × ${frame.image.height} px'));
+          frame.image.dispose();
+          codec.dispose();
+        } catch (_) {}
+      }
     case FType.pdf:
       try {
         final doc = await PdfDocument.openFile(path);

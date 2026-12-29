@@ -9,6 +9,8 @@ import 'file_manager.dart';
 import 'file_thumbs.dart';
 import 'image_convert.dart';
 import 'pdf_tools.dart';
+import 'safe_save.dart';
+import 'stylus_support.dart';
 import 'tool_thumbs.dart';
 import 'viewers.dart';
 
@@ -17,6 +19,7 @@ final navKey = GlobalKey<NavigatorState>();
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await AppState.init();
+  cleanupStaleTempFiles();
   runApp(const ViewAllApp());
 }
 
@@ -143,6 +146,7 @@ class ViewAllApp extends StatelessWidget {
         title: 'View All',
         debugShowCheckedModeBanner: false,
         themeMode: AppState.theme.value,
+        scrollBehavior: const AppScrollBehavior(),
         theme: _buildTheme(Brightness.light),
         darkTheme: _buildTheme(Brightness.dark),
         builder: (c, w) => MediaQuery(
@@ -225,6 +229,98 @@ void stepBackFromCategory() {
   tabIdx.value = 1;
 }
 
+class FolderColorSelector extends StatelessWidget {
+  final bool showPreview;
+  const FolderColorSelector({this.showPreview = false, super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return ListenableBuilder(
+      listenable: Listenable.merge([AppState.folderColor, AppState.cleanFolderIcon, AppState.thumbSize]),
+      builder: (_, _) {
+        final cur = AppState.folderColor.value;
+        final sz = AppState.thumbSize.value;
+        final rad = (sz * 0.2).clamp(8.0, 18.0);
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(children: [
+            Icon(Icons.palette_rounded, color: cs.primary, size: 21),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(tr('لون المجلدات', 'Folder color'), style: TextStyle(color: cs.primary, fontSize: 14.5)),
+            ),
+            TextButton.icon(
+              icon: const Icon(Icons.restore, size: 17),
+              label: Text(tr('اللون الأصلي', 'Reset')),
+              onPressed: () {
+                AppState.resetFolderColor();
+                notifyCmd(context, tr('تمت استعادة لون المجلدات الأصلي', 'Folder color reset'), icon: Icons.folder_rounded);
+              },
+            ),
+          ]),
+          if (showPreview) ...[
+            const SizedBox(height: 6),
+            Center(
+              child: Wrap(spacing: 16, runSpacing: 8, alignment: WrapAlignment.center, children: [
+                FolderThumbnail(size: sz, radius: rad),
+                CategoryFolderThumbnail(leadFile: infoOf('/__preview__.pdf'), count: 12, size: sz, radius: rad),
+              ]),
+            ),
+          ],
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            alignment: WrapAlignment.center,
+            children: [
+              for (final preset in kFolderColorPresets)
+                Tooltip(
+                  message: isAr ? preset.$2 : preset.$3,
+                  child: GestureDetector(
+                    onTap: () {
+                      AppState.setFolderColor(preset.$1);
+                      notifyCmd(
+                        context,
+                        tr('تم تغيير لون المجلدات إلى ${preset.$2}', 'Folder color set to ${preset.$3}'),
+                        icon: Icons.folder_rounded,
+                      );
+                    },
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 140),
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: preset.$1,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: cur.toARGB32() == preset.$1.toARGB32() ? cs.onSurface : Colors.white,
+                          width: cur.toARGB32() == preset.$1.toARGB32() ? 3 : 1.5,
+                        ),
+                        boxShadow: [
+                          BoxShadow(color: preset.$1.withValues(alpha: 0.35), blurRadius: 4, offset: const Offset(0, 2)),
+                        ],
+                      ),
+                      child: cur.toARGB32() == preset.$1.toARGB32()
+                          ? const Icon(Icons.check, color: Colors.white, size: 19)
+                          : null,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(tr('نمط مجلد هادئ شفاف', 'Minimal tinted folder style')),
+            value: AppState.cleanFolderIcon.value,
+            onChanged: AppState.setCleanFolderIcon,
+          ),
+        ]);
+      },
+    );
+  }
+}
+
 Future<void> showThumbSizeSheet(BuildContext context) async {
   await showModalBottomSheet(
     context: context,
@@ -233,19 +329,19 @@ Future<void> showThumbSizeSheet(BuildContext context) async {
       child: ListenableBuilder(
         listenable: Listenable.merge([
           AppState.thumbSize,
-          AppState.hideThumbYellowBorder,
+          AppState.folderColor,
           AppState.cleanFolderIcon,
         ]),
         builder: (_, _) {
           final sz = AppState.thumbSize.value;
           final rad = (sz * 0.2).clamp(8.0, 18.0);
-          return Padding(
+          return SingleChildScrollView(
             padding: const EdgeInsets.all(16),
             child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               Row(children: [
                 const Icon(Icons.photo_size_select_large, color: Colors.blue),
                 const SizedBox(width: 8),
-                Expanded(child: Text(tr('حجم الصورة المصغّرة للملفات', 'File thumbnail size'), style: const TextStyle(fontSize: 16))),
+                Expanded(child: Text(tr('حجم الصور المصغّرة ولون المجلدات', 'Thumbnail size & folder color'), style: const TextStyle(fontSize: 16))),
                 TextButton.icon(
                   icon: const Icon(Icons.restore, size: 17),
                   label: Text(tr('الأصلي', 'Reset')),
@@ -286,20 +382,10 @@ Future<void> showThumbSizeSheet(BuildContext context) async {
                     onSelected: (_) => AppState.setThumbSize(pr.$2),
                   ),
               ]),
-              const SizedBox(height: 6),
+              const SizedBox(height: 10),
               const Divider(height: 1),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(tr('إزالة الحدود الصفراء حول الصور المصغّرة', 'Remove yellow border around thumbnails')),
-                value: AppState.hideThumbYellowBorder.value,
-                onChanged: AppState.setHideThumbYellowBorder,
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(tr('أيقونة المجلدات بدون خلفية صفراء', 'Folder icons without yellow background')),
-                value: AppState.cleanFolderIcon.value,
-                onChanged: AppState.setCleanFolderIcon,
-              ),
+              const SizedBox(height: 8),
+              const FolderColorSelector(),
             ]),
           );
         },
@@ -2687,8 +2773,13 @@ class SettingsTab extends StatelessWidget {
         AppState.scrollbarAlways,
         AppState.fontScale,
         AppState.thumbSize,
-        AppState.hideThumbYellowBorder,
+        AppState.folderColor,
         AppState.cleanFolderIcon,
+        AppState.defaultStylusMode,
+        AppState.stylusPalmRejection,
+        AppState.stylusPressure,
+        AppState.stylusSideButtonEraser,
+        AppState.stylusHoverCursor,
         AppState.categoryByFolder,
         AppState.pdfBarDock,
         AppState.editBarDock,
@@ -2765,7 +2856,7 @@ class SettingsTab extends StatelessWidget {
               ),
               const Divider(),
 
-              // ── Thumbnail Size & Border Style ──
+              // ── Thumbnail Size & Folder Color ──
               ListTile(
                 leading: Icon(Icons.photo_size_select_large, color: cs.primary),
                 title: Text(tr('حجم الصور المصغّرة للملفات', 'File thumbnail size'), style: TextStyle(color: cs.primary)),
@@ -2810,33 +2901,60 @@ class SettingsTab extends StatelessWidget {
                   ]),
                 ]),
               ),
-              SwitchListTile(
-                secondary: Icon(Icons.crop_free_rounded, color: cs.primary),
-                title: Text(
-                  tr('إزالة الحدود الصفراء حول الصور المصغّرة', 'Remove yellow border around thumbnails'),
-                  style: TextStyle(color: cs.onSurface),
-                ),
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 6, 16, 4),
+                child: FolderColorSelector(),
+              ),
+              const Divider(),
+
+              // ── Samsung S Pen & Stylus ──
+              ListTile(
+                leading: const ToolThumb(ThumbKind.sPen, size: 36),
+                title: Text(tr('إعدادات قلم سامسونج S Pen', 'Samsung S Pen & Stylus'), style: TextStyle(color: cs.primary)),
                 subtitle: Text(
-                  tr('يعرض معاينة الملف كاملة بدون الإطار الأصفر داخل قوائم المجلدات',
-                      'Shows full file preview without the yellow frame in category folders'),
+                  tr('تنقل سلس بدون تحديد الكلام، كتابة بحساسية الضغط، رفض راحة اليد، ومؤشر ليزر',
+                      'Smooth scrolling, pressure ink, palm rejection, side-button eraser & laser'),
                   style: TextStyle(color: cs.onSurfaceVariant),
                 ),
-                value: AppState.hideThumbYellowBorder.value,
-                onChanged: AppState.setHideThumbYellowBorder,
+                trailing: const Icon(Icons.chevron_left),
+                onTap: () => showStylusSettingsSheet(context),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                child: Wrap(spacing: 6, runSpacing: 6, children: [
+                  for (final m in StylusMode.values)
+                    ChoiceChip(
+                      visualDensity: VisualDensity.compact,
+                      avatar: Icon(stylusModeIcon(m), size: 16),
+                      label: Text(stylusModeLabel(m), style: const TextStyle(fontSize: 11.5)),
+                      selected: AppState.defaultStylusMode.value == m,
+                      onSelected: (_) => AppState.setDefaultStylusMode(m),
+                    ),
+                ]),
               ),
               SwitchListTile(
-                secondary: Icon(Icons.folder_outlined, color: cs.primary),
-                title: Text(
-                  tr('أيقونة المجلدات بدون خلفية صفراء', 'Folder icons without yellow background'),
-                  style: TextStyle(color: cs.onSurface),
-                ),
-                subtitle: Text(
-                  tr('يستبدل لون المجلد الأصفر بلون هادئ متناسق مع مظهر التطبيق',
-                      'Replaces the yellow folder card with a clean theme-tinted icon'),
-                  style: TextStyle(color: cs.onSurfaceVariant),
-                ),
-                value: AppState.cleanFolderIcon.value,
-                onChanged: AppState.setCleanFolderIcon,
+                secondary: Icon(Icons.back_hand_rounded, color: cs.primary),
+                title: Text(tr('رفض راحة اليد (القلم يكتب والإصبع يتنقل)', 'Palm rejection (pen writes, finger scrolls)'), style: TextStyle(color: cs.onSurface)),
+                value: AppState.stylusPalmRejection.value,
+                onChanged: AppState.setStylusPalmRejection,
+              ),
+              SwitchListTile(
+                secondary: Icon(Icons.line_weight_rounded, color: cs.primary),
+                title: Text(tr('حساسية ضغط قلم S Pen', 'S Pen pressure sensitivity'), style: TextStyle(color: cs.onSurface)),
+                value: AppState.stylusPressure.value,
+                onChanged: AppState.setStylusPressure,
+              ),
+              SwitchListTile(
+                secondary: Icon(Icons.cleaning_services_rounded, color: cs.primary),
+                title: Text(tr('زر القلم الجانبي للمسح الفوري', 'Side-button instant eraser'), style: TextStyle(color: cs.onSurface)),
+                value: AppState.stylusSideButtonEraser.value,
+                onChanged: AppState.setStylusSideButtonEraser,
+              ),
+              SwitchListTile(
+                secondary: Icon(Icons.adjust_rounded, color: cs.primary),
+                title: Text(tr('مؤشر القلم العائم (Hover)', 'Hover cursor preview'), style: TextStyle(color: cs.onSurface)),
+                value: AppState.stylusHoverCursor.value,
+                onChanged: AppState.setStylusHoverCursor,
               ),
               const Divider(),
 

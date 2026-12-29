@@ -8,6 +8,7 @@ import 'package:pdfrx/pdfrx.dart';
 import 'core.dart';
 import 'pdf_convert.dart';
 import 'pdf_tools.dart';
+import 'safe_save.dart';
 import 'tool_thumbs.dart';
 import 'viewers.dart';
 
@@ -178,14 +179,16 @@ class _ImageConvertScreenState extends State<ImageConvertScreen> {
           if (parts.isEmpty) throw tr('تعذر قراءة الصور', 'Could not decode images');
           final out = await PdfDocument.createNew(sourceName: 'converted_${DateTime.now().microsecondsSinceEpoch}.pdf');
           out.pages = [for (final d in parts) d.pages.first];
-          final pdfBytes = await out.encodePdf();
-          out.dispose();
           final outName = paths.length == 1
               ? '${p.basenameWithoutExtension(paths.first)}.pdf'
               : 'converted_images.pdf';
           final target = await uniquePath(outDir.path, outName);
-          await File(target).writeAsBytes(pdfBytes, flush: true);
-          outPaths.add(target);
+          final saved = await streamSavePdfDocument(
+            doc: out,
+            target: PdfSaveTarget(path: target, overwrite: false),
+            onProgress: (b) => st('${tr('جاري الحفظ...', 'Saving...')} ${fmtSize(b)}'),
+          );
+          outPaths.add(saved.path);
         } finally {
           for (final d in parts) {
             d.dispose();

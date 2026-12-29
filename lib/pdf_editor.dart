@@ -9,6 +9,7 @@ import 'package:pdfrx/pdfrx.dart';
 import 'core.dart';
 import 'pdf_convert.dart';
 import 'pdf_tools.dart';
+import 'safe_save.dart';
 import 'tool_thumbs.dart';
 
 // ───────────────────────── Annotation Model & Painting ─────────────────────────
@@ -21,10 +22,16 @@ enum ShapeKind { rect, oval, line, arrow }
 
 class NoteStroke {
   final List<Offset> pts; // normalized 0..1 inside note drawing canvas
+  final List<double>? pressures;
   final Color color;
   final double width; // fraction of canvas width
-  NoteStroke({required this.pts, required this.color, required this.width});
-  NoteStroke clone() => NoteStroke(pts: List<Offset>.from(pts), color: color, width: width);
+  NoteStroke({required this.pts, this.pressures, required this.color, required this.width});
+  NoteStroke clone() => NoteStroke(
+        pts: List<Offset>.from(pts),
+        pressures: pressures == null ? null : List<double>.from(pressures!),
+        color: color,
+        width: width,
+      );
 }
 
 class PdfNoteData {
@@ -146,6 +153,7 @@ class AnnItem {
   final int id;
   final AnnType type;
   final List<Offset> pts; // normalized 0..1
+  final List<double>? pressures;
   Color color;
   Color? bgColor;
   double strokeW; // fraction of page width
@@ -172,6 +180,7 @@ class AnnItem {
     required this.id,
     required this.type,
     List<Offset>? pts,
+    this.pressures,
     required this.color,
     this.bgColor,
     this.strokeW = 0.004,
@@ -199,6 +208,7 @@ class AnnItem {
         id: id,
         type: type,
         pts: List<Offset>.from(pts),
+        pressures: pressures == null ? null : List<double>.from(pressures!),
         color: color,
         bgColor: bgColor,
         strokeW: strokeW,
@@ -225,6 +235,9 @@ class AnnItem {
 
 int _annCounter = 1;
 int nextAnnId() => _annCounter++;
+void ensureNextAnnIdAbove(int id) {
+  if (id >= _annCounter) _annCounter = id + 1;
+}
 List<List<Offset>>? lastSig;
 Color lastSigColor = Colors.black;
 
@@ -382,11 +395,32 @@ void paintAnnotations(
           ..strokeJoin = StrokeJoin.round
           ..strokeWidth = sw;
         if (it.pts.length == 1) {
+          final pr = (it.type == AnnType.pen && it.pressures != null && it.pressures!.isNotEmpty)
+              ? it.pressures!.first.clamp(0.4, 2.2)
+              : 1.0;
           cv.drawCircle(
             Offset(it.pts.first.dx * s.width, it.pts.first.dy * s.height),
-            sw / 2,
+            (sw * pr) / 2,
             paint..style = PaintingStyle.fill,
           );
+        } else if (it.type == AnnType.pen &&
+            it.pressures != null &&
+            it.pressures!.length == it.pts.length) {
+          for (var i = 1; i < it.pts.length; i++) {
+            final p0 = Offset(it.pts[i - 1].dx * s.width, it.pts[i - 1].dy * s.height);
+            final p1 = Offset(it.pts[i].dx * s.width, it.pts[i].dy * s.height);
+            final pr = ((it.pressures![i - 1] + it.pressures![i]) * 0.5).clamp(0.4, 2.2);
+            cv.drawLine(
+              p0,
+              p1,
+              Paint()
+                ..color = c
+                ..style = PaintingStyle.stroke
+                ..strokeCap = StrokeCap.round
+                ..strokeJoin = StrokeJoin.round
+                ..strokeWidth = (sw * pr).clamp(1.0, sw * 2.4),
+            );
+          }
         } else {
           final path = Path()..moveTo(it.pts.first.dx * s.width, it.pts.first.dy * s.height);
           for (final q in it.pts.skip(1)) {
@@ -1030,79 +1064,34 @@ Future<(String, Color)?> showStampPickerSheet(BuildContext c, {Color defaultColo
   );
 }
 
-Future<String?> bakeAnnotationsToPdf({
-  required BuildContext context,
-  required PdfDocument doc,
+/// Streams PDF annotations into [target] using `PdfDocumentSaving.saveTo` (64 KB chunks).
+/// Disposes source/extra documents and awaits [releaseLiveViewerBeforeSwap] BEFORE
+/// replacing `target.path` so live PDFium xref handles are never corrupted.
+Future<SafeSaveResult?> commitPdfAnnotationsToFile({
+  required String sourcePdfPath,
+  String? password,
   required Map<int, List<AnnItem>> pagesItems,
   required PdfSaveTarget target,
+  void Function(String status)? onStatus,
+  Future<void> Function()? releaseLiveViewerBeforeSwap,
 }) async {
   final edited = pagesItems.entries.where((e) => e.value.isNotEmpty).map((e) => e.key).toList()..sort();
   if (edited.isEmpty) return null;
-
-  return busy<String>(context, (st) async {
-    final extras = <int, PdfDocument>{};
-    try {
-      for (var idx = 0; idx < edited.length; idx++) {
-        final i = edited[idx];
-        st('${idx + 1}/${edited.length} (${t('page')} ${i + 1})');
-        await AnnImageCache.preloadForItems(pagesItems[i]!);
-        final pg = doc.pages[i];
-        final sc = math.min(2.5, 2000 / pg.width);
-        final im = (await renderPage(pg, sc))!;
-        final base = await im.createImage();
-        final w = im.width, h = im.height;
-        im.dispose();
-        final rec = ui.PictureRecorder();
-        final cv = Canvas(rec);
-        cv.drawImage(base, Offset.zero, Paint());
-        paintAnnotations(cv, Size(w.toDouble(), h.toDouble()), pagesItems[i]!);
-        final merged = await rec.endRecording().toImage(w, h);
-        final bd = (await merged.toByteData(format: ui.ImageByteFormat.rawRgba))!;
-        final jpg = await compute(_encRgbaJpg, [bd.buffer.asUint8List(), w, h, 88]);
-        base.dispose();
-        merged.dispose();
-        extras[i] = await jpegPage(jpg, pg.width, pg.height, 'ann_${DateTime.now().microsecondsSinceEpoch}_$i');
-      }
-      final out = await PdfDocument.createNew(sourceName: 'ann_out_${DateTime.now().microsecondsSinceEpoch}.pdf');
-      out.pages = [for (var i = 0; i < doc.pages.length; i++) extras[i]?.pages.first ?? doc.pages[i]];
-      final bytes = await out.encodePdf();
-      out.dispose();
-      return await writePdfToTarget(bytes, target);
-    } finally {
-      for (final x in extras.values) {
-        x.dispose();
-      }
-    }
-  });
-}
-
-/// Flicker-free background baker that reads from a clean session base PDF copy
-/// and writes to [target] without bumping fileRev or showing a blocking modal.
-/// When [snapshot] has no edits left, restores [basePdfPath] cleanly.
-Future<String?> bakeAnnotationsSilent({
-  required String basePdfPath,
-  String? password,
-  required Map<int, List<AnnItem>> snapshot,
-  required PdfSaveTarget target,
-}) async {
-  final edited = snapshot.entries.where((e) => e.value.isNotEmpty).map((e) => e.key).toList()..sort();
-  if (edited.isEmpty) {
-    final bytes = await File(basePdfPath).readAsBytes();
-    return await writePdfToTarget(bytes, target, bumpRev: false);
-  }
 
   PdfDocument? srcDoc;
   final extras = <int, PdfDocument>{};
   try {
     srcDoc = await PdfDocument.openFile(
-      basePdfPath,
+      sourcePdfPath,
       passwordProvider: () async => password,
     );
-    for (final i in edited) {
+    for (var idx = 0; idx < edited.length; idx++) {
+      final i = edited[idx];
       if (i < 0 || i >= srcDoc.pages.length) continue;
-      await AnnImageCache.preloadForItems(snapshot[i]!);
+      onStatus?.call('${idx + 1}/${edited.length} (${t('page')} ${i + 1})');
+      await AnnImageCache.preloadForItems(pagesItems[i]!);
       final pg = srcDoc.pages[i];
-      final sc = math.min(2.5, 2000 / pg.width);
+      final sc = math.min(2.2, 1800 / math.max(pg.width, pg.height));
       final im = await renderPage(pg, sc);
       if (im == null) continue;
       final base = await im.createImage();
@@ -1111,19 +1100,32 @@ Future<String?> bakeAnnotationsSilent({
       final rec = ui.PictureRecorder();
       final cv = Canvas(rec);
       cv.drawImage(base, Offset.zero, Paint());
-      paintAnnotations(cv, Size(w.toDouble(), h.toDouble()), snapshot[i]!);
+      paintAnnotations(cv, Size(w.toDouble(), h.toDouble()), pagesItems[i]!);
       final merged = await rec.endRecording().toImage(w, h);
       final bd = (await merged.toByteData(format: ui.ImageByteFormat.rawRgba))!;
       final jpg = await compute(_encRgbaJpg, [bd.buffer.asUint8List(), w, h, 88]);
       base.dispose();
       merged.dispose();
-      extras[i] = await jpegPage(jpg, pg.width, pg.height, 'sann_${DateTime.now().microsecondsSinceEpoch}_$i');
+      extras[i] = await jpegPage(jpg, pg.width, pg.height, 'ann_${DateTime.now().microsecondsSinceEpoch}_$i');
     }
-    final out = await PdfDocument.createNew(sourceName: 'sann_out_${DateTime.now().microsecondsSinceEpoch}.pdf');
+    final out = await PdfDocument.createNew(sourceName: 'ann_out_${DateTime.now().microsecondsSinceEpoch}.pdf');
     out.pages = [for (var i = 0; i < srcDoc.pages.length; i++) extras[i]?.pages.first ?? srcDoc.pages[i]];
-    final bytes = await out.encodePdf();
-    out.dispose();
-    return await writePdfToTarget(bytes, target, bumpRev: false);
+    final est = await File(sourcePdfPath).length().catchError((_) => 0);
+    return await streamSavePdfDocument(
+      doc: out,
+      target: target,
+      estimatedBytes: est,
+      onProgress: (b) => onStatus?.call('${tr('جاري الحفظ...', 'Saving...')} ${fmtSize(b)}'),
+      beforeSwap: () async {
+        for (final x in extras.values) {
+          x.dispose();
+        }
+        extras.clear();
+        srcDoc?.dispose();
+        srcDoc = null;
+        await releaseLiveViewerBeforeSwap?.call();
+      },
+    );
   } finally {
     for (final x in extras.values) {
       x.dispose();
@@ -2743,7 +2745,7 @@ class _OrganizeScreenState extends State<OrganizeScreen> {
     final dest = _target;
     if (d == null || dest == null || items.isEmpty) return;
 
-    final savedPath = await busy<String>(context, (st) async {
+    final saved = await busy<SafeSaveResult>(context, (st) async {
       st(tr('جاري تجميع الصفحات...', 'Assembling pages...'));
       final out = await PdfDocument.createNew(sourceName: 'org_${DateTime.now().microsecondsSinceEpoch}.pdf');
       out.pages = [
@@ -2756,15 +2758,29 @@ class _OrganizeScreenState extends State<OrganizeScreen> {
             return pg;
           }()
       ];
-      final bytes = await out.encodePdf();
-      out.dispose();
-      return await writePdfToTarget(bytes, dest);
+      return await streamSavePdfDocument(
+        doc: out,
+        target: dest,
+        onProgress: (b) => st('${tr('جاري الحفظ...', 'Saving...')} ${fmtSize(b)}'),
+        beforeSwap: () async {
+          if (mounted) {
+            setState(() => doc = null);
+            await WidgetsBinding.instance.endOfFrame;
+          }
+          for (final xd in _extraDocs) {
+            xd.dispose();
+          }
+          _extraDocs.clear();
+          d.dispose();
+        },
+      );
     });
 
-    if (savedPath != null && mounted) {
+    if (saved != null && mounted) {
       _dirty = false;
-      savedSnack(context, savedPath);
-      Navigator.pop(context, savedPath);
+      notifySaveResult(context, saved);
+      savedSnack(context, saved.path);
+      Navigator.pop(context, saved.path);
     }
   }
 

@@ -26,6 +26,7 @@ enum ThumbKind {
   addImage,
   addPage,
   note,
+  sPen,
 }
 
 /// Expressive miniature visual thumbnail illustrating each PDF/image tool's purpose.
@@ -80,6 +81,7 @@ class ToolThumb extends StatelessWidget {
         ThumbKind.addImage => const Color(0xFF2E7D32),
         ThumbKind.addPage => const Color(0xFF1976D2),
         ThumbKind.note => const Color(0xFFF9A825),
+        ThumbKind.sPen => const Color(0xFF0288D1),
       };
 }
 
@@ -466,6 +468,42 @@ class _ThumbPainter extends CustomPainter {
           w * 0.04,
           Paint()..color = const Color(0xFFFFEE58),
         );
+      case ThumbKind.sPen:
+        final wave = Path()
+          ..moveTo(w * 0.14, h * 0.72)
+          ..cubicTo(w * 0.32, h * 0.84, w * 0.42, h * 0.54, w * 0.64, h * 0.68)
+          ..quadraticBezierTo(w * 0.76, h * 0.76, w * 0.84, h * 0.64);
+        c.drawPath(
+          wave,
+          Paint()
+            ..color = accent.withValues(alpha: 0.75)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = w * 0.065
+            ..strokeCap = StrokeCap.round,
+        );
+        c.save();
+        c.translate(w * 0.54, h * 0.42);
+        c.rotate(-0.78);
+        final body = RRect.fromRectAndRadius(
+          Rect.fromCenter(center: const Offset(4, 0), width: w * 0.56, height: h * 0.16),
+          Radius.circular(w * 0.06),
+        );
+        c.drawRRect(body, Paint()..color = const Color(0xFF1565C0));
+        c.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromCenter(center: Offset(w * 0.04, -h * 0.02), width: w * 0.14, height: h * 0.045),
+            Radius.circular(w * 0.02),
+          ),
+          Paint()..color = const Color(0xFF81D4FA),
+        );
+        final tip = Path()
+          ..moveTo(-w * 0.24, -h * 0.075)
+          ..lineTo(-w * 0.38, 0)
+          ..lineTo(-w * 0.24, h * 0.075)
+          ..close();
+        c.drawPath(tip, Paint()..color = const Color(0xFFE0F7FA));
+        c.drawCircle(Offset(-w * 0.37, 0), w * 0.028, Paint()..color = const Color(0xFF00ACC1));
+        c.restore();
     }
   }
 

@@ -8,6 +8,7 @@ import 'package:pdfrx/pdfrx.dart';
 import 'package:photo_view/photo_view.dart';
 import 'core.dart';
 import 'pdf_tools.dart';
+import 'safe_save.dart';
 import 'viewers.dart';
 
 // ───────────────────────── Full-screen Previews ─────────────────────────
@@ -819,6 +820,11 @@ class _ImgEntry {
   im = im.convert(numChannels: 3);
 
   if (fitIdx == 0) {
+    final maxSide = math.max(im.width, im.height);
+    if (maxSide > 2400) {
+      final sc = 2400.0 / maxSide;
+      im = img.copyResize(im, width: (im.width * sc).round(), height: (im.height * sc).round());
+    }
     final jpg = Uint8List.fromList(img.encodeJpg(im, quality: quality));
     final w = 595.0;
     final h = w * im.height / im.width;
@@ -960,9 +966,13 @@ class _ImagesToPdfScreenState extends State<ImagesToPdfScreen> {
           sourceName: 'images_${DateTime.now().microsecondsSinceEpoch}.pdf',
         );
         out.pages = [for (final x in parts) x.pages.first];
-        final b = await out.encodePdf();
-        out.dispose();
-        return await saveBytes(b, fname);
+        final dst = await uniquePath(await outDirPath(), fname);
+        final saved = await streamSavePdfDocument(
+          doc: out,
+          target: PdfSaveTarget(path: dst, overwrite: false),
+          onProgress: (b) => st('${tr('جاري الحفظ...', 'Saving...')} ${fmtSize(b)}'),
+        );
+        return saved.path;
       } finally {
         for (final x in parts) {
           x.dispose();
