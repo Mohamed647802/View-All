@@ -5,18 +5,20 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:pdfrx/pdfrx.dart';
 import 'core.dart';
 import 'pdf_convert.dart';
+import 'pdf_pro_tools.dart';
 import 'pdf_tools.dart';
 import 'safe_save.dart';
 import 'tool_thumbs.dart';
 
 // ───────────────────────── Annotation Model & Painting ─────────────────────────
 
-enum AnnType { pen, highlight, whiteout, text, rect, oval, line, arrow, sign, stamp, image, note }
+enum AnnType { pen, highlight, underline, strikeout, redact, whiteout, text, rect, oval, line, arrow, sign, stamp, image, note }
 
-enum EditTool { pan, select, text, pen, highlight, note, addImg, addPage, whiteout, eraser, shape, sign, stamp }
+enum EditTool { pan, select, text, pen, highlight, underline, strikeout, redact, note, addImg, addPage, whiteout, eraser, shape, sign, stamp }
 
 enum ShapeKind { rect, oval, line, arrow }
 
@@ -154,6 +156,7 @@ class AnnItem {
   final AnnType type;
   final List<Offset> pts; // normalized 0..1
   final List<double>? pressures;
+  final List<Rect>? quads; // normalized 0..1 top-left text-line rects
   Color color;
   Color? bgColor;
   double strokeW; // fraction of page width
@@ -181,6 +184,7 @@ class AnnItem {
     required this.type,
     List<Offset>? pts,
     this.pressures,
+    this.quads,
     required this.color,
     this.bgColor,
     this.strokeW = 0.004,
@@ -209,6 +213,7 @@ class AnnItem {
         type: type,
         pts: List<Offset>.from(pts),
         pressures: pressures == null ? null : List<double>.from(pressures!),
+        quads: quads == null ? null : List<Rect>.from(quads!),
         color: color,
         bgColor: bgColor,
         strokeW: strokeW,
@@ -344,6 +349,21 @@ Rect _computeItemBounds(AnnItem it, Size s) {
     case AnnType.arrow:
     case AnnType.pen:
     case AnnType.highlight:
+    case AnnType.underline:
+    case AnnType.strikeout:
+    case AnnType.redact:
+      if (it.quads != null && it.quads!.isNotEmpty) {
+        var r = Rect.fromLTRB(
+          it.quads!.first.left * s.width,
+          it.quads!.first.top * s.height,
+          it.quads!.first.right * s.width,
+          it.quads!.first.bottom * s.height,
+        );
+        for (final q in it.quads!.skip(1)) {
+          r = r.expandToInclude(Rect.fromLTRB(q.left * s.width, q.top * s.height, q.right * s.width, q.bottom * s.height));
+        }
+        return r;
+      }
       if (it.pts.isEmpty) return Rect.zero;
       var minX = it.pts.first.dx, maxX = minX, minY = it.pts.first.dy, maxY = minY;
       for (final q in it.pts) {
@@ -378,13 +398,33 @@ void paintAnnotations(
   List<AnnItem> items, {
   int? selectedId,
   VoidCallback? onAsyncAssetLoaded,
+  bool skipNativeTextMarkups = false,
 }) {
   for (final it in items) {
+    final hasQuads = it.quads != null && it.quads!.isNotEmpty;
+    if (skipNativeTextMarkups &&
+        hasQuads &&
+        (it.type == AnnType.highlight || it.type == AnnType.underline || it.type == AnnType.strikeout)) {
+      continue;
+    }
     final c = it.color.withValues(alpha: (it.color.a * it.opacity).clamp(0.0, 1.0));
     final sw = math.max(1.0, it.strokeW * s.width);
     switch (it.type) {
       case AnnType.pen:
       case AnnType.highlight:
+        if (it.type == AnnType.highlight && hasQuads) {
+          final pFill = Paint()..color = it.color.withValues(alpha: (0.36 * it.opacity).clamp(0.08, 0.75));
+          for (final q in it.quads!) {
+            cv.drawRRect(
+              RRect.fromRectAndRadius(
+                Rect.fromLTRB(q.left * s.width, q.top * s.height, q.right * s.width, q.bottom * s.height),
+                const Radius.circular(2),
+              ),
+              pFill,
+            );
+          }
+          break;
+        }
         if (it.pts.isEmpty) break;
         final paint = Paint()
           ..color = it.type == AnnType.highlight
@@ -427,6 +467,32 @@ void paintAnnotations(
             path.lineTo(q.dx * s.width, q.dy * s.height);
           }
           cv.drawPath(path, paint);
+        }
+      case AnnType.underline:
+      case AnnType.strikeout:
+        final linePaint = Paint()
+          ..color = c
+          ..style = PaintingStyle.stroke
+          ..strokeCap = StrokeCap.round
+          ..strokeWidth = math.max(1.8, sw * 0.9);
+        final rects = hasQuads
+            ? it.quads!.map((q) => Rect.fromLTRB(q.left * s.width, q.top * s.height, q.right * s.width, q.bottom * s.height))
+            : (it.pts.length >= 2
+                ? [Rect.fromPoints(Offset(it.pts.first.dx * s.width, it.pts.first.dy * s.height), Offset(it.pts.last.dx * s.width, it.pts.last.dy * s.height))]
+                : const <Rect>[]);
+        for (final r in rects) {
+          final y = it.type == AnnType.underline ? r.bottom : (r.top + r.bottom) * 0.5;
+          cv.drawLine(Offset(r.left, y), Offset(r.right, y), linePaint);
+        }
+      case AnnType.redact:
+        final rects = hasQuads
+            ? it.quads!.map((q) => Rect.fromLTRB(q.left * s.width, q.top * s.height, q.right * s.width, q.bottom * s.height))
+            : (it.pts.length >= 2
+                ? [Rect.fromPoints(Offset(it.pts.first.dx * s.width, it.pts.first.dy * s.height), Offset(it.pts.last.dx * s.width, it.pts.last.dy * s.height))]
+                : const <Rect>[]);
+        for (final r in rects) {
+          cv.drawRect(r, Paint()..color = Colors.black.withValues(alpha: 0.78));
+          cv.drawRect(r, Paint()..color = Colors.redAccent..style = PaintingStyle.stroke..strokeWidth = 1.8);
         }
       case AnnType.whiteout:
         if (it.pts.length < 2) break;
@@ -731,6 +797,10 @@ AnnItem? hitTestAnnotation(List<AnnItem> items, Offset normPos, Size s) {
       case AnnType.whiteout:
       case AnnType.rect:
       case AnnType.oval:
+      case AnnType.redact:
+        if (_computeItemBounds(it, s).inflate(12).contains(px)) return it;
+      case AnnType.underline:
+      case AnnType.strikeout:
         if (_computeItemBounds(it, s).inflate(12).contains(px)) return it;
       case AnnType.line:
       case AnnType.arrow:
@@ -741,6 +811,10 @@ AnnItem? hitTestAnnotation(List<AnnItem> items, Offset normPos, Size s) {
         }
       case AnnType.pen:
       case AnnType.highlight:
+        if (it.quads != null && it.quads!.isNotEmpty) {
+          if (_computeItemBounds(it, s).inflate(10).contains(px)) return it;
+          break;
+        }
         final tol = math.max(14.0, it.strokeW * s.width * 0.8);
         if (it.pts.length == 1) {
           final a = Offset(it.pts.first.dx * s.width, it.pts.first.dy * s.height);
@@ -1074,9 +1148,116 @@ Future<SafeSaveResult?> commitPdfAnnotationsToFile({
   required PdfSaveTarget target,
   void Function(String status)? onStatus,
   Future<void> Function()? releaseLiveViewerBeforeSwap,
+  bool clearExistingVectorLayer = false,
 }) async {
   final edited = pagesItems.entries.where((e) => e.value.isNotEmpty).map((e) => e.key).toList()..sort();
-  if (edited.isEmpty) return null;
+  if (edited.isEmpty && !clearExistingVectorLayer) return null;
+
+  if (AppState.vectorPdfSave.value || clearExistingVectorLayer) {
+    final tempPngs = <File>[];
+    try {
+      final cache = await getTemporaryDirectory();
+      final overlayPngPaths = <int, String>{};
+      final textMarkups = <Map<String, dynamic>>[];
+      final stickyNotes = <Map<String, dynamic>>[];
+
+      final srcDoc = await PdfDocument.openFile(
+        sourcePdfPath,
+        passwordProvider: () async => password,
+      );
+      try {
+        for (var idx = 0; idx < edited.length; idx++) {
+          final i = edited[idx];
+          if (i < 0 || i >= srcDoc.pages.length) continue;
+          final items = pagesItems[i]!;
+          onStatus?.call('${tr('حفظ متجهي', 'Vector save')} ${idx + 1}/${edited.length}');
+
+          var needsOverlay = false;
+          for (final it in items) {
+            final hasQuads = it.quads != null && it.quads!.isNotEmpty;
+            if (hasQuads &&
+                (it.type == AnnType.highlight || it.type == AnnType.underline || it.type == AnnType.strikeout)) {
+              textMarkups.add({
+                'pageIndex': i,
+                'subtype': switch (it.type) {
+                  AnnType.underline => 'Underline',
+                  AnnType.strikeout => 'StrikeOut',
+                  _ => 'Highlight',
+                },
+                'color': it.color.toARGB32(),
+                'opacity': it.type == AnnType.highlight ? (0.36 * it.opacity).clamp(0.1, 0.85) : it.opacity,
+                'quads': it.quads!.map((q) => [q.left, q.top, q.right, q.bottom]).toList(),
+              });
+            } else if (it.type == AnnType.note && it.note != null) {
+              stickyNotes.add({
+                'pageIndex': i,
+                'x': it.pos.dx,
+                'y': it.pos.dy,
+                'title': it.note!.title,
+                'text': it.note!.text,
+                'color': it.note!.cardColor.toARGB32(),
+              });
+              needsOverlay = true;
+            } else {
+              needsOverlay = true;
+            }
+          }
+
+          if (needsOverlay) {
+            await AnnImageCache.preloadForItems(items);
+            final pg = srcDoc.pages[i];
+            final sc = math.min(2.0, 1600 / math.max(pg.width, pg.height));
+            final w = math.max(100, (pg.width * sc).round());
+            final h = math.max(100, (pg.height * sc).round());
+            final rec = ui.PictureRecorder();
+            final cv = Canvas(rec);
+            paintAnnotations(
+              cv,
+              Size(w.toDouble(), h.toDouble()),
+              items,
+              skipNativeTextMarkups: true,
+            );
+            final overlayImg = await rec.endRecording().toImage(w, h);
+            final bd = await overlayImg.toByteData(format: ui.ImageByteFormat.png);
+            overlayImg.dispose();
+            if (bd != null) {
+              final pf = File(p.join(cache.path, 'va_ov_${DateTime.now().microsecondsSinceEpoch}_$i.png'));
+              await pf.writeAsBytes(bd.buffer.asUint8List(), flush: true);
+              tempPngs.add(pf);
+              overlayPngPaths[i] = pf.path;
+            }
+          }
+        }
+      } finally {
+        srcDoc.dispose();
+      }
+
+      final layerJson = edited.isEmpty ? '' : PdfEditJournal.encodePagesJson(target.path, pagesItems);
+      onStatus?.call(tr('جاري دمج الطبقة القابلة لإعادة التعديل...', 'Embedding editable vector layer...'));
+      return await PdfProChannel.runStagingSave(
+        srcPath: sourcePdfPath,
+        target: target,
+        releaseLiveViewerBeforeSwap: releaseLiveViewerBeforeSwap,
+        action: (tmp) => PdfProChannel.saveVectorAnnotations(
+          srcPath: sourcePdfPath,
+          dstPath: tmp,
+          password: password,
+          layerJson: layerJson,
+          overlayPngPaths: overlayPngPaths,
+          textMarkups: textMarkups,
+          stickyNotes: stickyNotes,
+        ),
+      );
+    } catch (_) {
+      // Fall through cleanly to streaming raster commit if native PDFBox encounters a malformed legacy PDF.
+    } finally {
+      for (final f in tempPngs) {
+        try {
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
+    }
+  }
 
   PdfDocument? srcDoc;
   final extras = <int, PdfDocument>{};
@@ -1813,6 +1994,9 @@ class InlineEditBottomPanel extends StatelessWidget {
         'text' => EditTool.text,
         'pen' => EditTool.pen,
         'highlight' => EditTool.highlight,
+        'underline' => EditTool.underline,
+        'strikeout' => EditTool.strikeout,
+        'redact' => EditTool.redact,
         'note' => EditTool.note,
         'add_img' => EditTool.addImg,
         'add_page' => EditTool.addPage,
@@ -1830,6 +2014,9 @@ class InlineEditBottomPanel extends StatelessWidget {
         'text' => (Icons.text_fields, tr('نص', 'Text')),
         'pen' => (Icons.edit, tr('قلم', 'Pen')),
         'highlight' => (Icons.highlight, tr('تظليل', 'Highlight')),
+        'underline' => (Icons.format_underlined, tr('تسطير', 'Underline')),
+        'strikeout' => (Icons.strikethrough_s, tr('شطب', 'Strikeout')),
+        'redact' => (Icons.security_rounded, tr('طمس أمني', 'Redact')),
         'note' => (Icons.sticky_note_2_rounded, tr('ملاحظة', 'Note')),
         'add_img' => (Icons.add_photo_alternate_rounded, tr('صورة', 'Image')),
         'add_page' => (Icons.note_add_rounded, tr('صفحة', 'Page')),
@@ -2182,6 +2369,68 @@ class InlineEditBottomPanel extends StatelessWidget {
             ]),
           ),
       ]);
+    }
+    if (tool == EditTool.underline || tool == EditTool.strikeout) {
+      return Column(mainAxisSize: MainAxisSize.min, children: [
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.fromLTRB(8, 4, 8, 2),
+          child: Row(children: [
+            for (final c in editPalette.take(8))
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2.5),
+                child: GestureDetector(
+                  onTap: () => onColor(c),
+                  child: Container(
+                    width: 23,
+                    height: 23,
+                    decoration: BoxDecoration(
+                      color: c,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: color == c ? Colors.blue : Colors.grey, width: color == c ? 2.5 : 1),
+                    ),
+                  ),
+                ),
+              ),
+            const SizedBox(width: 8),
+            Text(
+              tool == EditTool.underline
+                  ? tr('اسحب تحت السطر للتسطير', 'Drag under text to underline')
+                  : tr('اسحب فوق السطر للشطب', 'Drag across text to strikeout'),
+              style: const TextStyle(fontSize: 11.5),
+            ),
+          ]),
+        ),
+        _sizeControlRow(
+          context: context,
+          value: strokeW,
+          min: 0.001,
+          max: 0.02,
+          step: 0.002,
+          displayNum: (strokeW * 1000).round(),
+          previewColor: color,
+          previewDia: strokeW * 600,
+          onChanged: onStrokeW,
+        ),
+      ]);
+    }
+    if (tool == EditTool.redact) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Row(children: [
+          const Icon(Icons.security_rounded, color: Colors.red, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              tr(
+                'اسحب فوق النص الحساس لتحديد منطقة الطمس الأمني، ثم اضغط «تطبيق الطمس النهائي» لحذفه نهائياً.',
+                'Drag over sensitive text to mark redaction areas, then apply permanent redaction.',
+              ),
+              style: const TextStyle(fontSize: 11.5, color: Colors.red),
+            ),
+          ),
+        ]),
+      );
     }
     if (tool == EditTool.note) {
       return SingleChildScrollView(

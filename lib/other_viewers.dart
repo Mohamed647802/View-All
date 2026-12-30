@@ -10,10 +10,15 @@ import 'package:html/parser.dart' as html_parser;
 import 'package:path/path.dart' as p;
 import 'package:xml/xml.dart';
 import 'core.dart';
+import 'doc_to_pdf.dart';
+import 'file_manager.dart';
 import 'file_thumbs.dart';
+import 'office_studio.dart';
 import 'pdf_tools.dart';
 import 'safe_save.dart';
 import 'stylus_support.dart';
+import 'tts_helper.dart';
+import 'universal_save.dart';
 import 'viewers.dart';
 
 // ───────────────────────── Media Viewer (Video + Audio) ─────────────────────────
@@ -21,14 +26,18 @@ import 'viewers.dart';
 class MediaViewerScreen extends StatefulWidget {
   final FInfo file;
   final bool isVideo;
-  const MediaViewerScreen(this.file, {required this.isVideo, super.key});
+  final List<FInfo>? siblings;
+  const MediaViewerScreen(this.file, {required this.isVideo, this.siblings, super.key});
   @override
   State<MediaViewerScreen> createState() => _MediaViewerScreenState();
 }
 
 class _MediaViewerScreenState extends State<MediaViewerScreen> {
   static const _ch = MethodChannel('com.viewall/media');
+  static const _filesCh = MethodChannel('com.viewall/files');
   Timer? _poller;
+  late final List<FInfo> _playlist;
+  late int _curIdx;
   int _textureId = -1;
   int _posMs = 0;
   int _durMs = 0;
@@ -36,15 +45,32 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   double _speed = 1.0;
   bool _playing = false;
   bool _loop = false;
+  bool _muted = false;
+  bool _landscape = false;
+  BoxFit _fit = BoxFit.contain;
   bool _loading = true;
   bool _showOverlay = true;
   String? _error;
+  String _artist = '';
+  String _album = '';
+  int _bitrate = 0;
 
   static const _speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+  FInfo get _curFile => _playlist[_curIdx.clamp(0, _playlist.length - 1)];
 
   @override
   void initState() {
     super.initState();
+    final sibs = widget.siblings;
+    if (sibs != null && sibs.isNotEmpty) {
+      _playlist = sibs;
+      final idx = sibs.indexWhere((x) => p.equals(x.path, widget.file.path));
+      _curIdx = idx >= 0 ? idx : 0;
+    } else {
+      _playlist = [widget.file];
+      _curIdx = 0;
+    }
     _ch.setMethodCallHandler(_onNativeCall);
     _open();
   }
@@ -59,20 +85,47 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         if (w > 0 && h > 0) setState(() => _aspect = w / h);
       case 'onComplete':
         if (!_loop) {
-          setState(() {
-            _playing = false;
-            _posMs = _durMs;
-          });
+          if (_curIdx < _playlist.length - 1) {
+            _switchTrack(_curIdx + 1);
+          } else {
+            setState(() {
+              _playing = false;
+              _posMs = _durMs;
+            });
+          }
         }
       case 'onError':
         setState(() => _error = '${call.arguments}');
     }
   }
 
+  Future<void> _fetchMediaMeta(String path) async {
+    try {
+      final m = await _filesCh.invokeMethod<Map>('mediaInfo', {'path': path});
+      if (!mounted || m == null) return;
+      setState(() {
+        _artist = '${m['artist'] ?? ''}'.trim();
+        _album = '${m['album'] ?? ''}'.trim();
+        _bitrate = (m['bitrate'] as num?)?.toInt() ?? 0;
+      });
+    } catch (_) {}
+  }
+
   Future<void> _open() async {
+    _poller?.cancel();
+    setState(() {
+      _loading = true;
+      _error = null;
+      _artist = '';
+      _album = '';
+      _bitrate = 0;
+      _posMs = 0;
+    });
+    final f = _curFile;
+    _fetchMediaMeta(f.path);
     try {
       final res = await _ch.invokeMethod<Map>('open', {
-        'path': widget.file.path,
+        'path': f.path,
         'isVideo': widget.isVideo,
       });
       if (!mounted) return;
@@ -80,6 +133,15 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       final dur = (res?['durationMs'] as num?)?.toInt() ?? 0;
       final w = (res?['width'] as num?)?.toDouble() ?? 0;
       final h = (res?['height'] as num?)?.toDouble() ?? 0;
+      if (_muted) {
+        await _ch.invokeMethod('volume', {'volume': 0.0}).catchError((_) {});
+      }
+      if (_loop) {
+        await _ch.invokeMethod('loop', {'loop': true}).catchError((_) {});
+      }
+      if (_speed != 1.0) {
+        await _ch.invokeMethod('speed', {'rate': _speed}).catchError((_) {});
+      }
       setState(() {
         _textureId = tid;
         _durMs = math.max(0, dur);
@@ -95,6 +157,12 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         _error = '$e';
       });
     }
+  }
+
+  Future<void> _switchTrack(int nextIdx) async {
+    if (nextIdx < 0 || nextIdx >= _playlist.length) return;
+    setState(() => _curIdx = nextIdx);
+    await _open();
   }
 
   Future<void> _syncPos() async {
@@ -144,6 +212,90 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     await _ch.invokeMethod('loop', {'loop': next});
   }
 
+  Future<void> _toggleMute() async {
+    final next = !_muted;
+    setState(() => _muted = next);
+    await _ch.invokeMethod('volume', {'volume': next ? 0.0 : 1.0});
+  }
+
+  Future<void> _toggleOrientation() async {
+    final next = !_landscape;
+    setState(() => _landscape = next);
+    await SystemChrome.setPreferredOrientations(
+      next
+          ? const [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]
+          : const [DeviceOrientation.portraitUp],
+    );
+  }
+
+  void _cycleFit() {
+    setState(() {
+      _fit = _fit == BoxFit.contain ? BoxFit.cover : BoxFit.contain;
+    });
+    notifyCmd(
+      context,
+      _fit == BoxFit.cover ? tr('وضع ملء الشاشة (Crop)', 'Fill screen') : tr('الاحتواء الكامل (Fit)', 'Fit video'),
+      icon: Icons.aspect_ratio_rounded,
+    );
+  }
+
+  Future<void> _captureFrame() async {
+    final f = _curFile;
+    try {
+      final outPath = await _ch.invokeMethod<String>('captureFrame', {'path': f.path, 'ms': _posMs});
+      if (outPath == null || !mounted) return;
+      await saveFileAnywhereDialog(
+        context,
+        sourcePath: outPath,
+        suggestedName: '${p.basenameWithoutExtension(f.path)}_${_posMs ~/ 1000}s.jpg',
+      );
+    } catch (e) {
+      if (mounted) {
+        notifyCmd(context, '${tr('تعذّر التقاط الصورة', 'Frame capture failed')}: $e', icon: Icons.error_outline);
+      }
+    }
+  }
+
+  void _showPlaylistSheet() {
+    showModalBottomSheet(
+      context: context,
+      builder: (b) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(children: [
+              Icon(widget.isVideo ? Icons.video_library_rounded : Icons.queue_music_rounded, color: Colors.blue),
+              const SizedBox(width: 8),
+              Expanded(child: Text('${tr('قائمة التشغيل', 'Playlist')} (${_playlist.length})', style: const TextStyle(fontSize: 16))),
+              IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
+            ]),
+          ),
+          const Divider(height: 1),
+          Flexible(
+            child: ListView.builder(
+              shrinkWrap: true,
+              itemCount: _playlist.length,
+              itemBuilder: (_, i) {
+                final it = _playlist[i];
+                final cur = i == _curIdx;
+                return ListTile(
+                  selected: cur,
+                  leading: Icon(cur ? Icons.play_arrow_rounded : (widget.isVideo ? Icons.movie : Icons.music_note)),
+                  title: Text(it.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(fmtSize(it.size), style: const TextStyle(fontSize: 11.5)),
+                  onTap: () {
+                    Navigator.pop(b);
+                    _switchTrack(i);
+                  },
+                );
+              },
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+
   String _fmtMs(int ms) {
     final sec = (ms / 1000).floor();
     final h = sec ~/ 3600;
@@ -158,13 +310,18 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     _poller?.cancel();
     _ch.setMethodCallHandler(null);
     _ch.invokeMethod('dispose').catchError((_) {});
+    if (_landscape) {
+      SystemChrome.setPreferredOrientations(const []);
+    }
     super.dispose();
   }
 
   Widget _controls() {
     final maxDur = math.max(1, _durMs).toDouble();
+    final hasPrev = _curIdx > 0;
+    final hasNext = _curIdx < _playlist.length - 1;
     return Container(
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 14),
       decoration: BoxDecoration(
         color: Colors.black.withValues(alpha: widget.isVideo ? 0.72 : 0.35),
         borderRadius: widget.isVideo ? null : BorderRadius.circular(20),
@@ -190,29 +347,74 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               icon: Icon(_loop ? Icons.repeat_one : Icons.repeat),
               onPressed: _toggleLoop,
             ),
+            if (_playlist.length > 1)
+              IconButton(
+                color: hasPrev ? Colors.white : Colors.white38,
+                icon: const Icon(Icons.skip_previous_rounded),
+                onPressed: hasPrev ? () => _switchTrack(_curIdx - 1) : null,
+              ),
             IconButton(
               color: Colors.white,
-              iconSize: 30,
               icon: const Icon(Icons.replay_10),
               onPressed: () => _seekTo(_posMs - 10000),
             ),
             FilledButton(
-              style: FilledButton.styleFrom(shape: const CircleBorder(), padding: const EdgeInsets.all(14)),
+              style: FilledButton.styleFrom(shape: const CircleBorder(), padding: const EdgeInsets.all(12)),
               onPressed: _togglePlay,
-              child: Icon(_playing ? Icons.pause : Icons.play_arrow, size: 32),
+              child: Icon(_playing ? Icons.pause : Icons.play_arrow, size: 30),
             ),
             IconButton(
               color: Colors.white,
-              iconSize: 30,
               icon: const Icon(Icons.forward_10),
               onPressed: () => _seekTo(_posMs + 10000),
             ),
+            if (_playlist.length > 1)
+              IconButton(
+                color: hasNext ? Colors.white : Colors.white38,
+                icon: const Icon(Icons.skip_next_rounded),
+                onPressed: hasNext ? () => _switchTrack(_curIdx + 1) : null,
+              ),
             ActionChip(
               backgroundColor: Colors.white24,
               side: BorderSide.none,
-              label: Text('${_speed}x', style: const TextStyle(color: Colors.white, fontSize: 12)),
+              label: Text('${_speed}x', style: const TextStyle(color: Colors.white, fontSize: 11.5)),
               onPressed: _cycleSpeed,
             ),
+          ]),
+          Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+            IconButton(
+              tooltip: _muted ? tr('تشغيل الصوت', 'Unmute') : tr('كتم الصوت', 'Mute'),
+              color: _muted ? Colors.redAccent : Colors.white70,
+              icon: Icon(_muted ? Icons.volume_off_rounded : Icons.volume_up_rounded),
+              onPressed: _toggleMute,
+            ),
+            if (widget.isVideo) ...[
+              IconButton(
+                tooltip: tr('التقاط صورة من الفيديو', 'Capture frame'),
+                color: Colors.white70,
+                icon: const Icon(Icons.camera_alt_outlined),
+                onPressed: _captureFrame,
+              ),
+              IconButton(
+                tooltip: tr('وضع الأبعاد', 'Fit / Cover'),
+                color: Colors.white70,
+                icon: Icon(_fit == BoxFit.cover ? Icons.crop_free_rounded : Icons.fit_screen_rounded),
+                onPressed: _cycleFit,
+              ),
+              IconButton(
+                tooltip: tr('تدوير الشاشة', 'Rotate screen'),
+                color: _landscape ? Colors.lightBlueAccent : Colors.white70,
+                icon: const Icon(Icons.screen_rotation_rounded),
+                onPressed: _toggleOrientation,
+              ),
+            ],
+            if (_playlist.length > 1)
+              IconButton(
+                tooltip: tr('قائمة التشغيل', 'Playlist'),
+                color: Colors.white70,
+                icon: const Icon(Icons.queue_music_rounded),
+                onPressed: _showPlaylistSheet,
+              ),
           ]),
         ]),
       ),
@@ -221,89 +423,135 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final f = _curFile;
     return Scaffold(
       backgroundColor: widget.isVideo ? Colors.black : Colors.blueGrey.shade900,
       appBar: AppBar(
         backgroundColor: Colors.black87,
         foregroundColor: Colors.white,
-        title: Text(widget.file.name, overflow: TextOverflow.ellipsis),
+        title: Text(f.name, overflow: TextOverflow.ellipsis),
         actions: [
-          IconButton(icon: const Icon(Icons.share), onPressed: () => shareFile(widget.file.path)),
+          ViewerQuickSaveButton(
+            filePath: f.path,
+            color: Colors.white,
+            onSaved: (newPath) => setState(() => _playlist[_curIdx] = infoOf(newPath)),
+          ),
+          ViewerEssentialsPopupMenu(
+            filePath: f.path,
+            onSavedCopy: (newPath) => setState(() => _playlist[_curIdx] = infoOf(newPath)),
+            onRenamed: (newPath) => setState(() => _playlist[_curIdx] = infoOf(newPath)),
+          ),
         ],
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      const Icon(Icons.error_outline, color: Colors.redAccent, size: 52),
-                      const SizedBox(height: 12),
-                      Text(
-                        tr('تعذّر تشغيل هذا الملف على مشغّل النظام:\n$_error', 'Cannot play media:\n$_error'),
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(color: Colors.white),
-                      ),
-                      const SizedBox(height: 14),
-                      FilledButton.icon(
-                        icon: const Icon(Icons.share),
-                        label: Text(t('share')),
-                        onPressed: () => shareFile(widget.file.path),
-                      ),
-                    ]),
-                  ),
-                )
-              : widget.isVideo
-                  ? GestureDetector(
-                      onTap: () => setState(() => _showOverlay = !_showOverlay),
-                      child: Stack(fit: StackFit.expand, children: [
-                        Center(
-                          child: _textureId >= 0
-                              ? AspectRatio(
-                                  aspectRatio: _aspect.isFinite && _aspect > 0 ? _aspect : 16 / 9,
-                                  child: Texture(textureId: _textureId),
-                                )
-                              : const Icon(Icons.movie, color: Colors.white54, size: 64),
-                        ),
-                        if (_showOverlay)
-                          Positioned(left: 0, right: 0, bottom: 0, child: _controls()),
-                      ]),
-                    )
-                  : Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                        Container(
-                          width: 170,
-                          height: 170,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            gradient: RadialGradient(
-                              colors: [Colors.blue.shade400, Colors.indigo.shade900],
-                            ),
-                            boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.45), blurRadius: 20)],
+      body: Column(children: [
+        IncomingExternalFileBanner(
+          filePath: f.path,
+          onSaved: (newPath) => setState(() => _playlist[_curIdx] = infoOf(newPath)),
+        ),
+        Expanded(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator())
+              : _error != null
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(mainAxisSize: MainAxisSize.min, children: [
+                          const Icon(Icons.error_outline, color: Colors.redAccent, size: 52),
+                          const SizedBox(height: 12),
+                          Text(
+                            tr('تعذّر تشغيل هذا الملف على مشغّل النظام:\n$_error', 'Cannot play media:\n$_error'),
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: Colors.white),
                           ),
-                          child: Icon(_playing ? Icons.graphic_eq : Icons.music_note, color: Colors.white, size: 78),
+                          const SizedBox(height: 14),
+                          Wrap(spacing: 8, alignment: WrapAlignment.center, children: [
+                            FilledButton.icon(
+                              icon: const Icon(Icons.apps_rounded),
+                              label: Text(tr('فتح بتطبيق آخر', 'Open with...')),
+                              onPressed: () => openWithExternal(context, f.path),
+                            ),
+                            OutlinedButton.icon(
+                              icon: const Icon(Icons.share),
+                              label: Text(t('share')),
+                              onPressed: () => shareFile(f.path),
+                            ),
+                          ]),
+                        ]),
+                      ),
+                    )
+                  : widget.isVideo
+                      ? GestureDetector(
+                          onTap: () => setState(() => _showOverlay = !_showOverlay),
+                          child: Stack(fit: StackFit.expand, children: [
+                            Center(
+                              child: _textureId >= 0
+                                  ? (_fit == BoxFit.cover
+                                      ? FittedBox(
+                                          fit: BoxFit.cover,
+                                          clipBehavior: Clip.hardEdge,
+                                          child: SizedBox(
+                                            width: 1000,
+                                            height: 1000 / (_aspect.isFinite && _aspect > 0 ? _aspect : 16 / 9),
+                                            child: Texture(textureId: _textureId),
+                                          ),
+                                        )
+                                      : AspectRatio(
+                                          aspectRatio: _aspect.isFinite && _aspect > 0 ? _aspect : 16 / 9,
+                                          child: Texture(textureId: _textureId),
+                                        ))
+                                  : const Icon(Icons.movie, color: Colors.white54, size: 64),
+                            ),
+                            if (_showOverlay) Positioned(left: 0, right: 0, bottom: 0, child: _controls()),
+                          ]),
+                        )
+                      : SingleChildScrollView(
+                          padding: const EdgeInsets.all(20),
+                          child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                            const SizedBox(height: 16),
+                            Container(
+                              width: 164,
+                              height: 164,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: RadialGradient(
+                                  colors: [Colors.blue.shade400, Colors.indigo.shade900],
+                                ),
+                                boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.45), blurRadius: 20)],
+                              ),
+                              child: Icon(_playing ? Icons.graphic_eq : Icons.music_note, color: Colors.white, size: 74),
+                            ),
+                            const SizedBox(height: 20),
+                            Text(
+                              f.name,
+                              textAlign: TextAlign.center,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Colors.white, fontSize: 18),
+                            ),
+                            if (_artist.isNotEmpty || _album.isNotEmpty) ...[
+                              const SizedBox(height: 6),
+                              Text(
+                                [_artist, _album].where((x) => x.isNotEmpty).join(' • '),
+                                style: const TextStyle(color: Colors.lightBlueAccent, fontSize: 13),
+                                textAlign: TextAlign.center,
+                              ),
+                            ],
+                            const SizedBox(height: 6),
+                            Text(
+                              '${fmtSize(f.size)}${_bitrate > 0 ? ' • ${_bitrate ~/ 1000} kbps' : ''}',
+                              style: const TextStyle(color: Colors.white70, fontSize: 12),
+                            ),
+                            const SizedBox(height: 22),
+                            _controls(),
+                          ]),
                         ),
-                        const SizedBox(height: 24),
-                        Text(
-                          widget.file.name,
-                          textAlign: TextAlign.center,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(color: Colors.white, fontSize: 18),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(fmtSize(widget.file.size), style: const TextStyle(color: Colors.white70)),
-                        const SizedBox(height: 28),
-                        _controls(),
-                      ]),
-                    ),
+        ),
+      ]),
     );
   }
 }
 
-// ───────────────────────── Code / Text / CSV / JSON Viewer ─────────────────────────
+// ───────────────────────── Code / Text / CSV / JSON / MD / HTML Viewer ─────────────────────────
 
 class CodeViewerScreen extends StatefulWidget {
   final FInfo file;
@@ -314,15 +562,18 @@ class CodeViewerScreen extends StatefulWidget {
 }
 
 class _CodeViewerScreenState extends State<CodeViewerScreen> {
-  static const _kWindowBytes = 1536 * 1024; // 1.5 MB window per chunk for giant logs/CSVs
+  static const _kWindowBytes = 1536 * 1024;
+  late FInfo _curFile = widget.file;
   String _raw = '';
   int _totalBytes = 0;
   int _windowOffset = 0;
   bool _loading = true;
   bool _editing = false;
   bool _lineNumbers = true;
+  bool _wordWrap = true;
   bool _prettyJson = false;
   bool _csvTable = false;
+  bool _formattedPreview = false;
   bool _searching = false;
   bool _sPenActive = false;
   StylusMode _sPenMode = StylusMode.navigate;
@@ -332,11 +583,13 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
   late TextEditingController _editCtrl;
   final _searchCtrl = TextEditingController();
 
-  String get _ext => p.extension(widget.file.path).replaceFirst('.', '').toLowerCase();
+  String get _ext => p.extension(_curFile.path).replaceFirst('.', '').toLowerCase();
   bool get _isJson => _ext == 'json';
   bool get _isCsv => _ext == 'csv';
+  bool get _isMd => _ext == 'md';
+  bool get _isHtml => _ext == 'html' || _ext == 'htm';
   bool get _isWindowed => _totalBytes > _kWindowBytes;
-  bool get _isReadOnly => widget.forceViewOnly || widget.file.path.contains('/cache/incoming/');
+  bool get _isReadOnly => widget.forceViewOnly || isExternalTempPath(_curFile.path);
 
   @override
   void initState() {
@@ -347,7 +600,7 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
 
   Future<void> _load({int offset = 0}) async {
     try {
-      final f = File(widget.file.path);
+      final f = File(_curFile.path);
       final total = await f.length();
       final safeOffset = total == 0 ? 0 : offset.clamp(0, math.max(0, total - 1)).toInt();
       final toRead = math.min(_kWindowBytes, math.max(0, total - safeOffset));
@@ -395,28 +648,42 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
     return _raw;
   }
 
-  Future<void> _save() async {
-    final text = _editCtrl.text;
-    final saveAsCopy = _isReadOnly || _isWindowed;
+  Future<void> _save({bool saveAs = false}) async {
+    final text = _editing ? _editCtrl.text : _raw;
+    if (saveAs || _isReadOnly || _isWindowed) {
+      final saved = await saveStringAnywhereDialog(
+        context,
+        content: text,
+        suggestedName: _isWindowed
+            ? '${p.basenameWithoutExtension(_curFile.path)}_part.${_ext.isEmpty ? 'txt' : _ext}'
+            : _curFile.name,
+        initialDir: isExternalTempPath(_curFile.path) ? null : p.dirname(_curFile.path),
+        title: tr('حفظ النص واختيار المكان', 'Save text & choose location'),
+      );
+      if (saved != null && mounted) {
+        setState(() {
+          if (!_isWindowed) _curFile = infoOf(saved);
+          _raw = text;
+          _editing = false;
+        });
+      }
+      return;
+    }
     try {
       final res = await atomicWriteString(
-        targetPath: widget.file.path,
+        targetPath: _curFile.path,
         content: text,
-        isReadOnly: saveAsCopy,
-        fallbackName: _isWindowed
-            ? '${p.basenameWithoutExtension(widget.file.path)}_part.${_ext.isEmpty ? 'txt' : _ext}'
-            : widget.file.name,
+        isReadOnly: false,
+        fallbackName: _curFile.name,
       );
       if (!mounted) return;
       setState(() {
         _raw = text;
         _editing = false;
+        if (res.usedFallback) _curFile = infoOf(res.path);
       });
-      if (saveAsCopy || res.usedFallback) {
-        savedSnack(context, res.path);
-      } else {
-        notifyCmd(context, tr('تم حفظ التعديلات بأمان', 'Saved changes safely'), icon: Icons.check_circle);
-      }
+      loadIndex(silent: true);
+      notifyCmd(context, tr('تم حفظ التعديلات بأمان', 'Saved changes safely'), icon: Icons.check_circle);
     } catch (e) {
       if (mounted) {
         notifyCmd(context, '${tr('خطأ في الحفظ', 'Save error')}: $e', icon: Icons.error_outline);
@@ -424,27 +691,43 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
     }
   }
 
-  Widget _buildCsvView() {
-    final lines = const LineSplitter().convert(_raw).where((l) => l.trim().isNotEmpty).toList();
-    if (lines.isEmpty) return Center(child: Text(t('empty')));
-    final rows = lines.take(400).map((line) {
-      final out = <String>[];
-      final sb = StringBuffer();
-      var inQ = false;
-      for (var i = 0; i < line.length; i++) {
-        final ch = line[i];
-        if (ch == '"') {
-          inQ = !inQ;
-        } else if (ch == ',' && !inQ) {
-          out.add(sb.toString().trim());
-          sb.clear();
-        } else {
-          sb.write(ch);
-        }
+  Future<void> _findAndReplaceDialog() async {
+    final findC = TextEditingController(text: _query);
+    final repC = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dc) => AlertDialog(
+        title: Text(tr('بحث واستبدال الكل', 'Find & replace all')),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(controller: findC, autofocus: true, decoration: InputDecoration(labelText: tr('البحث عن', 'Find'), border: const OutlineInputBorder())),
+          const SizedBox(height: 10),
+          TextField(controller: repC, decoration: InputDecoration(labelText: tr('استبدال بـ', 'Replace with'), border: const OutlineInputBorder())),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dc, false), child: Text(t('cancel'))),
+          FilledButton(onPressed: () => Navigator.pop(dc, true), child: Text(tr('استبدال', 'Replace'))),
+        ],
+      ),
+    );
+    final fStr = findC.text;
+    final rStr = repC.text;
+    findC.dispose();
+    repC.dispose();
+    if (ok == true && fStr.isNotEmpty && mounted) {
+      final before = _editCtrl.text;
+      final count = fStr.allMatches(before).length;
+      if (count == 0) {
+        notifyCmd(context, tr('لا توجد مطابقات', 'No matches found'), icon: Icons.info_outline);
+        return;
       }
-      out.add(sb.toString().trim());
-      return out;
-    }).toList();
+      setState(() => _editCtrl.text = before.replaceAll(fStr, rStr));
+      notifyCmd(context, tr('تم استبدال $count موضع', 'Replaced $count occurrence(s)'), icon: Icons.find_replace);
+    }
+  }
+
+  Widget _buildCsvView() {
+    final rows = parseCsvString(_raw).take(400).toList();
+    if (rows.isEmpty) return Center(child: Text(t('empty')));
     final cols = rows.fold<int>(0, (m, r) => math.max(m, r.length));
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
@@ -467,6 +750,52 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
     );
   }
 
+  Widget _buildFormattedPreview() {
+    if (_isHtml) {
+      final doc = html_parser.parse(_raw);
+      doc.querySelectorAll('script,style').forEach((e) => e.remove());
+      final txt = doc.body?.text.replaceAll(RegExp(r'\n{3,}'), '\n\n').trim() ?? _raw;
+      return SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: SelectableText(
+          txt,
+          textDirection: RegExp(r'[\u0600-\u06FF]').hasMatch(txt) ? TextDirection.rtl : TextDirection.ltr,
+          style: TextStyle(fontSize: _fontSize + 1, height: 1.65),
+        ),
+      );
+    }
+    final lines = const LineSplitter().convert(_raw);
+    return ListView.builder(
+      padding: const EdgeInsets.all(16),
+      itemCount: lines.length,
+      itemBuilder: (_, i) {
+        final l = lines[i].trimRight();
+        if (l.startsWith('# ')) {
+          return Padding(
+            padding: const EdgeInsets.only(top: 10, bottom: 6),
+            child: Text(l.substring(2), style: TextStyle(fontSize: _fontSize + 7, fontWeight: FontWeight.w900)),
+          );
+        }
+        if (l.startsWith('## ')) {
+          return Padding(
+            padding: const EdgeInsets.only(top: 8, bottom: 4),
+            child: Text(l.substring(3), style: TextStyle(fontSize: _fontSize + 4, fontWeight: FontWeight.w800)),
+          );
+        }
+        if (l.startsWith('- ') || l.startsWith('* ')) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Text('• ${l.substring(2)}', style: TextStyle(fontSize: _fontSize, height: 1.5)),
+          );
+        }
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Text(l, style: TextStyle(fontSize: _fontSize, height: 1.5)),
+        );
+      },
+    );
+  }
+
   @override
   void dispose() {
     _editCtrl.dispose();
@@ -478,58 +807,59 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
   Widget build(BuildContext context) {
     final text = _displayText();
     final lines = const LineSplitter().convert(text);
-    final matchCount = _query.isEmpty
-        ? 0
-        : lines.where((l) => l.toLowerCase().contains(_query)).length;
+    final words = text.trim().isEmpty ? 0 : text.trim().split(RegExp(r'\s+')).length;
+    final matchCount = _query.isEmpty ? 0 : lines.where((l) => l.toLowerCase().contains(_query)).length;
     final selectTextMode = _sPenActive && _sPenMode == StylusMode.selectText;
     final endByte = math.min(_totalBytes, _windowOffset + _kWindowBytes);
 
-    final readerContent = _isCsv && _csvTable
+    Widget buildLinesList() => ListView.builder(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
+          itemCount: lines.length,
+          itemBuilder: (_, i) {
+            final line = lines[i];
+            final hit = _query.isNotEmpty && line.toLowerCase().contains(_query);
+            return Container(
+              color: hit ? Colors.amber.withValues(alpha: 0.35) : null,
+              padding: const EdgeInsets.symmetric(vertical: 1.5),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                if (_lineNumbers)
+                  SizedBox(
+                    width: 42,
+                    child: Text(
+                      '${i + 1}',
+                      style: TextStyle(fontFamily: 'monospace', fontSize: _fontSize - 2, color: Colors.grey),
+                    ),
+                  ),
+                Expanded(
+                  child: AdaptiveStylusText(
+                    line.isEmpty ? ' ' : line,
+                    selectTextMode: selectTextMode,
+                    style: TextStyle(
+                      fontFamily: _ext == 'txt' || _ext == 'md' ? 'Tajawal' : 'monospace',
+                      fontSize: _fontSize,
+                    ),
+                  ),
+                ),
+              ]),
+            );
+          },
+        );
+
+    final readerContent = (_isCsv && _csvTable)
         ? _buildCsvView()
-        : Directionality(
-            textDirection: RegExp(r'[\u0600-\u06FF]').hasMatch(text.length > 200 ? text.substring(0, 200) : text)
-                ? TextDirection.rtl
-                : TextDirection.ltr,
-            child: AppScrollbar(
-              builder: (_, sc) => ListView.builder(
-                controller: sc,
-                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
-                itemCount: lines.length,
-                itemBuilder: (_, i) {
-                  final line = lines[i];
-                  final hit = _query.isNotEmpty && line.toLowerCase().contains(_query);
-                  return Container(
-                    color: hit ? Colors.amber.withValues(alpha: 0.35) : null,
-                    padding: const EdgeInsets.symmetric(vertical: 1.5),
-                    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      if (_lineNumbers)
-                        SizedBox(
-                          width: 42,
-                          child: Text(
-                            '${i + 1}',
-                            style: TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: _fontSize - 2,
-                              color: Colors.grey,
-                            ),
-                          ),
-                        ),
-                      Expanded(
-                        child: AdaptiveStylusText(
-                          line.isEmpty ? ' ' : line,
-                          selectTextMode: selectTextMode,
-                          style: TextStyle(
-                            fontFamily: _ext == 'txt' || _ext == 'md' ? 'Tajawal' : 'monospace',
-                            fontSize: _fontSize,
-                          ),
-                        ),
+        : ((_isMd || _isHtml) && _formattedPreview)
+            ? _buildFormattedPreview()
+            : Directionality(
+                textDirection: RegExp(r'[\u0600-\u06FF]').hasMatch(text.length > 200 ? text.substring(0, 200) : text)
+                    ? TextDirection.rtl
+                    : TextDirection.ltr,
+                child: _wordWrap
+                    ? buildLinesList()
+                    : SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: SizedBox(width: 1400, child: buildLinesList()),
                       ),
-                    ]),
-                  );
-                },
-              ),
-            ),
-          );
+              );
 
     return Scaffold(
       appBar: AppBar(
@@ -543,7 +873,7 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
                 ),
                 onChanged: (v) => setState(() => _query = v.toLowerCase()),
               )
-            : Text(widget.file.name, overflow: TextOverflow.ellipsis),
+            : Text(_curFile.name, overflow: TextOverflow.ellipsis),
         leading: _searching
             ? IconButton(
                 icon: const Icon(Icons.arrow_back),
@@ -555,29 +885,46 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
               )
             : null,
         actions: [
-          if (_editing)
+          if (_editing) ...[
+            IconButton(
+              tooltip: tr('بحث واستبدال', 'Find & replace'),
+              icon: const Icon(Icons.find_replace_rounded),
+              onPressed: _findAndReplaceDialog,
+            ),
+            IconButton(
+              tooltip: tr('حفظ باسم في...', 'Save as...'),
+              icon: const Icon(Icons.save_as_rounded),
+              onPressed: () => _save(saveAs: true),
+            ),
             FilledButton.icon(
               icon: const Icon(Icons.save, size: 17),
-              label: Text(_isWindowed ? tr('حفظ جزء كنسخة', 'Save chunk') : tr('حفظ', 'Save')),
-              onPressed: _save,
-            )
-          else ...[
+              label: Text(_isWindowed ? tr('حفظ جزء', 'Chunk') : tr('حفظ', 'Save')),
+              onPressed: () => _save(saveAs: false),
+            ),
+            const SizedBox(width: 4),
+          ] else ...[
+            if (_isCsv)
+              IconButton(
+                tooltip: tr('تعديل كجدول', 'Edit as table'),
+                icon: const Icon(Icons.table_chart_rounded),
+                onPressed: () async {
+                  await openTableEditorFromFile(context, _curFile.path);
+                  if (mounted) _load();
+                },
+              ),
+            IconButton(
+              tooltip: tr('تحويل إلى PDF', 'Export to PDF'),
+              icon: const Icon(Icons.picture_as_pdf_rounded),
+              onPressed: () => convertAnyFileToPdfDialog(context, initialPath: _curFile.path),
+            ),
             IconButton(
               tooltip: tr('أداة القلم S Pen', 'S Pen tool'),
-              icon: Icon(
-                Icons.draw_rounded,
-                color: _sPenActive ? const Color(0xFF0288D1) : null,
-              ),
+              icon: Icon(Icons.draw_rounded, color: _sPenActive ? const Color(0xFF0288D1) : null),
               onPressed: () {
                 setState(() {
                   _sPenActive = !_sPenActive;
                   if (_sPenActive) _sPenMode = AppState.defaultStylusMode.value;
                 });
-                notifyCmd(
-                  context,
-                  _sPenActive ? stylusModeDesc(_sPenMode) : tr('تم إيقاف شريط S Pen', 'S Pen toolbar hidden'),
-                  icon: Icons.draw_rounded,
-                );
               },
             ),
             IconButton(
@@ -593,8 +940,12 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
                 _editing = true;
               }),
             ),
-            PopupMenuButton<String>(
-              onSelected: (v) {
+            ViewerEssentialsPopupMenu(
+              filePath: _curFile.path,
+              readOnly: widget.forceViewOnly,
+              onSavedCopy: (newPath) => setState(() => _curFile = infoOf(newPath)),
+              onRenamed: (newPath) => setState(() => _curFile = infoOf(newPath)),
+              onExtraSelected: (v) {
                 switch (v) {
                   case 'inc':
                     setState(() => _fontSize = (_fontSize + 2).clamp(10, 28));
@@ -602,97 +953,121 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
                     setState(() => _fontSize = (_fontSize - 2).clamp(10, 28));
                   case 'lines':
                     setState(() => _lineNumbers = !_lineNumbers);
+                  case 'wrap':
+                    setState(() => _wordWrap = !_wordWrap);
                   case 'json':
                     setState(() => _prettyJson = !_prettyJson);
                   case 'csv':
                     setState(() => _csvTable = !_csvTable);
+                  case 'preview':
+                    setState(() => _formattedPreview = !_formattedPreview);
+                  case 'tts':
+                    TtsController.instance.speak(text);
                   case 'copy':
                     Clipboard.setData(ClipboardData(text: text));
                     notifyCmd(context, tr('تم نسخ النص', 'Copied text'), icon: Icons.copy);
-                  case 'share':
-                    shareFile(widget.file.path);
                 }
               },
-              itemBuilder: (_) => [
+              extraItems: [
                 PopupMenuItem(value: 'inc', child: Text(tr('تكبير الخط +', 'Font +'))),
                 PopupMenuItem(value: 'dec', child: Text(tr('تصغير الخط -', 'Font -'))),
                 CheckedPopupMenuItem(value: 'lines', checked: _lineNumbers, child: Text(tr('أرقام الأسطر', 'Line numbers'))),
+                CheckedPopupMenuItem(value: 'wrap', checked: _wordWrap, child: Text(tr('التفاف الأسطر', 'Word wrap'))),
                 if (_isJson && !_isWindowed) CheckedPopupMenuItem(value: 'json', checked: _prettyJson, child: Text(tr('تنسيق JSON', 'Pretty JSON'))),
                 if (_isCsv) CheckedPopupMenuItem(value: 'csv', checked: _csvTable, child: Text(tr('عرض جدول CSV', 'CSV Table'))),
+                if (_isMd || _isHtml) CheckedPopupMenuItem(value: 'preview', checked: _formattedPreview, child: Text(tr('معاينة منسّقة', 'Formatted preview'))),
+                PopupMenuItem(value: 'tts', child: Text(tr('قراءة صوتية', 'Read aloud (TTS)'))),
                 PopupMenuItem(value: 'copy', child: Text(tr('نسخ الكل', 'Copy all'))),
-                PopupMenuItem(value: 'share', child: Text(t('share'))),
               ],
             ),
           ],
         ],
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-              ? Center(child: Text(_error!))
-              : _editing
-                  ? Column(children: [
-                      if (_isWindowed)
-                        Container(
-                          width: double.infinity,
-                          color: Colors.amber.withValues(alpha: 0.2),
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                          child: Text(
-                            tr('ملف كبير جداً: سيُحفظ هذا الجزء كنسخة جديدة لحماية الملف الأصلي.',
-                                'Large file: this chunk will be saved as a new copy to protect the original.'),
-                            style: const TextStyle(fontSize: 12),
-                          ),
-                        ),
-                      Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.all(10),
-                          child: TextField(
-                            controller: _editCtrl,
-                            maxLines: null,
-                            expands: true,
-                            style: TextStyle(fontFamily: 'monospace', fontSize: _fontSize),
-                            decoration: const InputDecoration(border: OutlineInputBorder()),
-                          ),
-                        ),
-                      ),
-                    ])
-                  : Column(children: [
-                      if (_isWindowed)
-                        Container(
-                          color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                          child: Row(children: [
-                            Expanded(
+      body: Column(children: [
+        IncomingExternalFileBanner(
+          filePath: _curFile.path,
+          onSaved: (newPath) => setState(() => _curFile = infoOf(newPath)),
+        ),
+        Expanded(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator())
+              : _error != null
+                  ? Center(child: Text(_error!))
+                  : _editing
+                      ? Column(children: [
+                          if (_isWindowed)
+                            Container(
+                              width: double.infinity,
+                              color: Colors.amber.withValues(alpha: 0.2),
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                               child: Text(
-                                '${tr('ملف كبير', 'Large file')} (${fmtSize(_totalBytes)}) • ${fmtSize(_windowOffset)}–${fmtSize(endByte)}',
-                                style: const TextStyle(fontSize: 11.5),
-                                overflow: TextOverflow.ellipsis,
+                                tr('ملف كبير جداً: سيُحفظ هذا الجزء كنسخة جديدة لحماية الملف الأصلي.',
+                                    'Large file: this chunk will be saved as a new copy to protect the original.'),
+                                style: const TextStyle(fontSize: 12),
                               ),
                             ),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              icon: const Icon(Icons.chevron_right),
-                              onPressed: _windowOffset > 0 ? () => _load(offset: math.max(0, _windowOffset - _kWindowBytes)) : null,
+                          Expanded(
+                            child: Padding(
+                              padding: const EdgeInsets.all(10),
+                              child: TextField(
+                                controller: _editCtrl,
+                                maxLines: null,
+                                expands: true,
+                                style: TextStyle(fontFamily: 'monospace', fontSize: _fontSize),
+                                decoration: const InputDecoration(border: OutlineInputBorder()),
+                              ),
                             ),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              icon: const Icon(Icons.chevron_left),
-                              onPressed: endByte < _totalBytes ? () => _load(offset: _windowOffset + _kWindowBytes) : null,
+                          ),
+                        ])
+                      : Column(children: [
+                          if (_isWindowed)
+                            Container(
+                              color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                              child: Row(children: [
+                                Expanded(
+                                  child: Text(
+                                    '${tr('ملف كبير', 'Large file')} (${fmtSize(_totalBytes)}) • ${fmtSize(_windowOffset)}–${fmtSize(endByte)}',
+                                    style: const TextStyle(fontSize: 11.5),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                IconButton(
+                                  visualDensity: VisualDensity.compact,
+                                  icon: const Icon(Icons.chevron_right),
+                                  onPressed: _windowOffset > 0 ? () => _load(offset: math.max(0, _windowOffset - _kWindowBytes)) : null,
+                                ),
+                                IconButton(
+                                  visualDensity: VisualDensity.compact,
+                                  icon: const Icon(Icons.chevron_left),
+                                  onPressed: endByte < _totalBytes ? () => _load(offset: _windowOffset + _kWindowBytes) : null,
+                                ),
+                              ]),
                             ),
-                          ]),
-                        ),
-                      Expanded(
-                        child: StylusSmartWorkspace(
-                          filePath: widget.file.path,
-                          sectionKey: 'code_$_windowOffset',
-                          barVisible: _sPenActive,
-                          mode: _sPenMode,
-                          onModeChanged: (m) => setState(() => _sPenMode = m),
-                          onCloseBar: () => setState(() => _sPenActive = false),
-                          child: readerContent,
-                        ),
-                      ),
-                    ]),
+                          Expanded(
+                            child: StylusSmartWorkspace(
+                              filePath: _curFile.path,
+                              sectionKey: 'code_$_windowOffset',
+                              barVisible: _sPenActive,
+                              mode: _sPenMode,
+                              onModeChanged: (m) => setState(() => _sPenMode = m),
+                              onCloseBar: () => setState(() => _sPenActive = false),
+                              child: readerContent,
+                            ),
+                          ),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                            color: Theme.of(context).colorScheme.surfaceContainerLow,
+                            child: Text(
+                              '${lines.length} ${tr('سطر', 'lines')} • $words ${tr('كلمة', 'words')} • ${text.length} ${tr('حرف', 'chars')}',
+                              style: const TextStyle(fontSize: 11, color: Colors.grey),
+                              textAlign: TextAlign.center,
+                            ),
+                          ),
+                        ]),
+        ),
+      ]),
     );
   }
 }
@@ -709,7 +1084,7 @@ class _ArcEntry {
 Future<List<_ArcEntry>> _readArchiveEntries(String path) async {
   final low = path.toLowerCase();
   final ext = p.extension(low);
-  if (ext == '.zip' || ext == '.epub') {
+  if (ext == '.zip' || ext == '.epub' || ext == '.apk' || ext == '.docx' || ext == '.xlsx' || ext == '.pptx') {
     final inp = InputFileStream(path);
     try {
       final arc = ZipDecoder().decodeStream(inp);
@@ -774,7 +1149,7 @@ Future<String?> _extractSingleEntry(Map<String, String> args) async {
     return null;
   }
 
-  if (ext == '.zip') {
+  if (ext == '.zip' || ext == '.apk' || ext == '.epub' || ext == '.docx' || ext == '.xlsx' || ext == '.pptx') {
     final inp = InputFileStream(path);
     try {
       return await pickFromArchive(ZipDecoder().decodeStream(inp));
@@ -842,7 +1217,7 @@ Future<int> _extractAllArchive(Map<String, String> args) async {
     return count;
   }
 
-  if (ext == '.zip') {
+  if (ext == '.zip' || ext == '.apk' || ext == '.epub' || ext == '.docx' || ext == '.xlsx' || ext == '.pptx') {
     final inp = InputFileStream(path);
     try {
       return await dump(ZipDecoder().decodeStream(inp));
@@ -859,7 +1234,7 @@ Future<int> _extractAllArchive(Map<String, String> args) async {
   } else if (ext == '.gz' || ext == '.tgz') {
     final isTarGz = low.endsWith('.tar.gz') || ext == '.tgz';
     final tmpPath = isTarGz
-        ? p.join(outDir, '.va_tmp.tar')
+        ? p.join(Directory.systemTemp.path, 'va_arc_${DateTime.now().microsecondsSinceEpoch}.tar')
         : p.join(outDir, p.basenameWithoutExtension(path));
     await File(tmpPath).parent.create(recursive: true);
     final inp = InputFileStream(path);
@@ -890,12 +1265,16 @@ class ArchiveViewerScreen extends StatefulWidget {
 }
 
 class _ArchiveViewerScreenState extends State<ArchiveViewerScreen> {
+  late FInfo _curFile = widget.file;
   List<_ArcEntry> _entries = [];
   bool _loading = true;
   bool _unsupported = false;
+  bool _searching = false;
+  String _query = '';
+  final _searchCtrl = TextEditingController();
   String? _error;
 
-  String get _ext => p.extension(widget.file.path).toLowerCase();
+  String get _ext => p.extension(_curFile.path).toLowerCase();
 
   @override
   void initState() {
@@ -908,9 +1287,15 @@ class _ArchiveViewerScreenState extends State<ArchiveViewerScreen> {
     }
   }
 
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
   Future<void> _load() async {
     try {
-      final list = await compute(_readArchiveEntries, widget.file.path);
+      final list = await compute(_readArchiveEntries, _curFile.path);
       if (!mounted) return;
       setState(() {
         _entries = list;
@@ -926,16 +1311,37 @@ class _ArchiveViewerScreenState extends State<ArchiveViewerScreen> {
   }
 
   Future<void> _extractAll() async {
-    final outRoot = p.join(await outDirPath(), 'Extracted', p.basenameWithoutExtension(widget.file.path));
+    final mode = await showDialog<String>(
+      context: context,
+      builder: (dc) => AlertDialog(
+        title: Text(tr('فك ضغط الأرشيف', 'Extract archive')),
+        content: Text(tr('هل تريد اختيار مجلد معين للاستخراج أم الاستخراج السريع داخل View All/Extracted؟',
+            'Choose a destination folder or extract quickly to View All/Extracted?')),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dc), child: Text(t('cancel'))),
+          OutlinedButton(onPressed: () => Navigator.pop(dc, 'quick'), child: Text(tr('سريع', 'Quick'))),
+          FilledButton(onPressed: () => Navigator.pop(dc, 'pick'), child: Text(tr('اختيار مجلد...', 'Choose folder...'))),
+        ],
+      ),
+    );
+    if (mode == null || !mounted) return;
+    String outRoot;
+    if (mode == 'pick') {
+      final picked = await pickDestinationFolderDialog(context);
+      if (picked == null || !mounted) return;
+      outRoot = p.join(picked, p.basenameWithoutExtension(_curFile.path));
+    } else {
+      outRoot = p.join(await outDirPath(), 'Extracted', p.basenameWithoutExtension(_curFile.path));
+    }
     await Directory(outRoot).create(recursive: true);
     if (!mounted) return;
     final count = await busy<int>(context, (st) async {
       st(tr('جاري فك الضغط...', 'Extracting...'));
-      return compute(_extractAllArchive, {'path': widget.file.path, 'outDir': outRoot});
+      return compute(_extractAllArchive, {'path': _curFile.path, 'outDir': outRoot});
     });
     if (count != null && mounted) {
       loadIndex();
-      notifyCmd(context, tr('تم استخراج $count ملف إلى View All/Extracted', 'Extracted $count files'), icon: Icons.folder_open);
+      notifyCmd(context, tr('تم استخراج $count ملف في ${p.basename(outRoot)}', 'Extracted $count files'), icon: Icons.folder_open);
     }
   }
 
@@ -944,100 +1350,175 @@ class _ArchiveViewerScreenState extends State<ArchiveViewerScreen> {
     final tmpDir = p.join(Directory.systemTemp.path, 'va_arc_${DateTime.now().microsecondsSinceEpoch}');
     final extracted = await busy<String?>(context, (st) async {
       st(e.name);
-      return compute(_extractSingleEntry, {'path': widget.file.path, 'entry': e.name, 'outDir': tmpDir});
+      return compute(_extractSingleEntry, {'path': _curFile.path, 'entry': e.name, 'outDir': tmpDir});
     });
     if (extracted != null && mounted) {
       openFile(context, infoOf(extracted), forceViewOnly: true);
     }
   }
 
+  Future<void> _extractSingleTo(_ArcEntry e) async {
+    if (!e.isFile) return;
+    final tmpDir = p.join(Directory.systemTemp.path, 'va_arc_${DateTime.now().microsecondsSinceEpoch}');
+    final extracted = await busy<String?>(context, (st) async {
+      st(e.name);
+      return compute(_extractSingleEntry, {'path': _curFile.path, 'entry': e.name, 'outDir': tmpDir});
+    });
+    if (extracted != null && mounted) {
+      await saveFileAnywhereDialog(context, sourcePath: extracted, suggestedName: p.basename(e.name));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final q = _query.trim().toLowerCase();
+    final filtered = q.isEmpty ? _entries : _entries.where((e) => e.name.toLowerCase().contains(q)).toList();
+    final totalUnpacked = _entries.where((e) => e.isFile).fold<int>(0, (a, e) => a + e.size);
+
     return Scaffold(
       appBar: AppBar(
-        title: Text(widget.file.name, overflow: TextOverflow.ellipsis),
+        title: _searching
+            ? TextField(
+                controller: _searchCtrl,
+                autofocus: true,
+                decoration: InputDecoration(hintText: t('search'), border: InputBorder.none),
+                onChanged: (v) => setState(() => _query = v),
+              )
+            : Text(_curFile.name, overflow: TextOverflow.ellipsis),
+        leading: _searching
+            ? IconButton(
+                icon: const Icon(Icons.arrow_back),
+                onPressed: () => setState(() {
+                  _searching = false;
+                  _query = '';
+                  _searchCtrl.clear();
+                }),
+              )
+            : null,
         actions: [
-          if (!_unsupported && _entries.isNotEmpty)
+          if (!_unsupported && _entries.isNotEmpty) ...[
+            IconButton(tooltip: t('search'), icon: const Icon(Icons.search), onPressed: () => setState(() => _searching = !_searching)),
             FilledButton.tonalIcon(
               icon: const Icon(Icons.unarchive, size: 17),
-              label: Text(tr('فك الكل', 'Extract all')),
+              label: Text(tr('فك الكل', 'Extract')),
               onPressed: _extractAll,
             ),
-          IconButton(icon: const Icon(Icons.share), onPressed: () => shareFile(widget.file.path)),
+          ],
+          ViewerQuickSaveButton(
+            filePath: _curFile.path,
+            onSaved: (newPath) => setState(() => _curFile = infoOf(newPath)),
+          ),
+          ViewerEssentialsPopupMenu(
+            filePath: _curFile.path,
+            onSavedCopy: (newPath) => setState(() => _curFile = infoOf(newPath)),
+            onRenamed: (newPath) => setState(() => _curFile = infoOf(newPath)),
+          ),
         ],
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _unsupported
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      const Icon(Icons.folder_zip, size: 64, color: Colors.brown),
-                      const SizedBox(height: 12),
-                      Text(
-                        tr('ملفات $_ext غير مدعومة للفك الداخلي المباشر بعد.\nيمكنك مشاركتها أو فتحها ببرنامج خارجي.',
-                            '$_ext archives are not extracted natively yet.\nShare or open with an external extractor.'),
-                        textAlign: TextAlign.center,
-                      ),
-                      const SizedBox(height: 14),
-                      FilledButton.icon(
-                        icon: const Icon(Icons.share),
-                        label: Text(t('share')),
-                        onPressed: () => shareFile(widget.file.path),
-                      ),
-                    ]),
-                  ),
-                )
-              : _error != null
-                  ? Center(child: Text(_error!))
-                  : _entries.isEmpty
-                      ? Center(child: Text(t('empty')))
-                      : AppScrollbar(
-                          builder: (_, sc) => ListView.builder(
-                            controller: sc,
-                            itemCount: _entries.length,
-                            itemBuilder: (_, i) {
-                              final e = _entries[i];
-                              final ft = e.isFile ? typeOf(e.name) : FType.other;
-                              return ListTile(
-                                leading: e.isFile
-                                    ? Icon(iconOf(ft), color: colorOf(ft))
-                                    : const FolderThumbnail(size: 36, radius: 8),
-                                title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                                subtitle: e.isFile ? Text(fmtSize(e.size)) : null,
-                                onTap: e.isFile ? () => _openEntry(e) : null,
-                              );
-                            },
+      body: Column(children: [
+        IncomingExternalFileBanner(
+          filePath: _curFile.path,
+          onSaved: (newPath) => setState(() => _curFile = infoOf(newPath)),
+        ),
+        if (!_loading && !_unsupported && _entries.isNotEmpty)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            color: Theme.of(context).colorScheme.surfaceContainerLow,
+            child: Text(
+              '${_entries.where((e) => e.isFile).length} ${tr('ملف', 'files')} • ${tr('الحجم المفكوك', 'Unpacked')}: ${fmtSize(totalUnpacked)}',
+              style: const TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+          ),
+        Expanded(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator())
+              : _unsupported
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(mainAxisSize: MainAxisSize.min, children: [
+                          const Icon(Icons.folder_zip, size: 64, color: Colors.brown),
+                          const SizedBox(height: 12),
+                          Text(
+                            tr('ملفات $_ext غير مدعومة للفك الداخلي المباشر بعد.\nيمكنك حفظها في أي مكان أو فتحها ببرنامج خارجي.',
+                                '$_ext archives are not extracted natively yet.\nSave anywhere or open with an external app.'),
+                            textAlign: TextAlign.center,
                           ),
-                        ),
+                          const SizedBox(height: 14),
+                          Wrap(spacing: 8, alignment: WrapAlignment.center, children: [
+                            FilledButton.icon(
+                              icon: const Icon(Icons.save_alt_rounded),
+                              label: Text(tr('حفظ في...', 'Save to...')),
+                              onPressed: () => saveFileAnywhereDialog(context, sourcePath: _curFile.path),
+                            ),
+                            OutlinedButton.icon(
+                              icon: const Icon(Icons.apps_rounded),
+                              label: Text(tr('فتح بتطبيق آخر', 'Open with...')),
+                              onPressed: () => openWithExternal(context, _curFile.path),
+                            ),
+                          ]),
+                        ]),
+                      ),
+                    )
+                  : _error != null
+                      ? Center(child: Text(_error!))
+                      : filtered.isEmpty
+                          ? Center(child: Text(t('empty')))
+                          : AppScrollbar(
+                              builder: (_, sc) => ListView.builder(
+                                controller: sc,
+                                itemCount: filtered.length,
+                                itemBuilder: (_, i) {
+                                  final e = filtered[i];
+                                  final ft = e.isFile ? typeOf(e.name) : FType.other;
+                                  return ListTile(
+                                    leading: e.isFile
+                                        ? Icon(iconOf(ft), color: colorOf(ft))
+                                        : const FolderThumbnail(size: 36, radius: 8),
+                                    title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                    subtitle: e.isFile ? Text(fmtSize(e.size)) : null,
+                                    trailing: e.isFile
+                                        ? IconButton(
+                                            tooltip: tr('استخراج إلى...', 'Extract to...'),
+                                            icon: const Icon(Icons.save_alt_rounded, size: 20),
+                                            onPressed: () => _extractSingleTo(e),
+                                          )
+                                        : null,
+                                    onTap: e.isFile ? () => _openEntry(e) : null,
+                                  );
+                                },
+                              ),
+                            ),
+        ),
+      ]),
     );
   }
 }
 
 // ───────────────────────── Office Viewer (DOCX / XLSX / PPTX + Legacy) ─────────────────────────
 
-class _DocxBlock {
+class OfficeSheetPublic {
+  final String name;
+  final List<List<String>> rows;
+  OfficeSheetPublic(this.name, this.rows);
+}
+
+class OfficeBlockPublic {
   final bool isTable;
   final bool isHeading;
   final String text;
   final List<List<String>> rows;
-  _DocxBlock({this.isTable = false, this.isHeading = false, this.text = '', this.rows = const []});
+  OfficeBlockPublic({this.isTable = false, this.isHeading = false, this.text = '', this.rows = const []});
 }
 
-class _XlsxSheet {
-  final String name;
-  final List<List<String>> rows;
-  _XlsxSheet(this.name, this.rows);
-}
-
-class _OfficeData {
-  final String kind; // docx, xlsx, pptx, legacy
-  final List<_DocxBlock> docBlocks;
-  final List<_XlsxSheet> sheets;
+class OfficeDataPublic {
+  final String kind;
+  final List<OfficeBlockPublic> docBlocks;
+  final List<OfficeSheetPublic> sheets;
   final List<List<String>> slides;
   final String legacyText;
-  _OfficeData({
+  OfficeDataPublic({
     required this.kind,
     this.docBlocks = const [],
     this.sheets = const [],
@@ -1055,7 +1536,7 @@ int _colIdx(String ref) {
   return math.max(0, idx - 1);
 }
 
-Future<_OfficeData> _parseOfficeFile(String path) async {
+Future<OfficeDataPublic> parseOfficeFilePublic(String path) async {
   final ext = p.extension(path).toLowerCase();
 
   if (ext == '.docx') {
@@ -1063,10 +1544,10 @@ Future<_OfficeData> _parseOfficeFile(String path) async {
     try {
       final arc = ZipDecoder().decodeStream(inp);
       final docXml = arc.findFile('word/document.xml');
-      if (docXml == null) return _OfficeData(kind: 'docx');
+      if (docXml == null) return OfficeDataPublic(kind: 'docx');
       final xml = XmlDocument.parse(utf8.decode(docXml.content, allowMalformed: true));
       final body = xml.findAllElements('body', namespace: '*').firstOrNull;
-      final blocks = <_DocxBlock>[];
+      final blocks = <OfficeBlockPublic>[];
       if (body != null) {
         for (final node in body.childElements) {
           if (node.name.local == 'p') {
@@ -1074,7 +1555,7 @@ Future<_OfficeData> _parseOfficeFile(String path) async {
             if (txt.trim().isEmpty) continue;
             final pStyle = node.findAllElements('pStyle', namespace: '*').firstOrNull?.getAttribute('w:val') ?? '';
             final isH = pStyle.toLowerCase().contains('head') || pStyle.toLowerCase().contains('title');
-            blocks.add(_DocxBlock(isHeading: isH, text: txt));
+            blocks.add(OfficeBlockPublic(isHeading: isH, text: txt));
           } else if (node.name.local == 'tbl') {
             final rows = <List<String>>[];
             for (final tr in node.findElements('tr', namespace: '*')) {
@@ -1085,11 +1566,11 @@ Future<_OfficeData> _parseOfficeFile(String path) async {
               }
               if (row.isNotEmpty) rows.add(row);
             }
-            if (rows.isNotEmpty) blocks.add(_DocxBlock(isTable: true, rows: rows));
+            if (rows.isNotEmpty) blocks.add(OfficeBlockPublic(isTable: true, rows: rows));
           }
         }
       }
-      return _OfficeData(kind: 'docx', docBlocks: blocks);
+      return OfficeDataPublic(kind: 'docx', docBlocks: blocks);
     } finally {
       await inp.close();
     }
@@ -1119,11 +1600,11 @@ Future<_OfficeData> _parseOfficeFile(String path) async {
           .where((f) => f.isFile && RegExp(r'^xl/worksheets/sheet\d+\.xml$').hasMatch(f.name))
           .toList()
         ..sort((a, b) => a.name.compareTo(b.name));
-      final sheets = <_XlsxSheet>[];
+      final sheets = <OfficeSheetPublic>[];
       for (var i = 0; i < sheetFiles.length; i++) {
         final xml = XmlDocument.parse(utf8.decode(sheetFiles[i].content, allowMalformed: true));
         final rows = <List<String>>[];
-        for (final rowEl in xml.findAllElements('row', namespace: '*').take(250)) {
+        for (final rowEl in xml.findAllElements('row', namespace: '*').take(300)) {
           final cells = <int, String>{};
           var maxC = -1;
           for (final c in rowEl.findElements('c', namespace: '*')) {
@@ -1146,9 +1627,9 @@ Future<_OfficeData> _parseOfficeFile(String path) async {
             rows.add([for (var k = 0; k <= math.min(maxC, 40); k++) cells[k] ?? '']);
           }
         }
-        sheets.add(_XlsxSheet(i < names.length ? names[i] : 'Sheet ${i + 1}', rows));
+        sheets.add(OfficeSheetPublic(i < names.length ? names[i] : 'Sheet ${i + 1}', rows));
       }
-      return _OfficeData(kind: 'xlsx', sheets: sheets);
+      return OfficeDataPublic(kind: 'xlsx', sheets: sheets);
     } finally {
       await inp.close();
     }
@@ -1175,13 +1656,12 @@ Future<_OfficeData> _parseOfficeFile(String path) async {
         }
         slides.add(paras);
       }
-      return _OfficeData(kind: 'pptx', slides: slides);
+      return OfficeDataPublic(kind: 'pptx', slides: slides);
     } finally {
       await inp.close();
     }
   }
 
-  // Legacy .doc / .xls / .ppt / .rtf readable text extraction fallback (capped at 8 MB to prevent OOM)
   final f = File(path);
   final total = await f.length();
   final toRead = math.min(total, 8 * 1024 * 1024);
@@ -1195,7 +1675,7 @@ Future<_OfficeData> _parseOfficeFile(String path) async {
   if (ext == '.rtf') {
     var txt = latin1.decode(bytes);
     txt = txt.replaceAll(RegExp(r'\\[a-zA-Z]+-?\d* ?'), '').replaceAll(RegExp(r'[{}]'), '');
-    return _OfficeData(kind: 'legacy', legacyText: txt.trim());
+    return OfficeDataPublic(kind: 'legacy', legacyText: txt.trim());
   }
   final runs = <String>[];
   final sb = StringBuffer();
@@ -1208,7 +1688,7 @@ Future<_OfficeData> _parseOfficeFile(String path) async {
     }
   }
   if (sb.length >= 6) runs.add(sb.toString().trim());
-  return _OfficeData(kind: 'legacy', legacyText: runs.join('\n').trim());
+  return OfficeDataPublic(kind: 'legacy', legacyText: runs.join('\n').trim());
 }
 
 class OfficeViewerScreen extends StatefulWidget {
@@ -1219,10 +1699,14 @@ class OfficeViewerScreen extends StatefulWidget {
 }
 
 class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
-  _OfficeData? _data;
+  late FInfo _curFile = widget.file;
+  OfficeDataPublic? _data;
   bool _loading = true;
   bool _pcLayout = false;
   bool _sPenActive = false;
+  bool _searching = false;
+  String _query = '';
+  final _searchCtrl = TextEditingController();
   StylusMode _sPenMode = StylusMode.navigate;
   int _sheetIdx = 0;
   String? _error;
@@ -1233,9 +1717,16 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
     _load();
   }
 
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
   Future<void> _load() async {
+    setState(() => _loading = true);
     try {
-      final d = await compute(_parseOfficeFile, widget.file.path);
+      final d = await compute(parseOfficeFilePublic, _curFile.path);
       if (!mounted) return;
       setState(() {
         _data = d;
@@ -1250,8 +1741,68 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
     }
   }
 
-  Widget _renderDocx(_OfficeData d, bool selectTextMode) {
+  String _plainText(OfficeDataPublic d) {
+    switch (d.kind) {
+      case 'docx':
+        return d.docBlocks.map((b) => b.isTable ? b.rows.map((r) => r.join('\t')).join('\n') : b.text).join('\n\n');
+      case 'pptx':
+        return d.slides.map((s) => s.join('\n')).join('\n\n---\n\n');
+      case 'xlsx':
+        return d.sheets.map((s) => '${s.name}\n${s.rows.map((r) => r.join(', ')).join('\n')}').join('\n\n');
+      default:
+        return d.legacyText;
+    }
+  }
+
+  Future<void> _openEditor(OfficeDataPublic d) async {
+    if (d.kind == 'xlsx') {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => TableEditorScreen(
+            initialPath: _curFile.path,
+            initialSheets: d.sheets
+                .map((s) => EditableSheet(name: s.name, rows: [for (final r in s.rows) [...r]]).normalize())
+                .toList(),
+          ),
+        ),
+      );
+      if (mounted) _load();
+    } else if (d.kind == 'docx') {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => DocxEditorScreen(
+            initialPath: _curFile.path,
+            initialBlocks: d.docBlocks
+                .map((b) => EditableDocBlock(isHeading: b.isHeading, isTable: b.isTable, text: b.text, rows: b.rows))
+                .toList(),
+          ),
+        ),
+      );
+      if (mounted) _load();
+    } else if (d.kind == 'pptx') {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PptxEditorScreen(
+            initialPath: _curFile.path,
+            initialSlides: d.slides
+                .map((s) => EditableSlide(
+                      title: s.isNotEmpty ? s.first : '',
+                      bullets: s.length > 1 ? s.sublist(1) : [''],
+                    ))
+                .toList(),
+          ),
+        ),
+      );
+      if (mounted) _load();
+    }
+  }
+
+  Widget _renderDocx(OfficeDataPublic d, bool selectTextMode) {
     if (d.docBlocks.isEmpty) return Center(child: Text(t('empty')));
+    final q = _query.trim().toLowerCase();
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1268,14 +1819,19 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
                     for (final r in b.rows)
                       TableRow(children: [
                         for (final c in r)
-                          Padding(padding: const EdgeInsets.all(6), child: Text(c, style: const TextStyle(fontSize: 13))),
+                          Container(
+                            color: q.isNotEmpty && c.toLowerCase().contains(q) ? Colors.amber.withValues(alpha: 0.35) : null,
+                            padding: const EdgeInsets.all(6),
+                            child: Text(c, style: const TextStyle(fontSize: 13)),
+                          ),
                       ]),
                   ],
                 ),
               ),
             )
           else
-            Padding(
+            Container(
+              color: q.isNotEmpty && b.text.toLowerCase().contains(q) ? Colors.amber.withValues(alpha: 0.35) : null,
               padding: EdgeInsets.only(bottom: b.isHeading ? 10 : 6, top: b.isHeading ? 10 : 0),
               child: AdaptiveStylusText(
                 b.text,
@@ -1317,8 +1873,9 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
     );
   }
 
-  Widget _renderXlsx(_OfficeData d) {
+  Widget _renderXlsx(OfficeDataPublic d) {
     if (d.sheets.isEmpty) return Center(child: Text(t('empty')));
+    final q = _query.trim().toLowerCase();
     return DefaultTabController(
       length: d.sheets.length,
       child: Column(children: [
@@ -1344,14 +1901,49 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
                             children: [
                               for (var rIdx = 0; rIdx < s.rows.length; rIdx++)
                                 TableRow(
-                                  decoration: rIdx == 0
-                                      ? BoxDecoration(color: Colors.blue.withValues(alpha: 0.16))
-                                      : null,
+                                  decoration: rIdx == 0 ? BoxDecoration(color: Colors.blue.withValues(alpha: 0.16)) : null,
                                   children: [
-                                    for (final cell in s.rows[rIdx])
-                                      Padding(
-                                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                        child: Text(cell, style: const TextStyle(fontSize: 13)),
+                                    for (var cIdx = 0; cIdx < s.rows[rIdx].length; cIdx++)
+                                      InkWell(
+                                        onTap: () {
+                                          final val = s.rows[rIdx][cIdx];
+                                          final nums = [
+                                            for (var k = 1; k < s.rows.length; k++)
+                                              if (cIdx < s.rows[k].length) double.tryParse(s.rows[k][cIdx].trim()),
+                                          ].whereType<double>().toList();
+                                          final sum = nums.fold<double>(0, (a, b) => a + b);
+                                          showDialog(
+                                            context: context,
+                                            builder: (dc) => AlertDialog(
+                                              title: Text('${tr('صف', 'Row')} ${rIdx + 1}, ${tr('عمود', 'Col')} ${cIdx + 1}'),
+                                              content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                                                SelectableText(val.isEmpty ? tr('(فارغ)', '(empty)') : val),
+                                                if (nums.isNotEmpty) ...[
+                                                  const Divider(),
+                                                  Text('${tr('مجموع العمود', 'Column sum')}: ${sum.toStringAsFixed(2)} (${nums.length})'),
+                                                ],
+                                              ]),
+                                              actions: [
+                                                TextButton.icon(
+                                                  icon: const Icon(Icons.copy, size: 17),
+                                                  label: Text(tr('نسخ الخلية', 'Copy')),
+                                                  onPressed: () {
+                                                    Clipboard.setData(ClipboardData(text: val));
+                                                    Navigator.pop(dc);
+                                                  },
+                                                ),
+                                                FilledButton(onPressed: () => Navigator.pop(dc), child: Text(t('ok'))),
+                                              ],
+                                            ),
+                                          );
+                                        },
+                                        child: Container(
+                                          color: q.isNotEmpty && s.rows[rIdx][cIdx].toLowerCase().contains(q)
+                                              ? Colors.amber.withValues(alpha: 0.35)
+                                              : null,
+                                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                          child: Text(s.rows[rIdx][cIdx], style: const TextStyle(fontSize: 13)),
+                                        ),
                                       ),
                                   ],
                                 ),
@@ -1366,8 +1958,9 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
     );
   }
 
-  Widget _renderPptx(_OfficeData d, bool selectTextMode) {
+  Widget _renderPptx(OfficeDataPublic d, bool selectTextMode) {
     if (d.slides.isEmpty) return Center(child: Text(t('empty')));
+    final q = _query.trim().toLowerCase();
     return AppScrollbar(
       builder: (_, sc) => ListView.builder(
         controller: sc,
@@ -1379,47 +1972,26 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
             elevation: 3,
             margin: const EdgeInsets.only(bottom: 14),
             color: _pcLayout ? Colors.white : null,
-            child: _pcLayout
-                ? AspectRatio(
-                    aspectRatio: 16 / 9,
-                    child: Padding(
-                      padding: const EdgeInsets.all(18),
-                      child: SingleChildScrollView(
-                        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                          Text('${tr('شريحة', 'Slide')} ${i + 1}', style: const TextStyle(color: Colors.blue, fontSize: 12)),
-                          const SizedBox(height: 6),
-                          for (final txt in paras)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 6),
-                              child: AdaptiveStylusText(
-                                txt,
-                                selectTextMode: selectTextMode,
-                                style: const TextStyle(color: Colors.black87, fontSize: 15),
-                              ),
-                            ),
-                        ]),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Text('${tr('شريحة', 'Slide')} ${i + 1}', style: const TextStyle(color: Colors.blue, fontSize: 12)),
+                const Divider(),
+                if (paras.isEmpty)
+                  Text(tr('(شريحة صور أو فارغة)', '(Image/empty slide)'), style: const TextStyle(color: Colors.grey))
+                else
+                  for (final txt in paras)
+                    Container(
+                      color: q.isNotEmpty && txt.toLowerCase().contains(q) ? Colors.amber.withValues(alpha: 0.35) : null,
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: AdaptiveStylusText(
+                        txt,
+                        selectTextMode: selectTextMode,
+                        style: TextStyle(fontSize: 14.5, height: 1.45, color: _pcLayout ? Colors.black87 : null),
                       ),
                     ),
-                  )
-                : Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                      Text('${tr('شريحة', 'Slide')} ${i + 1}', style: const TextStyle(color: Colors.blue, fontSize: 12)),
-                      const Divider(),
-                      if (paras.isEmpty)
-                        Text(tr('(شريحة صور أو فارغة)', '(Image/empty slide)'), style: const TextStyle(color: Colors.grey))
-                      else
-                        for (final txt in paras)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 6),
-                            child: AdaptiveStylusText(
-                              txt,
-                              selectTextMode: selectTextMode,
-                              style: const TextStyle(fontSize: 14.5, height: 1.45),
-                            ),
-                          ),
-                    ]),
-                  ),
+              ]),
+            ),
           );
         },
       ),
@@ -1434,67 +2006,141 @@ class _OfficeViewerScreenState extends State<OfficeViewerScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(widget.file.name, overflow: TextOverflow.ellipsis),
+        title: _searching
+            ? TextField(
+                controller: _searchCtrl,
+                autofocus: true,
+                decoration: InputDecoration(hintText: t('search'), border: InputBorder.none),
+                onChanged: (v) => setState(() => _query = v),
+              )
+            : Text(_curFile.name, overflow: TextOverflow.ellipsis),
+        leading: _searching
+            ? IconButton(
+                icon: const Icon(Icons.arrow_back),
+                onPressed: () => setState(() {
+                  _searching = false;
+                  _query = '';
+                  _searchCtrl.clear();
+                }),
+              )
+            : null,
         actions: [
+          if (d != null && (d.kind == 'xlsx' || d.kind == 'docx' || d.kind == 'pptx'))
+            IconButton(
+              tooltip: tr('تعديل', 'Edit'),
+              icon: const Icon(Icons.edit_rounded),
+              onPressed: () => _openEditor(d),
+            ),
+          if (d != null && d.kind == 'pptx' && d.slides.isNotEmpty)
+            IconButton(
+              tooltip: tr('عرض الشرائح', 'Slideshow'),
+              icon: const Icon(Icons.play_circle_outline_rounded),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => PptxSlideshowScreen(
+                    title: _curFile.name,
+                    slides: d.slides
+                        .map((s) => EditableSlide(title: s.isNotEmpty ? s.first : '', bullets: s.length > 1 ? s.sublist(1) : const []))
+                        .toList(),
+                  ),
+                ),
+              ),
+            ),
+          IconButton(tooltip: t('search'), icon: const Icon(Icons.search), onPressed: () => setState(() => _searching = !_searching)),
+          IconButton(
+            tooltip: tr('تحويل إلى PDF', 'Export to PDF'),
+            icon: const Icon(Icons.picture_as_pdf_rounded),
+            onPressed: () => convertAnyFileToPdfDialog(context, initialPath: _curFile.path),
+          ),
           IconButton(
             tooltip: tr('أداة القلم S Pen', 'S Pen tool'),
-            icon: Icon(
-              Icons.draw_rounded,
-              color: _sPenActive ? const Color(0xFF0288D1) : null,
-            ),
+            icon: Icon(Icons.draw_rounded, color: _sPenActive ? const Color(0xFF0288D1) : null),
             onPressed: () {
               setState(() {
                 _sPenActive = !_sPenActive;
                 if (_sPenActive) _sPenMode = AppState.defaultStylusMode.value;
               });
-              notifyCmd(
-                context,
-                _sPenActive ? stylusModeDesc(_sPenMode) : tr('تم إيقاف شريط S Pen', 'S Pen toolbar hidden'),
-                icon: Icons.draw_rounded,
-              );
             },
           ),
-          if (d != null && (d.kind == 'docx' || d.kind == 'pptx'))
-            IconButton(
-              tooltip: _pcLayout ? tr('وضع الموبايل', 'Mobile view') : tr('وضع الكمبيوتر', 'PC layout'),
-              icon: Icon(_pcLayout ? Icons.smartphone : Icons.desktop_windows),
-              onPressed: () => setState(() => _pcLayout = !_pcLayout),
-            ),
-          IconButton(icon: const Icon(Icons.share), onPressed: () => shareFile(widget.file.path)),
+          ViewerEssentialsPopupMenu(
+            filePath: _curFile.path,
+            onSavedCopy: (newPath) => setState(() => _curFile = infoOf(newPath)),
+            onRenamed: (newPath) => setState(() => _curFile = infoOf(newPath)),
+            onExtraSelected: (v) async {
+              if (d == null) return;
+              switch (v) {
+                case 'pc':
+                  setState(() => _pcLayout = !_pcLayout);
+                case 'tts':
+                  TtsController.instance.speak(_plainText(d));
+                case 'copy':
+                  Clipboard.setData(ClipboardData(text: _plainText(d)));
+                  notifyCmd(context, tr('تم نسخ النص بالكامل', 'All text copied'), icon: Icons.copy);
+                case 'csv':
+                  if (d.sheets.isNotEmpty) {
+                    final sh = d.sheets[_sheetIdx.clamp(0, d.sheets.length - 1)];
+                    await saveStringAnywhereDialog(
+                      context,
+                      content: buildCsvString(sh.rows),
+                      suggestedName: '${sh.name}.csv',
+                      allowedExtensions: const ['csv'],
+                      includeUtf8Bom: true,
+                    );
+                  }
+              }
+            },
+            extraItems: [
+              if (d != null && (d.kind == 'docx' || d.kind == 'pptx'))
+                CheckedPopupMenuItem(value: 'pc', checked: _pcLayout, child: Text(tr('وضع الكمبيوتر', 'PC layout'))),
+              if (d != null && d.kind == 'xlsx' && d.sheets.isNotEmpty)
+                PopupMenuItem(value: 'csv', child: Text(tr('تصدير الورقة إلى CSV...', 'Export sheet to CSV...'))),
+              if (d != null) PopupMenuItem(value: 'tts', child: Text(tr('قراءة صوتية', 'Read aloud (TTS)'))),
+              if (d != null) PopupMenuItem(value: 'copy', child: Text(tr('نسخ النص بالكامل', 'Copy all text'))),
+            ],
+          ),
         ],
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-              ? Center(child: Padding(padding: const EdgeInsets.all(20), child: Text('$_error', textAlign: TextAlign.center)))
-              : d == null
-                  ? Center(child: Text(t('empty')))
-                  : StylusSmartWorkspace(
-                      filePath: widget.file.path,
-                      sectionKey: sectionKey,
-                      barVisible: _sPenActive,
-                      mode: _sPenMode,
-                      onModeChanged: (m) => setState(() => _sPenMode = m),
-                      onCloseBar: () => setState(() => _sPenActive = false),
-                      child: switch (d.kind) {
-                        'docx' => _renderDocx(d, selectTextMode),
-                        'xlsx' => _renderXlsx(d),
-                        'pptx' => _renderPptx(d, selectTextMode),
-                        _ => d.legacyText.isEmpty
-                            ? Center(child: Text(tr('تعذّر قراءة هذا التنسيق القديم، يمكنك مشاركته', 'Cannot parse legacy file')))
-                            : AppScrollbar(
-                                builder: (_, sc) => SingleChildScrollView(
-                                  controller: sc,
-                                  padding: const EdgeInsets.all(14),
-                                  child: AdaptiveStylusText(
-                                    d.legacyText,
-                                    selectTextMode: selectTextMode,
-                                    style: const TextStyle(fontSize: 14, height: 1.45),
+      body: Column(children: [
+        IncomingExternalFileBanner(
+          filePath: _curFile.path,
+          onSaved: (newPath) => setState(() => _curFile = infoOf(newPath)),
+        ),
+        Expanded(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator())
+              : _error != null
+                  ? Center(child: Padding(padding: const EdgeInsets.all(20), child: Text('$_error', textAlign: TextAlign.center)))
+                  : d == null
+                      ? Center(child: Text(t('empty')))
+                      : StylusSmartWorkspace(
+                          filePath: _curFile.path,
+                          sectionKey: sectionKey,
+                          barVisible: _sPenActive,
+                          mode: _sPenMode,
+                          onModeChanged: (m) => setState(() => _sPenMode = m),
+                          onCloseBar: () => setState(() => _sPenActive = false),
+                          child: switch (d.kind) {
+                            'docx' => _renderDocx(d, selectTextMode),
+                            'xlsx' => _renderXlsx(d),
+                            'pptx' => _renderPptx(d, selectTextMode),
+                            _ => d.legacyText.isEmpty
+                                ? Center(child: Text(tr('تعذّر قراءة هذا التنسيق القديم، يمكنك مشاركته أو فتحه بتطبيق آخر', 'Cannot parse legacy file')))
+                                : AppScrollbar(
+                                    builder: (_, sc) => SingleChildScrollView(
+                                      controller: sc,
+                                      padding: const EdgeInsets.all(14),
+                                      child: AdaptiveStylusText(
+                                        d.legacyText,
+                                        selectTextMode: selectTextMode,
+                                        style: const TextStyle(fontSize: 14, height: 1.45),
+                                      ),
+                                    ),
                                   ),
-                                ),
-                              ),
-                      },
-                    ),
+                          },
+                        ),
+        ),
+      ]),
     );
   }
 }
@@ -1557,9 +2203,10 @@ class EpubViewerScreen extends StatefulWidget {
 }
 
 class _EpubViewerScreenState extends State<EpubViewerScreen> {
+  late FInfo _curFile = widget.file;
   List<_EpubChapter> _chapters = [];
-  int _cur = 0;
-  int _themeMode = 0; // 0 light, 1 sepia, 2 night
+  late int _cur = AppState.epubChapter(widget.file.path);
+  int _themeMode = 0;
   double _fontSize = 17;
   bool _loading = true;
   bool _sPenActive = false;
@@ -1574,10 +2221,11 @@ class _EpubViewerScreenState extends State<EpubViewerScreen> {
 
   Future<void> _load() async {
     try {
-      final list = await compute(_parseEpub, widget.file.path);
+      final list = await compute(_parseEpub, _curFile.path);
       if (!mounted) return;
       setState(() {
         _chapters = list;
+        if (_cur >= list.length) _cur = 0;
         _loading = false;
       });
     } catch (e) {
@@ -1589,24 +2237,85 @@ class _EpubViewerScreenState extends State<EpubViewerScreen> {
     }
   }
 
+  void _setChapter(int i) {
+    setState(() => _cur = i.clamp(0, math.max(0, _chapters.length - 1)));
+    AppState.saveEpubChapter(_curFile.path, _cur);
+  }
+
   Color get _bg => switch (_themeMode) { 1 => const Color(0xFFF4ECD8), 2 => const Color(0xFF14171A), _ => Colors.white };
   Color get _fg => switch (_themeMode) { 1 => const Color(0xFF4A3B28), 2 => Colors.white70, _ => Colors.black87 };
 
   void _showChapters() {
+    final bms = AppState.epubBookmarks(_curFile.path).toSet();
     showModalBottomSheet(
       context: context,
       builder: (b) => SafeArea(
-        child: ListView.builder(
-          itemCount: _chapters.length,
-          itemBuilder: (_, i) => ListTile(
-            selected: i == _cur,
-            title: Text(_chapters[i].title, maxLines: 1, overflow: TextOverflow.ellipsis),
-            onTap: () {
-              Navigator.pop(b);
-              setState(() => _cur = i);
-            },
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(children: [
+              const Icon(Icons.menu_book, color: Colors.indigo),
+              const SizedBox(width: 8),
+              Expanded(child: Text('${tr('الفصول', 'Chapters')} (${_chapters.length})', style: const TextStyle(fontSize: 16))),
+              IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(b)),
+            ]),
           ),
-        ),
+          const Divider(height: 1),
+          Flexible(
+            child: ListView.builder(
+              shrinkWrap: true,
+              itemCount: _chapters.length,
+              itemBuilder: (_, i) => ListTile(
+                selected: i == _cur,
+                leading: bms.contains(i) ? const Icon(Icons.bookmark, color: Colors.amber) : Text('${i + 1}'),
+                title: Text(_chapters[i].title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                onTap: () {
+                  Navigator.pop(b);
+                  _setChapter(i);
+                },
+              ),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  Future<void> _searchBook() async {
+    final q = await askText(context, tr('البحث داخل الكتاب', 'Search inside book'));
+    if (q == null || q.trim().isEmpty || !mounted) return;
+    final low = q.trim().toLowerCase();
+    final hits = <(int idx, String snippet)>[];
+    for (var i = 0; i < _chapters.length; i++) {
+      final t = _chapters[i].text;
+      final pos = t.toLowerCase().indexOf(low);
+      if (pos >= 0) {
+        final start = math.max(0, pos - 24);
+        final end = math.min(t.length, pos + low.length + 40);
+        hits.add((i, t.substring(start, end).replaceAll('\n', ' ')));
+      }
+    }
+    if (!mounted) return;
+    showModalBottomSheet(
+      context: context,
+      builder: (b) => SafeArea(
+        child: hits.isEmpty
+            ? Padding(padding: const EdgeInsets.all(24), child: Text(tr('لا توجد نتائج مطابقة', 'No matches found')))
+            : ListView.builder(
+                itemCount: hits.length,
+                itemBuilder: (_, i) {
+                  final h = hits[i];
+                  return ListTile(
+                    leading: const Icon(Icons.search),
+                    title: Text(_chapters[h.$1].title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: Text('...${h.$2}...', maxLines: 2, overflow: TextOverflow.ellipsis),
+                    onTap: () {
+                      Navigator.pop(b);
+                      _setChapter(h.$1);
+                    },
+                  );
+                },
+              ),
       ),
     );
   }
@@ -1616,66 +2325,104 @@ class _EpubViewerScreenState extends State<EpubViewerScreen> {
     final ch = _chapters.isNotEmpty ? _chapters[_cur] : null;
     final rtl = ch != null && RegExp(r'[\u0600-\u06FF]').hasMatch(ch.text.length > 200 ? ch.text.substring(0, 200) : ch.text);
     final selectTextMode = _sPenActive && _sPenMode == StylusMode.selectText;
+    final isBm = AppState.epubBookmarks(_curFile.path).contains(_cur);
+
     return Scaffold(
       backgroundColor: _bg,
       appBar: AppBar(
-        title: Text(ch?.title ?? widget.file.name, overflow: TextOverflow.ellipsis),
+        title: Text(ch?.title ?? _curFile.name, overflow: TextOverflow.ellipsis),
         actions: [
-          IconButton(
-            tooltip: tr('أداة القلم S Pen', 'S Pen tool'),
-            icon: Icon(
-              Icons.draw_rounded,
-              color: _sPenActive ? const Color(0xFF0288D1) : null,
+          if (_chapters.isNotEmpty) ...[
+            IconButton(
+              tooltip: tr('بحث في الكتاب', 'Search book'),
+              icon: const Icon(Icons.search),
+              onPressed: _searchBook,
             ),
-            onPressed: () {
-              setState(() {
-                _sPenActive = !_sPenActive;
-                if (_sPenActive) _sPenMode = AppState.defaultStylusMode.value;
-              });
-              notifyCmd(
-                context,
-                _sPenActive ? stylusModeDesc(_sPenMode) : tr('تم إيقاف شريط S Pen', 'S Pen toolbar hidden'),
-                icon: Icons.draw_rounded,
-              );
-            },
-          ),
-          if (_chapters.isNotEmpty)
+            IconButton(
+              tooltip: isBm ? tr('إزالة العلامة المرجعية', 'Remove bookmark') : tr('علامة مرجعية للفصل', 'Bookmark chapter'),
+              icon: Icon(isBm ? Icons.bookmark : Icons.bookmark_border, color: isBm ? Colors.amber : null),
+              onPressed: () {
+                final added = AppState.toggleEpubBookmark(_curFile.path, _cur);
+                setState(() {});
+                notifyCmd(context, added ? tr('تم حفظ العلامة المرجعية', 'Chapter bookmarked') : tr('تمت إزالة العلامة المرجعية', 'Bookmark removed'), icon: Icons.bookmark);
+              },
+            ),
             IconButton(tooltip: tr('الفصول', 'Chapters'), icon: const Icon(Icons.menu_book), onPressed: _showChapters),
-          IconButton(icon: const Icon(Icons.text_decrease), onPressed: () => setState(() => _fontSize = (_fontSize - 2).clamp(12, 30))),
-          IconButton(icon: const Icon(Icons.text_increase), onPressed: () => setState(() => _fontSize = (_fontSize + 2).clamp(12, 30))),
-          IconButton(
-            tooltip: tr('لون القراءة', 'Reader theme'),
-            icon: Icon(_themeMode == 2 ? Icons.dark_mode : _themeMode == 1 ? Icons.auto_stories : Icons.light_mode),
-            onPressed: () => setState(() => _themeMode = (_themeMode + 1) % 3),
+          ],
+          ViewerEssentialsPopupMenu(
+            filePath: _curFile.path,
+            onSavedCopy: (newPath) => setState(() => _curFile = infoOf(newPath)),
+            onRenamed: (newPath) => setState(() => _curFile = infoOf(newPath)),
+            onExtraSelected: (v) {
+              switch (v) {
+                case 'inc':
+                  setState(() => _fontSize = (_fontSize + 2).clamp(12, 30));
+                case 'dec':
+                  setState(() => _fontSize = (_fontSize - 2).clamp(12, 30));
+                case 'theme':
+                  setState(() => _themeMode = (_themeMode + 1) % 3);
+                case 'spen':
+                  setState(() {
+                    _sPenActive = !_sPenActive;
+                    if (_sPenActive) _sPenMode = AppState.defaultStylusMode.value;
+                  });
+                case 'pdf':
+                  convertAnyFileToPdfDialog(context, initialPath: _curFile.path);
+                case 'tts':
+                  if (ch != null) TtsController.instance.speak(ch.text);
+                case 'copy':
+                  if (ch != null) {
+                    Clipboard.setData(ClipboardData(text: ch.text));
+                    notifyCmd(context, tr('تم نسخ الفصل', 'Chapter copied'), icon: Icons.copy);
+                  }
+              }
+            },
+            extraItems: [
+              PopupMenuItem(value: 'theme', child: Text(tr('تغيير لون القراءة (فاتح/كريمي/داكن)', 'Cycle reader theme'))),
+              PopupMenuItem(value: 'inc', child: Text(tr('تكبير الخط +', 'Font +'))),
+              PopupMenuItem(value: 'dec', child: Text(tr('تصغير الخط -', 'Font -'))),
+              PopupMenuItem(value: 'spen', child: Text(tr('أداة القلم S Pen', 'S Pen tool'))),
+              PopupMenuItem(value: 'pdf', child: Text(tr('تحويل الكتاب إلى PDF', 'Convert to PDF'))),
+              if (ch != null) PopupMenuItem(value: 'tts', child: Text(tr('قراءة الفصل صوتياً', 'Read chapter aloud'))),
+              if (ch != null) PopupMenuItem(value: 'copy', child: Text(tr('نسخ نص الفصل', 'Copy chapter'))),
+            ],
           ),
         ],
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-              ? Center(child: Text(_error!))
-              : ch == null
-                  ? Center(child: Text(t('empty')))
-                  : StylusSmartWorkspace(
-                      filePath: widget.file.path,
-                      sectionKey: 'epub_ch_$_cur',
-                      barVisible: _sPenActive,
-                      mode: _sPenMode,
-                      onModeChanged: (m) => setState(() => _sPenMode = m),
-                      onCloseBar: () => setState(() => _sPenActive = false),
-                      child: AppScrollbar(
-                        builder: (_, sc) => SingleChildScrollView(
-                          controller: sc,
-                          padding: const EdgeInsets.all(18),
-                          child: AdaptiveStylusText(
-                            ch.text,
-                            selectTextMode: selectTextMode,
-                            textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
-                            style: TextStyle(fontFamily: 'Amiri', fontSize: _fontSize, height: 1.7, color: _fg),
+      body: Column(children: [
+        IncomingExternalFileBanner(
+          filePath: _curFile.path,
+          onSaved: (newPath) => setState(() => _curFile = infoOf(newPath)),
+        ),
+        Expanded(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator())
+              : _error != null
+                  ? Center(child: Text(_error!))
+                  : ch == null
+                      ? Center(child: Text(t('empty')))
+                      : StylusSmartWorkspace(
+                          filePath: _curFile.path,
+                          sectionKey: 'epub_ch_$_cur',
+                          barVisible: _sPenActive,
+                          mode: _sPenMode,
+                          onModeChanged: (m) => setState(() => _sPenMode = m),
+                          onCloseBar: () => setState(() => _sPenActive = false),
+                          child: AppScrollbar(
+                            builder: (_, sc) => SingleChildScrollView(
+                              controller: sc,
+                              padding: const EdgeInsets.all(18),
+                              child: AdaptiveStylusText(
+                                ch.text,
+                                selectTextMode: selectTextMode,
+                                textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
+                                style: TextStyle(fontFamily: 'Amiri', fontSize: _fontSize, height: 1.7, color: _fg),
+                              ),
+                            ),
                           ),
                         ),
-                      ),
-                    ),
+        ),
+      ]),
       bottomNavigationBar: _chapters.length > 1
           ? SafeArea(
               child: Padding(
@@ -1684,13 +2431,13 @@ class _EpubViewerScreenState extends State<EpubViewerScreen> {
                   OutlinedButton.icon(
                     icon: const Icon(Icons.chevron_right),
                     label: Text(tr('السابق', 'Prev')),
-                    onPressed: _cur > 0 ? () => setState(() => _cur--) : null,
+                    onPressed: _cur > 0 ? () => _setChapter(_cur - 1) : null,
                   ),
                   Text('${_cur + 1} / ${_chapters.length}'),
                   OutlinedButton.icon(
                     icon: const Icon(Icons.chevron_left),
                     label: Text(tr('التالي', 'Next')),
-                    onPressed: _cur < _chapters.length - 1 ? () => setState(() => _cur++) : null,
+                    onPressed: _cur < _chapters.length - 1 ? () => _setChapter(_cur + 1) : null,
                   ),
                 ]),
               ),
@@ -1711,6 +2458,7 @@ class ApkViewerScreen extends StatefulWidget {
 
 class _ApkViewerScreenState extends State<ApkViewerScreen> {
   static const _ch = MethodChannel('com.viewall/apk');
+  late FInfo _curFile = widget.file;
   Map<dynamic, dynamic>? _info;
   bool _loading = true;
   String? _error;
@@ -1723,7 +2471,7 @@ class _ApkViewerScreenState extends State<ApkViewerScreen> {
 
   Future<void> _inspect() async {
     try {
-      final res = await _ch.invokeMethod<Map>('inspect', {'path': widget.file.path});
+      final res = await _ch.invokeMethod<Map>('inspect', {'path': _curFile.path});
       if (!mounted) return;
       setState(() {
         _info = res;
@@ -1740,7 +2488,7 @@ class _ApkViewerScreenState extends State<ApkViewerScreen> {
 
   Future<void> _install() async {
     try {
-      await _ch.invokeMethod('install', {'path': widget.file.path});
+      await _ch.invokeMethod('install', {'path': _curFile.path});
     } catch (e) {
       if (mounted) {
         notifyCmd(context, tr('تعذّر بدء التثبيت: $e', 'Install failed: $e'), icon: Icons.error);
@@ -1753,64 +2501,114 @@ class _ApkViewerScreenState extends State<ApkViewerScreen> {
     final info = _info;
     final perms = (info?['permissions'] as List?)?.cast<String>() ?? [];
     final iconBytes = info?['iconBytes'] as Uint8List?;
+    final suggestedApkName = info?['label'] != null && info?['versionName'] != null
+        ? '${'${info!['label']}'.replaceAll(RegExp(r'[/\\:*?"<>|]'), '_')}_v${info['versionName']}.apk'
+        : _curFile.name;
+
     return Scaffold(
       appBar: AppBar(
-        title: Text(widget.file.name, overflow: TextOverflow.ellipsis),
-        actions: [IconButton(icon: const Icon(Icons.share), onPressed: () => shareFile(widget.file.path))],
+        title: Text(_curFile.name, overflow: TextOverflow.ellipsis),
+        actions: [
+          ViewerQuickSaveButton(
+            filePath: _curFile.path,
+            suggestedName: suggestedApkName,
+            onSaved: (newPath) => setState(() => _curFile = infoOf(newPath)),
+          ),
+          ViewerEssentialsPopupMenu(
+            filePath: _curFile.path,
+            onSavedCopy: (newPath) => setState(() => _curFile = infoOf(newPath)),
+            onRenamed: (newPath) => setState(() => _curFile = infoOf(newPath)),
+          ),
+        ],
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-              ? Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!, textAlign: TextAlign.center)))
-              : ListView(padding: const EdgeInsets.all(16), children: [
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Row(children: [
-                        if (iconBytes != null)
-                          Image.memory(iconBytes, width: 64, height: 64)
-                        else
-                          const Icon(Icons.android, size: 64, color: Colors.lightGreen),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                            Text('${info?['label'] ?? widget.file.name}', style: const TextStyle(fontSize: 18)),
-                            Text('${info?['packageName'] ?? ''}', style: const TextStyle(color: Colors.grey, fontSize: 12.5)),
-                            const SizedBox(height: 4),
-                            Text('v${info?['versionName'] ?? '?'} (${info?['versionCode'] ?? '?'}) • ${fmtSize(widget.file.size)}'),
-                            Text('SDK: ${info?['minSdk'] ?? '?'} → ${info?['targetSdk'] ?? '?'}', style: const TextStyle(fontSize: 12)),
+      body: Column(children: [
+        IncomingExternalFileBanner(
+          filePath: _curFile.path,
+          onSaved: (newPath) => setState(() => _curFile = infoOf(newPath)),
+        ),
+        Expanded(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator())
+              : _error != null
+                  ? Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!, textAlign: TextAlign.center)))
+                  : ListView(padding: const EdgeInsets.all(16), children: [
+                      Card(
+                        child: Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Row(children: [
+                            if (iconBytes != null)
+                              Image.memory(iconBytes, width: 64, height: 64)
+                            else
+                              const Icon(Icons.android, size: 64, color: Colors.lightGreen),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                Text('${info?['label'] ?? _curFile.name}', style: const TextStyle(fontSize: 18)),
+                                InkWell(
+                                  onTap: () {
+                                    final pkg = '${info?['packageName'] ?? ''}';
+                                    if (pkg.isNotEmpty) {
+                                      Clipboard.setData(ClipboardData(text: pkg));
+                                      notifyCmd(context, tr('تم نسخ اسم الحزمة', 'Package ID copied'), icon: Icons.copy);
+                                    }
+                                  },
+                                  child: Text('${info?['packageName'] ?? ''}', style: const TextStyle(color: Colors.grey, fontSize: 12.5)),
+                                ),
+                                const SizedBox(height: 4),
+                                Text('v${info?['versionName'] ?? '?'} (${info?['versionCode'] ?? '?'}) • ${fmtSize(_curFile.size)}'),
+                                Text('SDK: ${info?['minSdk'] ?? '?'} → ${info?['targetSdk'] ?? '?'}', style: const TextStyle(fontSize: 12)),
+                              ]),
+                            ),
                           ]),
                         ),
-                      ]),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: Colors.green.shade700,
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                    ),
-                    icon: const Icon(Icons.install_mobile),
-                    label: Text(tr('تثبيت التطبيق (APK)', 'Install APK')),
-                    onPressed: _install,
-                  ),
-                  const SizedBox(height: 16),
-                  Text('${tr('الأذونات المطلوبة', 'Requested permissions')} (${perms.length})',
-                      style: Theme.of(context).textTheme.titleMedium),
-                  const SizedBox(height: 8),
-                  if (perms.isEmpty)
-                    Text(tr('لا توجد أذونات', 'No permissions'))
-                  else
-                    for (final prm in perms)
-                      Card(
-                        margin: const EdgeInsets.only(bottom: 4),
-                        child: ListTile(
-                          dense: true,
-                          leading: const Icon(Icons.security, size: 18),
-                          title: Text(prm.replaceFirst('android.permission.', ''), style: const TextStyle(fontSize: 12.5)),
-                        ),
                       ),
-                ]),
+                      const SizedBox(height: 12),
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: Colors.green.shade700,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                        ),
+                        icon: const Icon(Icons.install_mobile),
+                        label: Text(tr('تثبيت التطبيق (APK)', 'Install APK')),
+                        onPressed: _install,
+                      ),
+                      const SizedBox(height: 8),
+                      Row(children: [
+                        Expanded(
+                          child: FilledButton.tonalIcon(
+                            icon: const Icon(Icons.save_alt_rounded, size: 18),
+                            label: Text(tr('حفظ APK في...', 'Save APK to...')),
+                            onPressed: () => saveFileAnywhereDialog(context, sourcePath: _curFile.path, suggestedName: suggestedApkName),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            icon: const Icon(Icons.folder_zip_outlined, size: 18),
+                            label: Text(tr('تصفح المحتوى', 'Browse files')),
+                            onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => ArchiveViewerScreen(_curFile))),
+                          ),
+                        ),
+                      ]),
+                      const SizedBox(height: 16),
+                      Text('${tr('الأذونات المطلوبة', 'Requested permissions')} (${perms.length})',
+                          style: Theme.of(context).textTheme.titleMedium),
+                      const SizedBox(height: 8),
+                      if (perms.isEmpty)
+                        Text(tr('لا توجد أذونات', 'No permissions'))
+                      else
+                        for (final prm in perms)
+                          Card(
+                            margin: const EdgeInsets.only(bottom: 4),
+                            child: ListTile(
+                              dense: true,
+                              leading: const Icon(Icons.security, size: 18),
+                              title: Text(prm.replaceFirst('android.permission.', ''), style: const TextStyle(fontSize: 12.5)),
+                            ),
+                          ),
+                    ]),
+        ),
+      ]),
     );
   }
 }

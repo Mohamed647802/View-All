@@ -408,6 +408,10 @@ class PdfEditJournal {
         'quarterTurns': it.quarterTurns,
         'borderRadius': it.borderRadius,
         'hasBorder': it.hasBorder,
+        if (it.quads != null && it.quads!.isNotEmpty)
+          'quads': it.quads!
+              .map((r) => {'l': r.left, 't': r.top, 'r': r.right, 'b': r.bottom})
+              .toList(),
         if (it.note != null)
           'note': {
             'title': it.note!.title,
@@ -432,6 +436,17 @@ class PdfEditJournal {
       final type = AnnType.values.byName(m['type'] as String);
       final pts = (m['pts'] as List? ?? const []).map(_decodeOffset).toList();
       final pr = (m['pressures'] as List?)?.map((e) => (e as num).toDouble()).toList();
+      List<Rect>? quads;
+      if (m['quads'] is List) {
+        quads = (m['quads'] as List).whereType<Map>().map((qm) {
+          return Rect.fromLTRB(
+            (qm['l'] as num?)?.toDouble() ?? 0.0,
+            (qm['t'] as num?)?.toDouble() ?? 0.0,
+            (qm['r'] as num?)?.toDouble() ?? 0.0,
+            (qm['b'] as num?)?.toDouble() ?? 0.0,
+          );
+        }).toList();
+      }
       final alignName = m['align'] as String? ?? 'right';
       final align = TextAlign.values.where((a) => a.name == alignName).firstOrNull ?? TextAlign.right;
       List<List<Offset>>? sig;
@@ -465,6 +480,7 @@ class PdfEditJournal {
         type: type,
         pts: pts,
         pressures: pr,
+        quads: quads,
         color: Color((m['color'] as num?)?.toInt() ?? 0xFF000000),
         bgColor: m['bgColor'] != null ? Color((m['bgColor'] as num).toInt()) : null,
         strokeW: (m['strokeW'] as num?)?.toDouble() ?? 0.004,
@@ -492,20 +508,16 @@ class PdfEditJournal {
     }
   }
 
-  static Future<void> save(
-    String pdfPath, {
-    required Map<int, List<AnnItem>> pagesItems,
+  /// Encodes annotations map into JSON shared by crash-recovery journals & embedded PDF vector layers.
+  static String encodePagesJson(
+    String pdfPath,
+    Map<int, List<AnnItem>> pagesItems, {
     PdfSaveMode? sessionMode,
     String? sessionCopyPath,
-  }) async {
-    final hasAny = pagesItems.values.any((l) => l.isNotEmpty);
-    final file = await _journalFile(pdfPath);
-    if (!hasAny) {
-      if (await file.exists()) await file.delete().catchError((_) => file);
-      return;
-    }
+  }) {
     final payload = {
       'pdfPath': pdfPath,
+      'schema': 2,
       'updatedAt': DateTime.now().millisecondsSinceEpoch,
       if (sessionMode != null) 'sessionMode': sessionMode.name,
       'sessionCopyPath': ?sessionCopyPath,
@@ -514,17 +526,13 @@ class PdfEditJournal {
           if (e.value.isNotEmpty) '${e.key}': e.value.map(_encodeAnnItem).toList(),
       },
     };
-    final tmp = File('${file.path}.tmp');
-    await tmp.writeAsString(jsonEncode(payload), flush: true);
-    await tmp.rename(file.path);
+    return jsonEncode(payload);
   }
 
-  static Future<PdfJournalSnapshot?> load(String pdfPath) async {
+  /// Decodes annotations map from an embedded PDF vector layer JSON payload.
+  static Map<int, List<AnnItem>> decodePagesJson(String rawJson) {
     try {
-      final file = await _journalFile(pdfPath);
-      if (!await file.exists()) return null;
-      final decoded = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
-      if (decoded['pdfPath'] != pdfPath) return null;
+      final decoded = jsonDecode(rawJson) as Map<String, dynamic>;
       final pagesRaw = decoded['pages'] as Map<String, dynamic>? ?? const {};
       final map = <int, List<AnnItem>>{};
       var maxId = 0;
@@ -541,8 +549,45 @@ class PdfEditJournal {
         }
         if (list.isNotEmpty) map[pi] = list;
       }
+      if (maxId > 0) ensureNextAnnIdAbove(maxId);
+      return map;
+    } catch (_) {
+      return {};
+    }
+  }
+
+  static Future<void> save(
+    String pdfPath, {
+    required Map<int, List<AnnItem>> pagesItems,
+    PdfSaveMode? sessionMode,
+    String? sessionCopyPath,
+  }) async {
+    final hasAny = pagesItems.values.any((l) => l.isNotEmpty);
+    final file = await _journalFile(pdfPath);
+    if (!hasAny) {
+      if (await file.exists()) await file.delete().catchError((_) => file);
+      return;
+    }
+    final jsonStr = encodePagesJson(
+      pdfPath,
+      pagesItems,
+      sessionMode: sessionMode,
+      sessionCopyPath: sessionCopyPath,
+    );
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(jsonStr, flush: true);
+    await tmp.rename(file.path);
+  }
+
+  static Future<PdfJournalSnapshot?> load(String pdfPath) async {
+    try {
+      final file = await _journalFile(pdfPath);
+      if (!await file.exists()) return null;
+      final rawStr = await file.readAsString();
+      final decoded = jsonDecode(rawStr) as Map<String, dynamic>;
+      if (decoded['pdfPath'] != pdfPath) return null;
+      final map = decodePagesJson(rawStr);
       if (map.isEmpty) return null;
-      ensureNextAnnIdAbove(maxId);
       final smName = decoded['sessionMode'] as String?;
       final sm = smName == null
           ? null

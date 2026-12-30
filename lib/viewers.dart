@@ -14,14 +14,18 @@ import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 import 'core.dart';
 import 'image_convert.dart';
+import 'office_studio.dart';
 import 'other_viewers.dart';
 import 'pdf_convert.dart';
 import 'pdf_editor.dart';
+import 'pdf_ocr_scanner.dart';
+import 'pdf_pro_tools.dart';
 import 'pdf_tools.dart';
 import 'safe_save.dart';
 import 'stylus_support.dart';
 import 'tool_thumbs.dart';
 import 'tts_helper.dart';
+import 'universal_save.dart';
 
 void openFile(
   BuildContext c,
@@ -45,13 +49,14 @@ void openFile(
       final imgs = (siblings ?? [f]).where((x) => x.type == FType.image).toList();
       w = ImageScreen(imgs, imgs.indexWhere((x) => x.path == f.path).clamp(0, 9999));
     case FType.video:
-      w = MediaViewerScreen(f, isVideo: true);
+      final vids = (siblings ?? [f]).where((x) => x.type == FType.video).toList();
+      w = MediaViewerScreen(f, isVideo: true, siblings: vids.isEmpty ? [f] : vids);
     case FType.audio:
-      w = MediaViewerScreen(f, isVideo: false);
+      final auds = (siblings ?? [f]).where((x) => x.type == FType.audio).toList();
+      w = MediaViewerScreen(f, isVideo: false, siblings: auds.isEmpty ? [f] : auds);
     case FType.office:
       w = OfficeViewerScreen(f);
     case FType.code:
-    case FType.other:
       w = CodeViewerScreen(f, forceViewOnly: forceViewOnly);
     case FType.archive:
       w = ArchiveViewerScreen(f);
@@ -59,6 +64,8 @@ void openFile(
       w = EpubViewerScreen(f);
     case FType.apk:
       w = ApkViewerScreen(f);
+    case FType.other:
+      w = UniversalFileViewerScreen(f, forceViewOnly: forceViewOnly);
   }
   Navigator.push(c, MaterialPageRoute(builder: (_) => w));
 }
@@ -181,29 +188,296 @@ class _PdfScreenState extends State<PdfScreen> {
   double? _lastCtrlY;
   int? _lastCtrlPage;
 
+  // PDF Pro state (v1.9): vector layer, AcroForms, jump-back links, tabs & split view
+  bool _hasEmbeddedVectorLayer = false;
+  List<PdfFormFieldItem> _formFields = [];
+  bool _formsDirty = false;
+  final List<FInfo> _openTabs = [];
+  bool _showTabBar = false;
+  FInfo? _splitFile;
+  double _splitRatio = 0.5;
+
   @override
   void initState() {
     super.initState();
+    _openTabs.add(widget.f);
     ctrl.addListener(_onCtrlScroll);
-    _restoreJournalIfAny();
+    _restoreJournalOrVectorLayer();
+    _reloadFormFields();
   }
 
-  Future<void> _restoreJournalIfAny() async {
+  Future<void> _restoreJournalOrVectorLayer() async {
     final snap = await PdfEditJournal.load(curFile.path);
-    if (snap == null || !mounted || pagesItems.isNotEmpty) return;
+    final embedded = await PdfProChannel.loadEmbeddedLayer(curFile.path, password: pw);
+    if (!mounted) return;
+    final hasVec = embedded.hasVaAnnotations || (embedded.layerJson?.isNotEmpty ?? false);
+    if (snap != null) {
+      setState(() {
+        pagesItems = snap.pagesItems;
+        _sessionMode ??= snap.sessionMode;
+        _sessionCopyPath ??= snap.sessionCopyPath;
+        _hasEmbeddedVectorLayer = hasVec;
+        _dirty = true;
+        _hasJournalChanges = true;
+      });
+      _repaint();
+      notifyCmd(
+        context,
+        tr('تمت استعادة تعديلات غير محفوظة من الجلسة السابقة', 'Restored unsaved edits from previous session'),
+        icon: Icons.restore_page_rounded,
+      );
+      return;
+    }
+    if (embedded.layerJson != null && embedded.layerJson!.isNotEmpty) {
+      final decoded = PdfEditJournal.decodePagesJson(embedded.layerJson!);
+      if (decoded.isNotEmpty) {
+        setState(() {
+          pagesItems = decoded;
+          _hasEmbeddedVectorLayer = true;
+          _dirty = false;
+          _hasJournalChanges = false;
+        });
+        _repaint();
+      }
+    } else if (hasVec) {
+      setState(() => _hasEmbeddedVectorLayer = true);
+    }
+  }
+
+  Future<void> _reloadFormFields() async {
+    final fields = await PdfProChannel.getFormFields(curFile.path, password: pw);
+    if (!mounted) return;
     setState(() {
-      pagesItems = snap.pagesItems;
-      _sessionMode ??= snap.sessionMode;
-      _sessionCopyPath ??= snap.sessionCopyPath;
-      _dirty = true;
-      _hasJournalChanges = true;
+      _formFields = fields;
+      _formsDirty = false;
+    });
+  }
+
+  Future<void> _onTapFormField(PdfFormFieldItem f) async {
+    final changed = await editSingleFormFieldDialog(context, f);
+    if (changed && mounted) {
+      setState(() => _formsDirty = true);
+    }
+  }
+
+  Future<void> _saveFormFields() async {
+    if (!_formsDirty || _formFields.isEmpty) return;
+    final target = await resolveSaveTarget(context, curFile.path, suffix: '_filled');
+    if (target == null || !mounted) return;
+    final vals = <String, dynamic>{
+      for (final f in _formFields) f.name: f.type == 'checkbox' ? f.checked : f.value,
+    };
+    final res = await busy<SafeSaveResult>(context, (st) async {
+      st(tr('جاري حفظ النموذج...', 'Saving form...'));
+      return PdfProChannel.runStagingSave(
+        srcPath: curFile.path,
+        target: target,
+        releaseLiveViewerBeforeSwap: target.overwrite
+            ? () async {
+                if (mounted) {
+                  setState(() => _swappingFile = true);
+                  await WidgetsBinding.instance.endOfFrame;
+                  await Future<void>.delayed(const Duration(milliseconds: 50));
+                }
+              }
+            : null,
+        action: (tmp) => PdfProChannel.fillFormFields(
+          srcPath: curFile.path,
+          dstPath: tmp,
+          password: pw,
+          values: vals,
+        ),
+      );
+    }).whenComplete(() {
+      if (mounted) setState(() => _swappingFile = false);
+    });
+    if (res != null && mounted) {
+      setState(() {
+        curFile = infoOf(res.path);
+        _formsDirty = false;
+      });
+      AppState.bumpFileRev(res.path);
+      notifySaveResult(context, res);
+    }
+  }
+
+  void _handlePdfLinkTap(PdfLink link) {
+    if (link.dest != null) {
+      final prev = page;
+      ctrl.goToDest(link.dest);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(tr('تم الانتقال للرابط الداخلي', 'Jumped to internal link')),
+            duration: const Duration(seconds: 4),
+            action: SnackBarAction(
+              label: tr('رجوع لـ $prev', 'Back to $prev'),
+              onPressed: () => ctrl.goToPage(pageNumber: prev),
+            ),
+          ),
+        );
+      }
+      return;
+    }
+    final url = link.url?.toString();
+    if (url != null && url.isNotEmpty && mounted) {
+      showDialog(
+        context: context,
+        builder: (dc) => AlertDialog(
+          title: Text(tr('رابط خارجي', 'External Link')),
+          content: SelectableText(url),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dc), child: Text(t('cancel'))),
+            TextButton(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: url));
+                Navigator.pop(dc);
+                notifyCmd(context, tr('تم نسخ الرابط', 'Link copied'), icon: Icons.copy);
+              },
+              child: Text(tr('نسخ', 'Copy')),
+            ),
+            FilledButton.icon(
+              icon: const Icon(Icons.open_in_new, size: 17),
+              label: Text(tr('فتح الرابط', 'Open')),
+              onPressed: () {
+                Navigator.pop(dc);
+                PdfProChannel.openExternalUri(url);
+              },
+            ),
+          ],
+        ),
+      );
+    }
+  }
+
+  Future<void> _applySelectionMarkup(AnnType type, Color col) async {
+    final del = _pdfSelDelegate;
+    if (del == null || !del.hasSelectedText) return;
+    if (isViewOnly) {
+      final ok = await _enterEditSession();
+      if (!ok || !mounted) return;
+    }
+    _sessionMode ??= AppState.pdfSaveMode.value == PdfSaveMode.copy ? PdfSaveMode.copy : PdfSaveMode.same;
+    final ranges = await del.getSelectedTextRanges();
+    if (ranges.isEmpty || !mounted) return;
+    _pushUndo();
+    for (final range in ranges) {
+      final pg = range.pageText.pageNumber >= 1 && _doc != null && range.pageNumber <= _doc!.pages.length
+          ? _doc!.pages[range.pageNumber - 1]
+          : null;
+      final pwPt = pg?.width ?? 595.0;
+      final phPt = pg?.height ?? 842.0;
+      final charRects = range.pageText.charRects;
+      final lineQuads = <Rect>[];
+      Rect? curLine;
+      for (var i = range.start; i < range.end && i < charRects.length; i++) {
+        final cr = charRects[i];
+        if (cr.isEmpty) continue;
+        final nr = Rect.fromLTRB(
+          (cr.left / pwPt).clamp(0.0, 1.0),
+          (1.0 - cr.top / phPt).clamp(0.0, 1.0),
+          (cr.right / pwPt).clamp(0.0, 1.0),
+          (1.0 - cr.bottom / phPt).clamp(0.0, 1.0),
+        );
+        if (nr.isEmpty) continue;
+        if (curLine == null) {
+          curLine = nr;
+        } else {
+          final dy = (nr.center.dy - curLine.center.dy).abs();
+          if (dy < math.max(curLine.height, nr.height) * 0.65) {
+            curLine = curLine.expandToInclude(nr);
+          } else {
+            lineQuads.add(curLine);
+            curLine = nr;
+          }
+        }
+      }
+      if (curLine != null) lineQuads.add(curLine);
+      if (lineQuads.isNotEmpty) {
+        _listOf(range.pageNumber - 1).add(AnnItem(
+          id: nextAnnId(),
+          type: type,
+          quads: lineQuads,
+          text: range.text,
+          color: col,
+          strokeW: 0.004,
+          opacity: type == AnnType.highlight ? 0.45 : 1.0,
+        ));
+      }
+    }
+    await del.clearTextSelection();
+    if (mounted) {
+      setState(() => _selectedPdfText = '');
+      _repaint();
+      _scheduleAutoSave();
+      notifyCmd(
+        context,
+        type == AnnType.redact
+            ? tr('تم تحديد منطقة طمس أمني — اضغط تطبيق الطمس النهائي أعلى الشاشة', 'Redaction marked — tap Apply Redaction above')
+            : tr('تمت إضافة العلامة على النص', 'Text markup added'),
+        icon: type == AnnType.redact ? Icons.security : Icons.highlight,
+      );
+    }
+  }
+
+  Future<void> _openNewTab() async {
+    final l = await pick(context, FType.pdf);
+    if (l == null || l.isEmpty || !mounted) return;
+    final nf = infoOf(l.first);
+    final existIdx = _openTabs.indexWhere((t) => p.equals(t.path, nf.path));
+    if (existIdx >= 0) {
+      await _switchToTab(_openTabs[existIdx]);
+      return;
+    }
+    setState(() {
+      _openTabs.add(nf);
+      _showTabBar = true;
+    });
+    await _switchToTab(nf);
+  }
+
+  Future<void> _switchToTab(FInfo nextFile) async {
+    if (p.equals(curFile.path, nextFile.path)) return;
+    if (_dirty && AppState.autoSavePdf.value) {
+      await _flushAutoSaveAndBump();
+    }
+    if (!mounted) return;
+    setState(() {
+      curFile = nextFile;
+      page = AppState.lastPage(nextFile.path);
+      editing = false;
+      pagesItems.clear();
+      _undoStack.clear();
+      _redoStack.clear();
+      _dirty = false;
+      _hasJournalChanges = false;
+      _hasEmbeddedVectorLayer = false;
+      _selectedPdfText = '';
+      selectedId = null;
+      selectedPageIdx = null;
+      _formFields = [];
+      _formsDirty = false;
+      _sessionMode = null;
+      _sessionCopyPath = null;
+      pw = null;
     });
     _repaint();
-    notifyCmd(
-      context,
-      tr('تمت استعادة تعديلات غير محفوظة من الجلسة السابقة', 'Restored unsaved edits from previous session'),
-      icon: Icons.restore_page_rounded,
-    );
+    AppState.addRecent(nextFile.path);
+    await _restoreJournalOrVectorLayer();
+    await _reloadFormFields();
+  }
+
+  Future<void> _toggleSplitView() async {
+    if (_splitFile != null) {
+      setState(() => _splitFile = null);
+      return;
+    }
+    final l = await pick(context, FType.pdf);
+    if (l == null || l.isEmpty || !mounted) return;
+    setState(() {
+      _splitFile = infoOf(l.first);
+      _showTabBar = true;
+    });
   }
 
   void _setFullscreen(bool v) {
@@ -442,7 +716,40 @@ class _PdfScreenState extends State<PdfScreen> {
   Future<SafeSaveResult?> _commitEditsToPdf({bool showSnack = true}) async {
     _autoSaveTimer?.cancel();
     final hasAny = pagesItems.values.any((l) => l.isNotEmpty);
-    if (!hasAny) {
+    final hasRedact = pagesItems.values.any((l) => l.any((x) => x.type == AnnType.redact));
+    if (hasRedact) {
+      final redRes = await executeTrueRedaction(
+        context: context,
+        sourcePdfPath: curFile.path,
+        pagesItems: _snapshot(),
+        password: pw,
+        releaseLiveViewerBeforeSwap: () async {
+          if (mounted) {
+            setState(() => _swappingFile = true);
+            await WidgetsBinding.instance.endOfFrame;
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+          }
+        },
+      ).whenComplete(() {
+        if (mounted) setState(() => _swappingFile = false);
+      });
+      if (redRes != null && mounted) {
+        await PdfEditJournal.delete(curFile.path);
+        setState(() {
+          curFile = infoOf(redRes.path);
+          _dirty = false;
+          _hasJournalChanges = false;
+          _undoStack.clear();
+          _redoStack.clear();
+          pagesItems.clear();
+          _hasEmbeddedVectorLayer = false;
+        });
+        await _restoreJournalOrVectorLayer();
+        _repaint();
+      }
+      return redRes;
+    }
+    if (!hasAny && !_hasEmbeddedVectorLayer) {
       await PdfEditJournal.delete(curFile.path);
       if (mounted) {
         setState(() {
@@ -475,6 +782,7 @@ class _PdfScreenState extends State<PdfScreen> {
     final oldPath = curFile.path;
     final savedPage = page;
     final overwritingLive = target.overwrite && p.equals(target.path, curFile.path);
+    final clearEmptyVec = !hasAny && _hasEmbeddedVectorLayer;
 
     if (!mounted) return null;
     setState(() {
@@ -492,6 +800,7 @@ class _PdfScreenState extends State<PdfScreen> {
           pagesItems: snap,
           target: target,
           onStatus: st,
+          clearExistingVectorLayer: clearEmptyVec,
           releaseLiveViewerBeforeSwap: overwritingLive
               ? () async {
                   if (mounted) {
@@ -522,12 +831,18 @@ class _PdfScreenState extends State<PdfScreen> {
       await PdfEditJournal.delete(res.path);
     }
 
+    final keepVectorLive = AppState.vectorPdfSave.value || clearEmptyVec;
     setState(() {
       curFile = infoOf(res!.path);
       page = savedPage;
       isViewOnly = false;
       _curForcedViewOnly = false;
-      pagesItems.clear();
+      if (keepVectorLive) {
+        _hasEmbeddedVectorLayer = hasAny;
+      } else {
+        pagesItems.clear();
+        _hasEmbeddedVectorLayer = false;
+      }
       _undoStack.clear();
       _redoStack.clear();
       _dirty = false;
@@ -546,7 +861,9 @@ class _PdfScreenState extends State<PdfScreen> {
         res,
         okMessage: mode == PdfSaveMode.copy
             ? tr('تم الحفظ في النسخة الجديدة: ${p.basename(res.path)}', 'Saved to copy: ${p.basename(res.path)}')
-            : tr('تم حفظ التعديل في نفس الملف بأمان', 'Saved safely to current PDF'),
+            : (keepVectorLive && hasAny
+                ? tr('تم الحفظ المتجهي القابل لإعادة التعديل بأمان', 'Saved editable vector layer safely')
+                : tr('تم حفظ التعديل في نفس الملف بأمان', 'Saved safely to current PDF')),
       );
     }
     return res;
@@ -611,13 +928,16 @@ class _PdfScreenState extends State<PdfScreen> {
       isViewOnly = vo;
       _checkedViewOnly = true;
     });
-    if ((widget.startInEditMode || widget.initialAction == 'add_img') && !_didAutoStartEdit) {
+    if ((widget.startInEditMode || widget.initialAction == 'add_img' || widget.initialAction == 'redact') && !_didAutoStartEdit) {
       _didAutoStartEdit = true;
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         if (!mounted) return;
         if (!editing) await _toggleEditMode();
-        if (mounted && widget.initialAction == 'add_img' && editing) {
+        if (!mounted || !editing) return;
+        if (widget.initialAction == 'add_img') {
           await _handleAddImageTap();
+        } else if (widget.initialAction == 'redact') {
+          setState(() => tool = EditTool.redact);
         }
       });
     }
@@ -723,7 +1043,7 @@ class _PdfScreenState extends State<PdfScreen> {
   }
 
   Future<void> _tool(String v) async {
-    if (const {'organize', 'watermark', 'numbers', 'split', 'compress', 'images', 'unlock', 'share', 'add_page'}.contains(v)) {
+    if (const {'organize', 'watermark', 'numbers', 'split', 'compress', 'images', 'unlock', 'share', 'add_page', 'save_as'}.contains(v)) {
       await _flushAutoSaveAndBump();
       if (!mounted) return;
     }
@@ -731,8 +1051,20 @@ class _PdfScreenState extends State<PdfScreen> {
     switch (v) {
       case 'annotate':
         await _toggleEditMode();
+      case 'save_as':
+        final saved = await saveFileAnywhereDialog(context, sourcePath: path, suggestedName: curFile.name);
+        if (saved != null && isExternalTempPath(curFile.path)) {
+          _applySavedPath(saved);
+        }
       case 'spen':
         _toggleSPen();
+      case 'view_mode':
+        await showReadingModeSheet(context);
+      case 'tabs_split':
+        setState(() => _showTabBar = !_showTabBar);
+        if (_showTabBar && _openTabs.length == 1 && _splitFile == null) {
+          await _toggleSplitView();
+        }
       case 'add_img':
         if (!editing) {
           await _toggleEditMode();
@@ -746,6 +1078,103 @@ class _PdfScreenState extends State<PdfScreen> {
           context,
           MaterialPageRoute(builder: (_) => OrganizeScreen(path, forcedViewOnly: _curForcedViewOnly)),
         );
+        _applySavedPath(saved);
+      case 'ocr':
+        final saved = await Navigator.push<String>(
+          context,
+          MaterialPageRoute(builder: (_) => PdfOcrScreen(path, initialPage: page, password: pw)),
+        );
+        _applySavedPath(saved);
+      case 'crop':
+        final saved = await showCropMarginsDialog(
+          context,
+          path,
+          currentPage: page,
+          password: pw,
+          releaseLiveViewerBeforeSwap: () async {
+            if (mounted) {
+              setState(() => _swappingFile = true);
+              await WidgetsBinding.instance.endOfFrame;
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+            }
+          },
+        ).whenComplete(() {
+          if (mounted) setState(() => _swappingFile = false);
+        });
+        _applySavedPath(saved);
+      case 'forms':
+        final saved = await showAcroFormsSheet(
+          context,
+          path,
+          password: pw,
+          initialFields: _formFields.isNotEmpty ? _formFields : null,
+          releaseLiveViewerBeforeSwap: () async {
+            if (mounted) {
+              setState(() => _swappingFile = true);
+              await WidgetsBinding.instance.endOfFrame;
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+            }
+          },
+        ).whenComplete(() {
+          if (mounted) setState(() => _swappingFile = false);
+        });
+        if (saved != null) {
+          _applySavedPath(saved);
+          await _reloadFormFields();
+        }
+      case 'ann_summary':
+        _panel(initialTab: 3);
+      case 'lock_pdf':
+        final saved = await lockPdfDialog(context, path, password: pw);
+        if (saved != null && mounted) savedSnack(context, saved);
+      case 'redact':
+        if (!editing) {
+          await _toggleEditMode();
+          if (!mounted || !editing) return;
+        }
+        setState(() => tool = EditTool.redact);
+      case 'flatten':
+        final saved = await flattenPdfDialog(
+          context,
+          path,
+          password: pw,
+          releaseLiveViewerBeforeSwap: () async {
+            if (mounted) {
+              setState(() => _swappingFile = true);
+              await WidgetsBinding.instance.endOfFrame;
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+            }
+          },
+        ).whenComplete(() {
+          if (mounted) setState(() => _swappingFile = false);
+        });
+        if (saved != null) {
+          if (p.equals(saved, path)) {
+            setState(() {
+              pagesItems.clear();
+              _hasEmbeddedVectorLayer = false;
+              _dirty = false;
+            });
+          }
+          _applySavedPath(saved);
+        }
+      case 'print':
+        await printPdfDialog(context, path, password: pw);
+      case 'metadata':
+        final saved = await showPdfMetadataDialog(
+          context,
+          path,
+          password: pw,
+          releaseLiveViewerBeforeSwap: () async {
+            if (mounted) {
+              setState(() => _swappingFile = true);
+              await WidgetsBinding.instance.endOfFrame;
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+            }
+          },
+        ).whenComplete(() {
+          if (mounted) setState(() => _swappingFile = false);
+        });
         _applySavedPath(saved);
       case 'watermark':
         final saved = await watermarkPdfDialog(context, path, doc: _doc, forcedViewOnly: _curForcedViewOnly);
@@ -794,18 +1223,30 @@ class _PdfScreenState extends State<PdfScreen> {
   void _showVisualToolsSheet() {
     final marked = bookmarks.contains(page);
     final map = <String, (ThumbKind, String, String)>{
-      'annotate': (ThumbKind.annotate, tr('كتابة وتعليق وتوقيع', 'Write & annotate'), tr('تعديل مباشر داخل صفحات الملف', 'Edit inline on pages')),
+      'annotate': (ThumbKind.annotate, tr('كتابة وتعليق وتوقيع', 'Write & annotate'), tr('تعديل مباشر وحفظ متجهي قابل للتحرير', 'Inline editable vector layer')),
+      'save_as': (ThumbKind.saveAs, tr('حفظ نسخة في مكان تختاره', 'Save copy to chosen folder'), tr('اختيار المجلد أو إنشاء مجلد جديد / SD / USB', 'Pick folder, create folder, SD/USB/SAF')),
       'spen': (ThumbKind.sPen, tr('أداة القلم الذكي S Pen', 'Samsung S Pen mode'), tr('تنقل سلس، تحديد نص، ضغط القلم، ليزر وممحاة', 'Smooth scroll, text select, pressure, laser')),
+      'view_mode': (ThumbKind.viewMode, tr('أوضاع العرض وألوان الورق', 'Display & paper themes'), tr('تقليب كتاب، صفحتان، ورق دافئ، قفل أفقي', 'Book flip, spread, sepia, lock pan')),
+      'tabs_split': (ThumbKind.splitView, tr('التبويبات وعرض ملفين معاً', 'Tabs & Split View'), tr('مقارنة كتاب وملخص جنباً إلى جنب', 'Side-by-side dual PDFs')),
       'add_img': (ThumbKind.addImage, tr('إضافة صورة على الصفحة', 'Add image on page'), tr('حجم وتدوير وشفافية وإطار وموضع', 'Size, rotate, opacity, border')),
       'add_page': (ThumbKind.addPage, tr('إضافة صفحة جديدة', 'Add new page'), tr('بيضاء/مسطّرة/مربعات/منقّطة/صورة', 'Blank/lined/grid/dotted/image')),
       'organize': (ThumbKind.organize, tr('ترتيب وتدوير وحذف الصفحات', 'Organize pages'), tr('سحب، تدوير، تكرار، إضافة بيضاء/صور', 'Reorder, rotate, insert')),
-      'extract': (ThumbKind.extractText, tr('استخراج ونسخ النص', 'Extract text'), tr('نسخ النص أو حفظه TXT', 'Copy or save as .txt')),
+      'ocr': (ThumbKind.ocr, tr('التعرف الضوئي OCR', 'Offline OCR (AR/EN)'), tr('استخراج النص أو تحويل لـ PDF قابل للبحث', 'Extract or searchable PDF')),
+      'crop': (ThumbKind.cropMargins, tr('قص الهوامش البيضاء', 'Crop margins'), tr('اكتشاف تلقائي وتكبير مساحة القراءة', 'Auto-detect & enlarge text')),
+      'forms': (ThumbKind.forms, tr('تعبئة نموذج PDF (AcroForms)', 'Fill PDF form'), _formFields.isNotEmpty ? '${_formFields.length} ${tr('حقل', 'fields')}' : tr('كشف وتعبئة حقول الاستمارة', 'Detect & fill fields')),
+      'ann_summary': (ThumbKind.annSummary, tr('ملخص التعليقات والملاحظات', 'Annotations summary'), tr('عرض وتصدير كل الملاحظات والتظليلات', 'View & export highlights')),
+      'extract': (ThumbKind.extractText, tr('استخراج ونسخ النص', 'Extract text'), tr('نسخ النص أو حفظه TXT أو تشغيل OCR', 'Copy, TXT, or OCR')),
       'watermark': (ThumbKind.watermark, tr('علامة مائية', 'Watermark'), tr('ختم نص مائل أو أعلى/أسفل', 'Diagonal/header/footer stamp')),
       'numbers': (ThumbKind.pageNumbers, tr('ترقيم الصفحات', 'Page numbers'), tr('إضافة أرقام الصفحات تلقائياً', 'Auto bottom numbering')),
       'split': (ThumbKind.split, tr('تقسيم / استخراج صفحات', 'Split / extract'), tr('فصل نطاق محدد إلى ملف جديد', 'Extract range to PDF')),
       'compress': (ThumbKind.compress, tr('ضغط حجم PDF', 'Compress PDF'), tr('تصغير حجم الملف', 'Reduce file size')),
       'images': (ThumbKind.pdfToImg, tr('تحويل PDF ← صور', 'PDF → Images'), tr('اختيار مصغّرات الصفحات للتحويل', 'Pick page thumbnails')),
+      'lock_pdf': (ThumbKind.lockPdf, tr('قفل وتشفير بكلمة مرور', 'Encrypt & lock PDF'), tr('حماية بـ AES-256 وصلاحيات', 'AES-256 & permissions')),
       'unlock': (ThumbKind.unlock, tr('فك الحماية', 'Unlock PDF'), tr('إزالة كلمة المرور', 'Remove password')),
+      'redact': (ThumbKind.redact, tr('طمس أمني نهائي', 'True redaction'), tr('حذف النصوص الحساسة نهائياً من الملف', 'Permanently erase content')),
+      'flatten': (ThumbKind.flatten, tr('تسطيح الملف (Flatten)', 'Flatten PDF'), tr('دمج التعليقات نهائياً قبل المشاركة', 'Bake annotations before sharing')),
+      'print': (ThumbKind.printPdf, tr('طباعة الملف', 'Print PDF'), tr('إرسال للطابعة أو نطاق صفحات', 'System print dialog')),
+      'metadata': (ThumbKind.metadata, tr('البيانات الوصفية (Metadata)', 'PDF metadata'), tr('عرض وتعديل العنوان والمؤلف والموضوع', 'Edit title, author, subject')),
       'panel': (ThumbKind.thumbnails, tr('الصفحات المصغّرة والفهرس', 'Thumbnails & outline'), tr('معاينة سريعة للانتقال', 'Quick jump panel')),
       'night': (ThumbKind.nightMode, tr('وضع القراءة الليلي', 'Night mode'), night ? tr('مفعّل الآن', 'Currently ON') : tr('متوقف', 'Currently OFF')),
       'goto': (ThumbKind.gotoPage, tr('اذهب لصفحة', 'Go to page'), '${t('page')} $page / ${_doc?.pages.length ?? '?'}'),
@@ -932,19 +1373,21 @@ class _PdfScreenState extends State<PdfScreen> {
     );
   }
 
-  void _panel() {
+  void _panel({int initialTab = 0}) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       builder: (_) => SizedBox(
-        height: MediaQuery.of(context).size.height * .75,
+        height: MediaQuery.of(context).size.height * .78,
         child: DefaultTabController(
-          length: 3,
+          length: 4,
+          initialIndex: initialTab.clamp(0, 3),
           child: Column(children: [
-            const TabBar(tabs: [
-              Tab(icon: Icon(Icons.grid_view)),
-              Tab(icon: Icon(Icons.list)),
-              Tab(icon: Icon(Icons.bookmark)),
+            TabBar(tabs: [
+              const Tab(icon: Icon(Icons.grid_view)),
+              const Tab(icon: Icon(Icons.list)),
+              const Tab(icon: Icon(Icons.bookmark)),
+              Tab(icon: const Icon(Icons.comment_outlined), text: tr('التعليقات', 'Notes')),
             ]),
             Expanded(
               child: PdfDocumentViewBuilder(
@@ -1029,6 +1472,12 @@ class _PdfScreenState extends State<PdfScreen> {
                                 },
                               ),
                           ]),
+                    AnnotationsSummaryTab(
+                      pdfName: curFile.name,
+                      bookmarks: bookmarks,
+                      pagesItems: pagesItems,
+                      onJumpToPage: (pn) => ctrl.goToPage(pageNumber: pn),
+                    ),
                   ]);
                 },
               ),
@@ -1389,6 +1838,32 @@ class _PdfScreenState extends State<PdfScreen> {
           strokeW: highlightW,
           opacity: opacity,
         );
+      case EditTool.underline:
+        it = AnnItem(
+          id: nextAnnId(),
+          type: AnnType.underline,
+          pts: [n, n],
+          color: color,
+          strokeW: strokeW,
+          opacity: opacity,
+        );
+      case EditTool.strikeout:
+        it = AnnItem(
+          id: nextAnnId(),
+          type: AnnType.strikeout,
+          pts: [n, n],
+          color: color,
+          strokeW: strokeW,
+          opacity: opacity,
+        );
+      case EditTool.redact:
+        it = AnnItem(
+          id: nextAnnId(),
+          type: AnnType.redact,
+          pts: [n, n],
+          color: Colors.black,
+          opacity: 1.0,
+        );
       case EditTool.whiteout:
         it = AnnItem(id: nextAnnId(), type: AnnType.whiteout, pts: [n, n], color: whiteoutColor, bgColor: whiteoutColor);
       case EditTool.shape:
@@ -1470,6 +1945,10 @@ class _PdfScreenState extends State<PdfScreen> {
           act.type == AnnType.image ||
           act.type == AnnType.note) {
         act.pos = Offset((act.pos.dx + delta.dx).clamp(0.0, 1.0), (act.pos.dy + delta.dy).clamp(0.0, 1.0));
+      } else if (act.quads != null && act.quads!.isNotEmpty) {
+        for (var i = 0; i < act.quads!.length; i++) {
+          act.quads![i] = act.quads![i].shift(delta);
+        }
       } else {
         for (var i = 0; i < act.pts.length; i++) {
           act.pts[i] = Offset((act.pts[i].dx + delta.dx).clamp(0.0, 1.0), (act.pts[i].dy + delta.dy).clamp(0.0, 1.0));
@@ -2055,10 +2534,11 @@ class _PdfScreenState extends State<PdfScreen> {
                 showContextMenuAutomatically: true,
                 onTextSelectionChange: _onPdfSelectionChanged,
               )
-            : const PdfTextSelectionParams(
+            : PdfTextSelectionParams(
                 enabled: true,
                 enableSelectionHandles: true,
                 showContextMenuAutomatically: true,
+                onTextSelectionChange: _onPdfSelectionChanged,
               );
 
     return ListenableBuilder(
@@ -2067,16 +2547,45 @@ class _PdfScreenState extends State<PdfScreen> {
         AppState.editBarDock,
         AppState.stylusPalmRejection,
         AppState.stylusHoverCursor,
+        AppState.pdfViewLayout,
+        AppState.pdfReadingTheme,
+        AppState.pdfLockHorizontal,
+        AppState.pdfTwoPageCover,
       ]),
       builder: (_, _) {
         final pdfDock = AppState.pdfBarDock.value;
         final editDock = AppState.editBarDock.value;
+        final viewLayout = AppState.pdfViewLayout.value;
+        final rTheme = AppState.pdfReadingTheme.value;
+        final lockHoriz = AppState.pdfLockHorizontal.value;
+        final twoPageCover = AppState.pdfTwoPageCover.value;
+        final hasPendingRedact = pagesItems.values.any((l) => l.any((x) => x.type == AnnType.redact));
         final editPanel = editing ? _buildEditPanel(editDock, curPageHasEdits) : null;
         final sideContext = editing && editPanel != null && (editDock == BarDock.left || editDock == BarDock.right);
         final activePenColor = isLaserMode
             ? _laserColor
             : (tool == EditTool.highlight ? highlightColor : color);
         final activePenW = tool == EditTool.highlight ? (highlightW * 550) : (strokeW * 900);
+
+        final PdfPageLayoutStrategy layoutStrategy = switch (viewLayout) {
+          PdfViewLayout.horizontalBook => const SequentialPagesLayout(
+              scrollDirection: Axis.horizontal,
+              fitMode: PdfFitMode.fit,
+            ),
+          PdfViewLayout.horizontalContinuous => const SequentialPagesLayout(
+              scrollDirection: Axis.horizontal,
+              fitMode: PdfFitMode.none,
+            ),
+          PdfViewLayout.twoPageSpread => FacingPagesLayout(
+              coverPage: twoPageCover,
+              rightToLeft: AppState.lang.value == 'ar',
+              fitMode: PdfFitMode.fit,
+            ),
+          PdfViewLayout.verticalContinuous => const SequentialPagesLayout(),
+        };
+        final pageColorFilter = night
+            ? colorFilterForReadingTheme(PdfReadingTheme.night)
+            : colorFilterForReadingTheme(rTheme);
 
         return PopScope(
           canPop: !needFlushOnPop && !needPromptOnPop,
@@ -2152,7 +2661,12 @@ class _PdfScreenState extends State<PdfScreen> {
                         : [
                             IconButton(tooltip: t('search'), icon: const Icon(Icons.search), onPressed: () => setState(() => searching = true)),
                             IconButton(
-                              tooltip: tr('الصفحات والفهرس', 'Thumbnails & outline'),
+                              tooltip: tr('أوضاع العرض وألوان الورق', 'Display & paper themes'),
+                              icon: const Icon(Icons.chrome_reader_mode_outlined),
+                              onPressed: () => showReadingModeSheet(context),
+                            ),
+                            IconButton(
+                              tooltip: tr('الصفحات والفهرس والتعليقات', 'Pages, outline & notes'),
                               icon: const Icon(Icons.view_sidebar),
                               onPressed: _panel,
                             ),
@@ -2164,7 +2678,66 @@ class _PdfScreenState extends State<PdfScreen> {
                           ],
                   ),
             body: Column(children: [
+              if (!_immersiveFullscreen && isExternalTempPath(curFile.path))
+                IncomingExternalFileBanner(
+                  filePath: curFile.path,
+                  onSaved: (newPath) => _applySavedPath(newPath),
+                ),
+              if (!_immersiveFullscreen && (_showTabBar || _openTabs.length > 1 || _splitFile != null))
+                _buildTabsAndSplitStrip(),
               if (!_immersiveFullscreen && pdfDock == BarDock.top) _mainActionBar(dock: BarDock.top),
+              if (!_immersiveFullscreen && _formFields.isNotEmpty)
+                Container(
+                  width: double.infinity,
+                  color: Colors.blue.withValues(alpha: 0.12),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  child: Row(children: [
+                    const Icon(Icons.dynamic_form_rounded, size: 17, color: Colors.blue),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '${tr('نموذج تفاعلي', 'Interactive Form')} (${_formFields.length})',
+                        style: const TextStyle(fontSize: 12.5, color: Colors.blue),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () => _tool('forms'),
+                      child: Text(tr('قائمة الحقول', 'All Fields'), style: const TextStyle(fontSize: 12)),
+                    ),
+                    if (_formsDirty)
+                      FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                        icon: const Icon(Icons.save, size: 15),
+                        label: Text(tr('حفظ النموذج', 'Save Form'), style: const TextStyle(fontSize: 12)),
+                        onPressed: _saveFormFields,
+                      ),
+                  ]),
+                ),
+              if (!_immersiveFullscreen && hasPendingRedact)
+                Container(
+                  width: double.infinity,
+                  color: Colors.red.shade900,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  child: Row(children: [
+                    const Icon(Icons.security_rounded, size: 18, color: Colors.white),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        tr('مناطق طمس أمني غير مطبّقة بعد', 'Pending security redaction boxes'),
+                        style: const TextStyle(fontSize: 12, color: Colors.white),
+                      ),
+                    ),
+                    FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: Colors.redAccent,
+                        foregroundColor: Colors.white,
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: () => _commitEditsToPdf(showSnack: true),
+                      child: Text(tr('تطبيق الطمس النهائي', 'Apply Redaction'), style: const TextStyle(fontSize: 11.5)),
+                    ),
+                  ]),
+                ),
               if (!_immersiveFullscreen && _sPenActive)
                 StylusAdaptiveBar(
                   mode: _sPenMode,
@@ -2207,6 +2780,7 @@ class _PdfScreenState extends State<PdfScreen> {
                       _mainActionBar(vertical: true, dock: BarDock.left),
                     if (!_immersiveFullscreen && editPanel != null && editDock == BarDock.left) editPanel,
                     Expanded(
+                      flex: _splitFile == null ? 1 : (_splitRatio * 100).round().clamp(25, 75),
                       child: Stack(children: [
                         Column(children: [
                           Expanded(
@@ -2229,6 +2803,18 @@ class _PdfScreenState extends State<PdfScreen> {
                                         initialPageNumber: page.clamp(1, 99999),
                                         params: PdfViewerParams(
                                           textSelectionParams: textSelParams,
+                                          layoutStrategy: layoutStrategy,
+                                          paging: viewLayout == PdfViewLayout.horizontalBook ? const PdfPaging() : null,
+                                          panAxis: lockHoriz ? PanAxis.vertical : PanAxis.free,
+                                          pageImageColorFilter: pageColorFilter,
+                                          annotationRenderingMode: _hasEmbeddedVectorLayer
+                                              ? PdfAnnotationRenderingMode.none
+                                              : PdfAnnotationRenderingMode.annotationAndForms,
+                                          linkHandlerParams: PdfLinkHandlerParams(
+                                            enableAutoLinkDetection: true,
+                                            laidOverPageOverlays: !editing && !_sPenActive,
+                                            onLinkTap: _handlePdfLinkTap,
+                                          ),
                                           pagePaintCallbacks: [searcher.pageTextMatchPaintCallback],
                                           onGeneralTap: (ctx, controller, details) {
                                             if (details.type != PdfViewerGeneralTapType.tap) return false;
@@ -2458,18 +3044,18 @@ class _PdfScreenState extends State<PdfScreen> {
                                                         child: paintWidget,
                                                       ),
                                               ),
+                                              if (!drawOverlay && _formFields.isNotEmpty)
+                                                ...buildPageFormOverlays(
+                                                  context: ctx,
+                                                  pageIndex: pageIdx,
+                                                  pageSize: pageRect.size,
+                                                  fields: _formFields,
+                                                  onTapField: _onTapFormField,
+                                                ),
                                             ];
                                           },
                                         ),
                                       );
-                                      if (night) {
-                                        viewer = ColorFiltered(
-                                          colorFilter: const ColorFilter.matrix([
-                                            -1, 0, 0, 0, 255, 0, -1, 0, 0, 255, 0, 0, -1, 0, 255, 0, 0, 0, 1, 0,
-                                          ]),
-                                          child: viewer,
-                                        );
-                                      }
                                       return viewer;
                                     },
                                   ),
@@ -2488,23 +3074,47 @@ class _PdfScreenState extends State<PdfScreen> {
                               ),
                             ),
                         ]),
-                        if (_selectedPdfText.isNotEmpty && isSelectTextMode)
+                        if (_selectedPdfText.isNotEmpty && (!editing || isSelectTextMode))
                           Positioned(
                             bottom: 14,
-                            left: 14,
-                            right: 14,
+                            left: 10,
+                            right: 10,
                             child: Center(
                               child: Material(
                                 elevation: 6,
                                 color: Theme.of(context).colorScheme.inverseSurface,
                                 borderRadius: BorderRadius.circular(24),
                                 child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                                  child: Wrap(spacing: 4, alignment: WrapAlignment.center, children: [
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                  child: Wrap(spacing: 2, runSpacing: 2, alignment: WrapAlignment.center, children: [
                                     TextButton.icon(
-                                      style: TextButton.styleFrom(foregroundColor: Colors.white),
-                                      icon: const Icon(Icons.copy, size: 17),
-                                      label: Text(tr('نسخ', 'Copy')),
+                                      style: TextButton.styleFrom(foregroundColor: const Color(0xFFFDD835), visualDensity: VisualDensity.compact),
+                                      icon: const Icon(Icons.highlight, size: 16),
+                                      label: Text(tr('تظليل', 'Highlight'), style: const TextStyle(fontSize: 11.5)),
+                                      onPressed: () => _applySelectionMarkup(AnnType.highlight, highlightColor),
+                                    ),
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(foregroundColor: Colors.lightBlueAccent, visualDensity: VisualDensity.compact),
+                                      icon: const Icon(Icons.format_underlined, size: 16),
+                                      label: Text(tr('تسطير', 'Underline'), style: const TextStyle(fontSize: 11.5)),
+                                      onPressed: () => _applySelectionMarkup(AnnType.underline, color),
+                                    ),
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(foregroundColor: Colors.orangeAccent, visualDensity: VisualDensity.compact),
+                                      icon: const Icon(Icons.strikethrough_s, size: 16),
+                                      label: Text(tr('شطب', 'Strike'), style: const TextStyle(fontSize: 11.5)),
+                                      onPressed: () => _applySelectionMarkup(AnnType.strikeout, Colors.redAccent),
+                                    ),
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(foregroundColor: Colors.redAccent, visualDensity: VisualDensity.compact),
+                                      icon: const Icon(Icons.security, size: 16),
+                                      label: Text(tr('طمس', 'Redact'), style: const TextStyle(fontSize: 11.5)),
+                                      onPressed: () => _applySelectionMarkup(AnnType.redact, Colors.black),
+                                    ),
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(foregroundColor: Colors.white, visualDensity: VisualDensity.compact),
+                                      icon: const Icon(Icons.copy, size: 16),
+                                      label: Text(tr('نسخ', 'Copy'), style: const TextStyle(fontSize: 11.5)),
                                       onPressed: () {
                                         Clipboard.setData(ClipboardData(text: _selectedPdfText));
                                         _pdfSelDelegate?.clearTextSelection();
@@ -2513,15 +3123,15 @@ class _PdfScreenState extends State<PdfScreen> {
                                       },
                                     ),
                                     TextButton.icon(
-                                      style: TextButton.styleFrom(foregroundColor: Colors.lightBlueAccent),
-                                      icon: const Icon(Icons.record_voice_over, size: 17),
-                                      label: Text(tr('قراءة', 'Speak')),
+                                      style: TextButton.styleFrom(foregroundColor: Colors.cyanAccent, visualDensity: VisualDensity.compact),
+                                      icon: const Icon(Icons.record_voice_over, size: 16),
+                                      label: Text(tr('قراءة', 'Speak'), style: const TextStyle(fontSize: 11.5)),
                                       onPressed: () => TtsController.instance.speak(_selectedPdfText),
                                     ),
                                     TextButton.icon(
-                                      style: TextButton.styleFrom(foregroundColor: Colors.amberAccent),
-                                      icon: const Icon(Icons.sticky_note_2, size: 17),
-                                      label: Text(tr('كملاحظة', 'To note')),
+                                      style: TextButton.styleFrom(foregroundColor: Colors.amberAccent, visualDensity: VisualDensity.compact),
+                                      icon: const Icon(Icons.sticky_note_2, size: 16),
+                                      label: Text(tr('ملاحظة', 'Note'), style: const TextStyle(fontSize: 11.5)),
                                       onPressed: () async {
                                         final ok = await _enterEditSession();
                                         if (!ok || !mounted) return;
@@ -2548,6 +3158,35 @@ class _PdfScreenState extends State<PdfScreen> {
                           ),
                       ]),
                     ),
+                    if (_splitFile != null) ...[
+                      GestureDetector(
+                        behavior: HitTestBehavior.translucent,
+                        onHorizontalDragUpdate: (d) {
+                          final w = MediaQuery.sizeOf(context).width;
+                          if (w > 120) {
+                            setState(() => _splitRatio = (_splitRatio + d.delta.dx / w).clamp(0.25, 0.75));
+                          }
+                        },
+                        child: Container(
+                          width: 10,
+                          color: Theme.of(context).colorScheme.outlineVariant.withValues(alpha: 0.45),
+                          child: const Center(child: Icon(Icons.drag_indicator, size: 14)),
+                        ),
+                      ),
+                      Expanded(
+                        flex: ((1 - _splitRatio) * 100).round().clamp(25, 75),
+                        child: _SecondaryPdfPane(
+                          file: _splitFile!,
+                          onSwap: () async {
+                            final old = curFile;
+                            final next = _splitFile!;
+                            setState(() => _splitFile = old);
+                            await _switchToTab(next);
+                          },
+                          onClose: () => setState(() => _splitFile = null),
+                        ),
+                      ),
+                    ],
                     if (!_immersiveFullscreen && editPanel != null && editDock == BarDock.right) editPanel,
                     if (!_immersiveFullscreen && pdfDock == BarDock.right)
                       _mainActionBar(vertical: true, dock: BarDock.right),
@@ -2562,6 +3201,172 @@ class _PdfScreenState extends State<PdfScreen> {
         );
       },
     );
+  }
+
+  Widget _buildTabsAndSplitStrip() {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      height: 40,
+      width: double.infinity,
+      color: cs.surfaceContainerHighest,
+      child: Row(children: [
+        Expanded(
+          child: ListView.builder(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            itemCount: _openTabs.length,
+            itemBuilder: (_, i) {
+              final tab = _openTabs[i];
+              final active = p.equals(tab.path, curFile.path);
+              return Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                child: Material(
+                  color: active ? cs.primaryContainer : cs.surface,
+                  borderRadius: BorderRadius.circular(10),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => _switchToTab(tab),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 120),
+                          child: Text(tab.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11.5, color: active ? cs.onPrimaryContainer : cs.onSurface)),
+                        ),
+                        if (_openTabs.length > 1)
+                          InkWell(
+                            onTap: () {
+                              setState(() {
+                                _openTabs.removeAt(i);
+                                if (active && _openTabs.isNotEmpty) {
+                                  _switchToTab(_openTabs.first);
+                                }
+                              });
+                            },
+                            child: const Padding(padding: EdgeInsets.only(left: 4), child: Icon(Icons.close, size: 14)),
+                          ),
+                      ]),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+        IconButton(
+          tooltip: tr('فتح تبويب PDF جديد', 'New PDF tab'),
+          visualDensity: VisualDensity.compact,
+          icon: const Icon(Icons.add, size: 18),
+          onPressed: _openNewTab,
+        ),
+        IconButton(
+          tooltip: _splitFile == null ? tr('تقسيم الشاشة (ملفان معاً)', 'Split View') : tr('إغلاق التقسيم', 'Close Split View'),
+          visualDensity: VisualDensity.compact,
+          icon: Icon(_splitFile == null ? Icons.vertical_split_rounded : Icons.view_stream_outlined, size: 18, color: _splitFile != null ? Colors.blue : null),
+          onPressed: _toggleSplitView,
+        ),
+        if (_openTabs.length == 1 && _splitFile == null)
+          IconButton(
+            tooltip: tr('إخفاء الشريط', 'Hide bar'),
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.close, size: 16),
+            onPressed: () => setState(() => _showTabBar = false),
+          ),
+      ]),
+    );
+  }
+}
+
+class _SecondaryPdfPane extends StatefulWidget {
+  final FInfo file;
+  final VoidCallback onSwap;
+  final VoidCallback onClose;
+  const _SecondaryPdfPane({required this.file, required this.onSwap, required this.onClose});
+
+  @override
+  State<_SecondaryPdfPane> createState() => _SecondaryPdfPaneState();
+}
+
+class _SecondaryPdfPaneState extends State<_SecondaryPdfPane> {
+  final _ctrl = PdfViewerController();
+  late final PdfTextSearcher _searcher = PdfTextSearcher(_ctrl)..addListener(() { if (mounted) setState(() {}); });
+  final _qc = TextEditingController();
+  bool _searching = false;
+  int _page = 1;
+  int? _total;
+
+  @override
+  void dispose() {
+    _searcher.dispose();
+    _qc.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(children: [
+      Container(
+        height: 38,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        color: Theme.of(context).colorScheme.secondaryContainer,
+        child: Row(children: [
+          if (_searching)
+            Expanded(
+              child: TextField(
+                controller: _qc,
+                autofocus: true,
+                decoration: InputDecoration(hintText: t('search'), border: InputBorder.none, isDense: true),
+                onSubmitted: (v) => v.isEmpty ? _searcher.resetTextSearch() : _searcher.startTextSearch(v),
+              ),
+            )
+          else
+            Expanded(
+              child: Text(
+                '${widget.file.name} ($_page${_total != null ? '/$_total' : ''})',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 11.5),
+              ),
+            ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            icon: Icon(_searching ? Icons.close : Icons.search, size: 17),
+            onPressed: () {
+              if (_searching) _searcher.resetTextSearch();
+              setState(() => _searching = !_searching);
+            },
+          ),
+          IconButton(
+            tooltip: tr('تبديل مع الملف الرئيسي', 'Swap with main'),
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.swap_horiz, size: 17),
+            onPressed: widget.onSwap,
+          ),
+          IconButton(
+            tooltip: tr('إغلاق', 'Close'),
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.close, size: 17),
+            onPressed: widget.onClose,
+          ),
+        ]),
+      ),
+      Expanded(
+        child: PdfViewer(
+          PdfDocumentRefFile(widget.file.path),
+          key: ValueKey('split:${widget.file.path}'),
+          controller: _ctrl,
+          params: PdfViewerParams(
+            pagePaintCallbacks: [_searcher.pageTextMatchPaintCallback],
+            onDocumentChanged: (d) {
+              if (mounted) setState(() => _total = d?.pages.length);
+            },
+            onPageChanged: (n) {
+              if (n != null && mounted) setState(() => _page = n);
+            },
+          ),
+        ),
+      ),
+    ]);
   }
 }
 
@@ -2763,6 +3568,144 @@ class _ImageScreenState extends State<ImageScreen> {
     }
   }
 
+  Future<Uint8List> _transformImageIsolate(Map<String, dynamic> args) async {
+    final path = args['path'] as String;
+    final bytes = await File(path).readAsBytes();
+    var decoded = img.decodeImage(bytes);
+    if (decoded == null) throw 'Cannot decode image';
+    final turns = (args['turns'] as int) % 4;
+    if (turns > 0) decoded = img.copyRotate(decoded, angle: turns * 90);
+    if (args['flipH'] == true) decoded = img.flipHorizontal(decoded);
+    if (args['flipV'] == true) decoded = img.flipVertical(decoded);
+    final cropPct = (args['cropPct'] as double).clamp(0.0, 0.35);
+    if (cropPct > 0.01) {
+      final dx = (decoded.width * cropPct).round();
+      final dy = (decoded.height * cropPct).round();
+      final cw = math.max(16, decoded.width - dx * 2);
+      final ch = math.max(16, decoded.height - dy * 2);
+      decoded = img.copyCrop(decoded, x: dx, y: dy, width: cw, height: ch);
+    }
+    final maxW = args['maxW'] as int;
+    if (maxW > 0 && decoded.width > maxW) {
+      decoded = img.copyResize(decoded, width: maxW);
+    }
+    final ext = p.extension(path).toLowerCase();
+    if (ext == '.png') return Uint8List.fromList(img.encodePng(decoded));
+    return Uint8List.fromList(img.encodeJpg(decoded.convert(numChannels: 3), quality: 92));
+  }
+
+  Future<void> _showImageTransformSheet() async {
+    final f = widget.imgs[cur];
+    var turns = (rot[cur] ?? 0) % 4;
+    var flipH = false;
+    var flipV = false;
+    var cropPct = 0.0;
+    var maxW = 0;
+
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (b) => StatefulBuilder(
+        builder: (c, set) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Text(tr('تعديل أساسي للصورة', 'Basic image edit'), style: const TextStyle(fontSize: 16)),
+              const SizedBox(height: 10),
+              Wrap(spacing: 8, runSpacing: 8, children: [
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.rotate_right, size: 18),
+                  label: Text('${tr('تدوير', 'Rotate')} ${turns * 90}°'),
+                  onPressed: () => set(() => turns = (turns + 1) % 4),
+                ),
+                FilterChip(
+                  label: Text(tr('قلب أفقي', 'Flip H')),
+                  selected: flipH,
+                  onSelected: (v) => set(() => flipH = v),
+                ),
+                FilterChip(
+                  label: Text(tr('قلب عمودي', 'Flip V')),
+                  selected: flipV,
+                  onSelected: (v) => set(() => flipV = v),
+                ),
+              ]),
+              const SizedBox(height: 10),
+              Row(children: [
+                Text('${tr('قص الحواف', 'Crop margin')}: ${(cropPct * 100).round()}%'),
+                Expanded(
+                  child: Slider(
+                    min: 0,
+                    max: 0.30,
+                    divisions: 15,
+                    value: cropPct,
+                    onChanged: (v) => set(() => cropPct = v),
+                  ),
+                ),
+              ]),
+              Wrap(spacing: 6, children: [
+                for (final e in [(0, tr('الحجم الأصلي', 'Original')), (1920, '1920px'), (1280, '1280px'), (800, '800px')])
+                  ChoiceChip(label: Text(e.$2, style: const TextStyle(fontSize: 12)), selected: maxW == e.$1, onSelected: (_) => set(() => maxW = e.$1)),
+              ]),
+              const SizedBox(height: 12),
+              Row(children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    icon: const Icon(Icons.save_alt_rounded, size: 18),
+                    label: Text(tr('حفظ في...', 'Save to...')),
+                    onPressed: () => Navigator.pop(b, 'save_as'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: FilledButton.icon(
+                    icon: const Icon(Icons.save_rounded, size: 18),
+                    label: Text(tr('حفظ نفس الصورة', 'Overwrite')),
+                    onPressed: isExternalTempPath(f.path) ? null : () => Navigator.pop(b, 'same'),
+                  ),
+                ),
+              ]),
+            ]),
+          ),
+        ),
+      ),
+    );
+    if (action == null || !mounted) return;
+    final out = await busy<Uint8List>(context, (st) async {
+      st(tr('جاري معالجة الصورة...', 'Processing image...'));
+      return compute(_transformImageIsolate, {
+        'path': f.path,
+        'turns': turns,
+        'flipH': flipH,
+        'flipV': flipV,
+        'cropPct': cropPct,
+        'maxW': maxW,
+      });
+    });
+    if (out == null || !mounted) return;
+    final ext = p.extension(f.path).toLowerCase() == '.png' ? 'png' : 'jpg';
+    if (action == 'save_as') {
+      await saveBytesAnywhereDialog(
+        context,
+        bytes: out,
+        suggestedName: '${p.basenameWithoutExtension(f.path)}_edited.$ext',
+        initialDir: isExternalTempPath(f.path) ? null : p.dirname(f.path),
+        allowedExtensions: [ext],
+      );
+    } else {
+      final tmp = '${f.path}.va_imged_${DateTime.now().microsecondsSinceEpoch}.tmp';
+      await File(tmp).writeAsBytes(out, flush: true);
+      final res = await atomicReplaceFile(stagedTmpPath: tmp, targetPath: f.path, overwrite: true);
+      if (mounted) {
+        imageCache.evict(FileImage(File(f.path)));
+        setState(() {
+          rot[cur] = 0;
+          _revBump++;
+        });
+        loadIndex(silent: true);
+        notifySaveResult(context, res);
+      }
+    }
+  }
+
   void _toggleSlide() {
     if (slide != null) {
       slide!.cancel();
@@ -2800,6 +3743,16 @@ class _ImageScreenState extends State<ImageScreen> {
           foregroundColor: Colors.white,
           title: Text(f.name, overflow: TextOverflow.ellipsis),
           actions: [
+            ViewerQuickSaveButton(
+              filePath: f.path,
+              color: Colors.white,
+              onSaved: (newPath) => setState(() => widget.imgs[cur] = infoOf(newPath)),
+            ),
+            IconButton(
+              tooltip: tr('تعديل / قص / قلب', 'Edit / crop / flip'),
+              icon: const Icon(Icons.crop_rotate_rounded, color: Colors.white),
+              onPressed: _showImageTransformSheet,
+            ),
             IconButton(
               tooltip: tr('أداة القلم S Pen', 'S Pen tool'),
               icon: Icon(
@@ -2823,32 +3776,36 @@ class _ImageScreenState extends State<ImageScreen> {
                 );
               },
             ),
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
-              child: FilledButton.tonalIcon(
-                style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10)),
-                icon: const Icon(Icons.transform, size: 17),
-                label: Text(tr('تحويل', 'Convert')),
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => ImageConvertScreen(initialPaths: [f.path])),
-                ),
-              ),
+            ViewerEssentialsPopupMenu(
+              filePath: f.path,
+              onSavedCopy: (newPath) => setState(() => widget.imgs[cur] = infoOf(newPath)),
+              onRenamed: (newPath) => setState(() => widget.imgs[cur] = infoOf(newPath)),
+              onExtraSelected: (v) {
+                switch (v) {
+                  case 'convert':
+                    Navigator.push(context, MaterialPageRoute(builder: (_) => ImageConvertScreen(initialPaths: [f.path])));
+                  case 'to_pdf':
+                    Navigator.push(context, MaterialPageRoute(builder: (_) => ImagesToPdfScreen(initialPaths: [f.path])));
+                  case 'slide':
+                    _toggleSlide();
+                  case 'rot':
+                    setState(() => rot[cur] = ((rot[cur] ?? 0) + 1) % 4);
+                }
+              },
+              extraItems: [
+                PopupMenuItem(value: 'convert', child: Text(tr('تحويل صيغة الصورة', 'Convert format'))),
+                PopupMenuItem(value: 'to_pdf', child: Text(tr('تحويل إلى PDF', 'Image → PDF'))),
+                PopupMenuItem(value: 'rot', child: Text(t('rotate'))),
+                PopupMenuItem(value: 'slide', child: Text(slide != null ? tr('إيقاف العرض', 'Stop slideshow') : t('slideshow'))),
+              ],
             ),
-            IconButton(
-              tooltip: t('slideshow'),
-              icon: Icon(slide != null ? Icons.pause : Icons.slideshow),
-              onPressed: _toggleSlide,
-            ),
-            IconButton(
-              tooltip: t('rotate'),
-              icon: const Icon(Icons.rotate_right),
-              onPressed: () => setState(() => rot[cur] = ((rot[cur] ?? 0) + 1) % 4),
-            ),
-            IconButton(icon: const Icon(Icons.share), onPressed: () => shareFile(f.path)),
           ],
         ),
         body: Column(children: [
+          IncomingExternalFileBanner(
+            filePath: f.path,
+            onSaved: (newPath) => setState(() => widget.imgs[cur] = infoOf(newPath)),
+          ),
           if (_sPenActive)
             Material(
               color: Theme.of(context).colorScheme.surface,

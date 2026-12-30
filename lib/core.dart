@@ -11,11 +11,14 @@ enum FType { pdf, image, video, audio, office, code, archive, book, apk, other }
 const _ext = <FType, List<String>>{
   FType.pdf: ['pdf'],
   FType.image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'ico', 'tga'],
-  FType.video: ['mp4', 'mkv', 'avi', 'mov', 'webm', '3gp'],
-  FType.audio: ['mp3', 'wav', 'aac', 'm4a', 'ogg', 'flac'],
-  FType.office: ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'],
-  FType.code: ['txt', 'json', 'xml', 'md', 'html', 'css', 'js', 'dart', 'csv', 'log'],
-  FType.archive: ['zip', 'rar', '7z', 'tar', 'gz'],
+  FType.video: ['mp4', 'mkv', 'avi', 'mov', 'webm', '3gp', 'm4v', 'flv', 'ts'],
+  FType.audio: ['mp3', 'wav', 'aac', 'm4a', 'ogg', 'flac', 'opus', 'amr', 'wma'],
+  FType.office: ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf'],
+  FType.code: [
+    'txt', 'json', 'xml', 'md', 'html', 'htm', 'css', 'js', 'dart', 'csv', 'log',
+    'py', 'java', 'kt', 'c', 'cpp', 'h', 'sh', 'yaml', 'yml', 'toml', 'ini', 'sql',
+  ],
+  FType.archive: ['zip', 'rar', '7z', 'tar', 'gz', 'tgz'],
   FType.book: ['epub'],
   FType.apk: ['apk'],
 };
@@ -203,11 +206,17 @@ List<FInfo> scanAllVolumes(List<String> roots) {
       try {
         for (final e in d.listSync(followLinks: false)) {
           final n = p.basename(e.path);
-          if (n.startsWith('.')) continue;
+          if (n.startsWith('.') ||
+              n.endsWith('.tmp') ||
+              n.contains('.va_bak_') ||
+              n.endsWith('.journal') ||
+              n.contains('.va_tmp')) {
+            continue;
+          }
           if (e is Directory) {
             if (e.path == '$normRoot/Android') continue;
             walk(e);
-          } else if (e is File && typeOf(e.path) != FType.other) {
+          } else if (e is File) {
             if (seen.add(e.path)) {
               try {
                 final s = e.statSync();
@@ -297,6 +306,10 @@ const kFolderColorPresets = <(Color, String, String)>[
   (Color(0xFF546E7A), 'رمادي أزرق', 'Slate Grey'),
 ];
 
+enum PdfViewLayout { verticalContinuous, horizontalBook, horizontalContinuous, twoPageSpread }
+
+enum PdfReadingTheme { normal, night, sepia, highContrast, eyeGreen }
+
 /// App-wide persisted state.
 class AppState {
   static const _fileSavePrefix = 'pdfSaveFile:';
@@ -310,6 +323,14 @@ class AppState {
   static final asc = ValueNotifier<bool>(false);
   static final pdfSaveMode = ValueNotifier<PdfSaveMode>(PdfSaveMode.ask);
   static final autoSavePdf = ValueNotifier<bool>(true);
+  static final vectorPdfSave = ValueNotifier<bool>(true);
+  static final pdfViewLayout = ValueNotifier<PdfViewLayout>(PdfViewLayout.verticalContinuous);
+  static final pdfReadingTheme = ValueNotifier<PdfReadingTheme>(PdfReadingTheme.normal);
+  static final pdfLockHorizontal = ValueNotifier<bool>(false);
+  static final pdfTwoPageCover = ValueNotifier<bool>(true);
+  static final alwaysAskSaveDir = ValueNotifier<bool>(false);
+  static final pinnedSaveDirs = ValueNotifier<List<String>>([]);
+  static final recentSaveDirs = ValueNotifier<List<String>>([]);
   static final confirmCommands = ValueNotifier<bool>(false);
   static final scrollbarAlways = ValueNotifier<bool>(false);
   static final filesGridView = ValueNotifier<bool>(false);
@@ -329,17 +350,20 @@ class AppState {
   static final editBarDock = ValueNotifier<BarDock>(BarDock.bottom);
   static final tapPdfFullscreen = ValueNotifier<bool>(true);
   static const defaultEditToolsOrder = <String>[
-    'pan', 'select', 'text', 'pen', 'highlight', 'note', 'add_img', 'add_page',
-    'whiteout', 'eraser', 'shape', 'sign', 'stamp',
+    'pan', 'select', 'text', 'pen', 'highlight', 'underline', 'strikeout', 'redact',
+    'note', 'add_img', 'add_page', 'whiteout', 'eraser', 'shape', 'sign', 'stamp',
   ];
   static const defaultPdfMenuOrder = <String>[
-    'annotate', 'spen', 'add_img', 'add_page', 'organize', 'extract', 'watermark',
-    'numbers', 'split', 'compress', 'images', 'unlock', 'panel', 'night',
-    'goto', 'bookmark', 'tts', 'fav', 'share', 'tools',
+    'annotate', 'save_as', 'spen', 'view_mode', 'tabs_split', 'add_img', 'add_page', 'organize',
+    'ocr', 'crop', 'forms', 'ann_summary', 'extract', 'watermark', 'numbers',
+    'split', 'compress', 'images', 'lock_pdf', 'unlock', 'redact', 'flatten',
+    'print', 'metadata', 'panel', 'night', 'goto', 'bookmark', 'tts', 'fav', 'share', 'tools',
   ];
   static const defaultPdfHubOrder = <String>[
-    'annotate', 'add_img', 'add_page', 'organize', 'merge', 'split', 'compress',
-    'images', 'from_img', 'watermark', 'numbers', 'extract', 'unlock',
+    'new_pdf', 'annotate', 'scanner', 'ocr', 'doc_to_pdf', 'add_img', 'add_page', 'organize',
+    'merge', 'split', 'crop', 'compress', 'images', 'from_img', 'forms',
+    'watermark', 'numbers', 'extract', 'lock_pdf', 'unlock', 'redact', 'flatten',
+    'print', 'metadata',
   ];
   static final editToolsOrder = ValueNotifier<List<String>>([...defaultEditToolsOrder]);
   static final pdfMenuOrder = ValueNotifier<List<String>>([...defaultPdfMenuOrder]);
@@ -378,6 +402,16 @@ class AppState {
     final saveIdx = prefs.getInt('pdfSaveMode') ?? 0;
     pdfSaveMode.value = PdfSaveMode.values[saveIdx.clamp(0, PdfSaveMode.values.length - 1)];
     autoSavePdf.value = prefs.getBool('autoSavePdf') ?? true;
+    vectorPdfSave.value = prefs.getBool('vectorPdfSave') ?? true;
+    final layIdx = prefs.getInt('pdfViewLayout') ?? 0;
+    pdfViewLayout.value = PdfViewLayout.values[layIdx.clamp(0, PdfViewLayout.values.length - 1)];
+    final rtIdx = prefs.getInt('pdfReadingTheme') ?? 0;
+    pdfReadingTheme.value = PdfReadingTheme.values[rtIdx.clamp(0, PdfReadingTheme.values.length - 1)];
+    pdfLockHorizontal.value = prefs.getBool('pdfLockHorizontal') ?? false;
+    pdfTwoPageCover.value = prefs.getBool('pdfTwoPageCover') ?? true;
+    alwaysAskSaveDir.value = prefs.getBool('alwaysAskSaveDir') ?? false;
+    pinnedSaveDirs.value = prefs.getStringList('pinnedSaveDirs') ?? [];
+    recentSaveDirs.value = prefs.getStringList('recentSaveDirs') ?? [];
     confirmCommands.value = prefs.getBool('confirmCommands') ?? false;
     scrollbarAlways.value = prefs.getBool('scrollbarAlways') ?? false;
     filesGridView.value = prefs.getBool('filesGridView') ?? false;
@@ -539,6 +573,57 @@ class AppState {
     prefs.setBool('tapPdfFullscreen', v);
   }
 
+  static void setVectorPdfSave(bool v) {
+    vectorPdfSave.value = v;
+    prefs.setBool('vectorPdfSave', v);
+  }
+
+  static void setPdfViewLayout(PdfViewLayout v) {
+    pdfViewLayout.value = v;
+    prefs.setInt('pdfViewLayout', v.index);
+  }
+
+  static void setPdfReadingTheme(PdfReadingTheme v) {
+    pdfReadingTheme.value = v;
+    prefs.setInt('pdfReadingTheme', v.index);
+  }
+
+  static void setPdfLockHorizontal(bool v) {
+    pdfLockHorizontal.value = v;
+    prefs.setBool('pdfLockHorizontal', v);
+  }
+
+  static void setPdfTwoPageCover(bool v) {
+    pdfTwoPageCover.value = v;
+    prefs.setBool('pdfTwoPageCover', v);
+  }
+
+  static void setAlwaysAskSaveDir(bool v) {
+    alwaysAskSaveDir.value = v;
+    prefs.setBool('alwaysAskSaveDir', v);
+  }
+
+  static void togglePinSaveDir(String dir) {
+    final norm = dir.replaceAll(RegExp(r'/+$'), '');
+    final next = [...pinnedSaveDirs.value];
+    if (next.contains(norm)) {
+      next.remove(norm);
+    } else {
+      next.insert(0, norm);
+    }
+    pinnedSaveDirs.value = next;
+    prefs.setStringList('pinnedSaveDirs', next);
+  }
+
+  static void recordRecentSaveDir(String dir) {
+    final norm = dir.replaceAll(RegExp(r'/+$'), '');
+    final next = [...recentSaveDirs.value]..remove(norm);
+    next.insert(0, norm);
+    if (next.length > 10) next.removeRange(10, next.length);
+    recentSaveDirs.value = next;
+    prefs.setStringList('recentSaveDirs', next);
+  }
+
   static void setEditToolsOrder(List<String> ids) {
     final norm = _normalizeOrder(ids, defaultEditToolsOrder);
     editToolsOrder.value = norm;
@@ -684,6 +769,27 @@ class AppState {
 
   static int lastPage(String path) => prefs.getInt('pg:$path') ?? 1;
   static void saveLastPage(String path, int n) => prefs.setInt('pg:$path', n);
+
+  static int epubChapter(String path) => prefs.getInt('epubCh:$path') ?? 0;
+  static void saveEpubChapter(String path, int ch) => prefs.setInt('epubCh:$path', ch);
+
+  static List<int> epubBookmarks(String path) {
+    final raw = prefs.getStringList('epubBm:$path') ?? const [];
+    return raw.map(int.tryParse).whereType<int>().toList()..sort();
+  }
+
+  static bool toggleEpubBookmark(String path, int ch) {
+    final cur = epubBookmarks(path);
+    final added = !cur.contains(ch);
+    if (added) {
+      cur.add(ch);
+    } else {
+      cur.remove(ch);
+    }
+    cur.sort();
+    prefs.setStringList('epubBm:$path', cur.map((e) => '$e').toList());
+    return added;
+  }
 }
 
 bool get isAr => AppState.lang.value == 'ar';
@@ -700,7 +806,7 @@ const _s = {
     'unlock': 'افتح القفل', 'soon': 'سيتم دعم هذا النوع في المرحلة القادمة',
     'share': 'مشاركة', 'night': 'وضع ليلي', 'goto': 'اذهب لصفحة', 'page': 'الصفحة',
     'pdf': 'PDF', 'image': 'صور', 'video': 'فيديو', 'audio': 'صوتيات', 'office': 'Office',
-    'code': 'نصوص وكود', 'archive': 'مضغوطة', 'book': 'كتب', 'apk': 'APK', 'other': 'أخرى',
+    'code': 'نصوص وكود', 'archive': 'مضغوطة', 'book': 'كتب', 'apk': 'APK', 'other': 'ملفات أخرى',
     'rotate': 'تدوير', 'slideshow': 'عرض سلايد', 'ok': 'موافق', 'cancel': 'إلغاء',
   },
   'en': {
@@ -713,7 +819,7 @@ const _s = {
     'unlock': 'Unlock', 'soon': 'This type will be supported in the next phase',
     'share': 'Share', 'night': 'Night mode', 'goto': 'Go to page', 'page': 'Page',
     'pdf': 'PDF', 'image': 'Images', 'video': 'Video', 'audio': 'Audio', 'office': 'Office',
-    'code': 'Text & code', 'archive': 'Archives', 'book': 'Books', 'apk': 'APK', 'other': 'Other',
+    'code': 'Text & code', 'archive': 'Archives', 'book': 'Books', 'apk': 'APK', 'other': 'Other files',
     'rotate': 'Rotate', 'slideshow': 'Slideshow', 'ok': 'OK', 'cancel': 'Cancel',
   },
 };

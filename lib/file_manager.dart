@@ -8,12 +8,17 @@ import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
 import 'package:share_plus/share_plus.dart';
 import 'core.dart';
+import 'doc_to_pdf.dart';
 import 'file_thumbs.dart';
 import 'image_convert.dart';
 import 'main.dart';
+import 'office_studio.dart';
+import 'other_viewers.dart';
 import 'pdf_convert.dart';
+import 'pdf_pro_tools.dart';
 import 'pdf_tools.dart';
 import 'safe_save.dart';
+import 'universal_save.dart';
 import 'viewers.dart';
 
 const _filesCh = MethodChannel('com.viewall/files');
@@ -916,13 +921,88 @@ Future<void> showFileOrFolderActionsSheet(
                     }
                   },
                 ),
-                if (!isDir && info!.type == FType.pdf)
+                if (!isDir)
+                  ListTile(
+                    leading: const Icon(Icons.save_alt_rounded, color: Colors.teal),
+                    title: Text(tr('حفظ نسخة في مكان تختاره...', 'Save copy to chosen folder...')),
+                    subtitle: Text(tr('اختيار المجلد أو إنشاء مجلد جديد / SD / USB', 'Pick folder, create folder, SD/USB/SAF'), style: const TextStyle(fontSize: 11.5)),
+                    onTap: () {
+                      Navigator.pop(b);
+                      saveFileAnywhereDialog(context, sourcePath: path);
+                    },
+                  ),
+                if (!isDir && (ext == '.xlsx' || ext == '.csv'))
+                  ListTile(
+                    leading: const Icon(Icons.table_chart_rounded, color: Colors.green),
+                    title: Text(tr('تعديل الجدول', 'Edit table')),
+                    onTap: () {
+                      Navigator.pop(b);
+                      openTableEditorFromFile(context, path);
+                    },
+                  ),
+                if (!isDir && (ext == '.docx' || ext == '.pptx'))
+                  ListTile(
+                    leading: const Icon(Icons.edit_note_rounded, color: Colors.blue),
+                    title: Text(ext == '.docx' ? tr('تعديل مستند Word', 'Edit Word doc') : tr('تعديل الشرائح', 'Edit slides')),
+                    onTap: () async {
+                      Navigator.pop(b);
+                      final d = await compute(parseOfficeFilePublic, path);
+                      if (!context.mounted) return;
+                      if (ext == '.docx') {
+                        await Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => DocxEditorScreen(
+                              initialPath: path,
+                              initialBlocks: d.docBlocks
+                                  .map((blk) => EditableDocBlock(isHeading: blk.isHeading, isTable: blk.isTable, text: blk.text, rows: blk.rows))
+                                  .toList(),
+                            ),
+                          ),
+                        );
+                      } else {
+                        await Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => PptxEditorScreen(
+                              initialPath: path,
+                              initialSlides: d.slides
+                                  .map((sl) => EditableSlide(
+                                        title: sl.isNotEmpty ? sl.first : '',
+                                        bullets: sl.length > 1 ? sl.sublist(1) : [''],
+                                      ))
+                                  .toList(),
+                            ),
+                          ),
+                        );
+                      }
+                    },
+                  ),
+                if (!isDir && info!.type == FType.pdf) ...[
                   ListTile(
                     leading: const Icon(Icons.edit_document, color: Colors.red),
                     title: Text(tr('تعديل وكتابة على PDF', 'Edit / annotate PDF')),
                     onTap: () {
                       Navigator.pop(b);
                       openFile(context, info, startInEditMode: true);
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.print_rounded, color: Colors.blueGrey),
+                    title: Text(tr('طباعة PDF', 'Print PDF')),
+                    onTap: () {
+                      Navigator.pop(b);
+                      printPdfDialog(context, path);
+                    },
+                  ),
+                ],
+                if (!isDir && const {FType.office, FType.code, FType.book}.contains(info!.type))
+                  ListTile(
+                    leading: const Icon(Icons.picture_as_pdf_rounded, color: Colors.deepOrange),
+                    title: Text(tr('تحويل إلى PDF', 'Convert to PDF')),
+                    onTap: () {
+                      Navigator.pop(b);
+                      convertAnyFileToPdfDialog(context, initialPath: path);
                     },
                   ),
                 if (!isDir && info!.type == FType.image)
@@ -1207,13 +1287,47 @@ Future<String?> pickDestinationFolderDialog(BuildContext context, {String? initi
                       final sel = activeVol.path == v.path;
                       return ChoiceChip(
                         avatar: Icon(volumeIcon(v), size: 16),
-                        label: Text(friendlyVolumeTitle(v), style: const TextStyle(fontSize: 12)),
+                        label: Text(
+                          '${friendlyVolumeTitle(v)}${v.freeBytes > 0 ? ' • ${fmtSize(v.freeBytes)}' : ''}',
+                          style: const TextStyle(fontSize: 12),
+                        ),
                         selected: sel,
                         onSelected: (_) => set(() => dirPath = v.path),
                       );
                     },
                   ),
                 ),
+              SizedBox(
+                height: 38,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+                  children: [
+                    for (final q in <(String, String, IconData)>[
+                      ('View All', p.join(vols.first.path, 'View All'), Icons.auto_awesome_rounded),
+                      ('Download', p.join(activeVol.path, 'Download'), Icons.download_rounded),
+                      ('Documents', p.join(activeVol.path, 'Documents'), Icons.description_rounded),
+                      ('Pictures', p.join(activeVol.path, 'Pictures'), Icons.photo_library_rounded),
+                      for (final pin in AppState.pinnedSaveDirs.value)
+                        (p.basename(pin).isEmpty ? pin : p.basename(pin), pin, Icons.push_pin_rounded),
+                    ])
+                      if (Directory(q.$2).existsSync() || q.$1 == 'View All')
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ActionChip(
+                            avatar: Icon(q.$3, size: 14),
+                            label: Text(q.$1, style: const TextStyle(fontSize: 11.5)),
+                            onPressed: () {
+                              if (!Directory(q.$2).existsSync()) {
+                                Directory(q.$2).createSync(recursive: true);
+                              }
+                              set(() => dirPath = q.$2);
+                            },
+                          ),
+                        ),
+                  ],
+                ),
+              ),
               const Divider(height: 1),
               Expanded(
                 child: dirs.isEmpty

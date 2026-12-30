@@ -23,6 +23,8 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.os.storage.StorageManager
+import android.app.Activity
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -50,6 +52,14 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private var mediaChannel: MethodChannel? = null
     private var apkChannel: MethodChannel? = null
     private var filesChannel: MethodChannel? = null
+    private var pdfProChannel: MethodChannel? = null
+    private var pdfProEngine: PdfProEngine? = null
+    private var pendingCameraResult: MethodChannel.Result? = null
+    private var pendingCameraPath: String? = null
+    private val reqCameraScan = 9042
+    private var pendingSafResult: MethodChannel.Result? = null
+    private var pendingSafSrcPath: String? = null
+    private val reqSystemSave = 9043
     private var initialIntentData: Map<String, Any>? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val thumbExecutor = Executors.newFixedThreadPool(2)
@@ -196,6 +206,20 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     releaseMedia()
                     result.success(null)
                 }
+                "volume" -> {
+                    val vol = (call.argument<Double>("volume") ?: 1.0).toFloat().coerceIn(0f, 1f)
+                    try {
+                        mediaPlayer?.setVolume(vol, vol)
+                        result.success(null)
+                    } catch (e: Exception) {
+                        result.error("VOL_ERR", e.message, null)
+                    }
+                }
+                "captureFrame" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val ms = call.argument<Int>("ms") ?: 0
+                    captureVideoFrame(path, ms, result)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -242,10 +266,165 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                 "listVolumes" -> {
                     result.success(listStorageVolumes())
                 }
+                "saveViaSystemPicker" -> {
+                    val srcPath = call.argument<String>("srcPath") ?: ""
+                    val suggestedName = call.argument<String>("suggestedName") ?: File(srcPath).name
+                    val mimeType = call.argument<String>("mimeType")
+                    launchSystemSavePicker(srcPath, suggestedName, mimeType, result)
+                }
                 else -> result.notImplemented()
             }
         }
+        val engine = PdfProEngine(this)
+        pdfProEngine = engine
+        val pch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.viewall/pdf_pro")
+        pdfProChannel = pch
+        pch.setMethodCallHandler { call, result ->
+            if (call.method == "captureCameraPhoto") {
+                launchCameraCapture(result)
+            } else if (!engine.handle(call, result)) {
+                result.notImplemented()
+            }
+        }
         registerVolumeReceivers()
+    }
+
+    private fun launchCameraCapture(result: MethodChannel.Result) {
+        if (pendingCameraResult != null) {
+            result.error("BUSY", "Camera capture already active", null)
+            return
+        }
+        try {
+            val scanDir = File(cacheDir, "scans").apply { mkdirs() }
+            val photoFile = File(scanDir, "scan_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", photoFile)
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            pendingCameraResult = result
+            pendingCameraPath = photoFile.absolutePath
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, reqCameraScan)
+        } catch (e: Exception) {
+            pendingCameraResult = null
+            pendingCameraPath = null
+            result.error("CAMERA_ERR", e.message, null)
+        }
+    }
+
+    private fun launchSystemSavePicker(
+        srcPath: String,
+        suggestedName: String,
+        mimeType: String?,
+        result: MethodChannel.Result
+    ) {
+        val srcFile = File(srcPath)
+        if (srcPath.isBlank() || !srcFile.exists()) {
+            result.error("NOT_FOUND", "Source file not found: $srcPath", null)
+            return
+        }
+        if (pendingSafResult != null) {
+            result.error("BUSY", "System save picker already active", null)
+            return
+        }
+        try {
+            val resolvedMime = mimeType?.takeIf { it.isNotBlank() }
+                ?: mimeForExtension(srcFile.extension).takeIf { it.isNotBlank() }
+                ?: "*/*"
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = resolvedMime
+                putExtra(Intent.EXTRA_TITLE, suggestedName.ifBlank { srcFile.name })
+            }
+            pendingSafResult = result
+            pendingSafSrcPath = srcFile.absolutePath
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, reqSystemSave)
+        } catch (e: Exception) {
+            pendingSafResult = null
+            pendingSafSrcPath = null
+            result.error("SAF_ERR", e.message, null)
+        }
+    }
+
+    private fun captureVideoFrame(path: String, ms: Int, result: MethodChannel.Result) {
+        if (path.isBlank() || !File(path).exists()) {
+            result.error("NOT_FOUND", "Video file not found", null)
+            return
+        }
+        thumbExecutor.execute {
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(path)
+                val bmp = mmr.getFrameAtTime(ms.coerceAtLeast(0).toLong() * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                    ?: throw IllegalStateException("Could not decode frame")
+                val framesDir = File(cacheDir, "frames").apply { mkdirs() }
+                val outFile = File(framesDir, "frame_${System.currentTimeMillis()}.jpg")
+                FileOutputStream(outFile).use { fos ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos)
+                    fos.flush()
+                }
+                bmp.recycle()
+                mainHandler.post { result.success(outFile.absolutePath) }
+            } catch (e: Exception) {
+                mainHandler.post { result.error("FRAME_ERR", e.message, null) }
+            } finally {
+                try { mmr.release() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == reqCameraScan) {
+            val res = pendingCameraResult
+            val pth = pendingCameraPath
+            pendingCameraResult = null
+            pendingCameraPath = null
+            if (res != null) {
+                val f = pth?.let { File(it) }
+                if (resultCode == Activity.RESULT_OK && f != null && f.exists() && f.length() > 0L) {
+                    res.success(f.absolutePath)
+                } else {
+                    try { f?.delete() } catch (_: Exception) {}
+                    res.success(null)
+                }
+            }
+        } else if (requestCode == reqSystemSave) {
+            val res = pendingSafResult
+            val srcPath = pendingSafSrcPath
+            pendingSafResult = null
+            pendingSafSrcPath = null
+            val uri = data?.data
+            if (res != null) {
+                if (resultCode == Activity.RESULT_OK && uri != null && !srcPath.isNullOrBlank()) {
+                    thumbExecutor.execute {
+                        try {
+                            val srcFile = File(srcPath)
+                            contentResolver.openOutputStream(uri)?.use { output ->
+                                srcFile.inputStream().use { input ->
+                                    val buf = ByteArray(256 * 1024)
+                                    while (true) {
+                                        val read = input.read(buf)
+                                        if (read <= 0) break
+                                        output.write(buf, 0, read)
+                                    }
+                                    output.flush()
+                                }
+                            } ?: throw IllegalStateException("Cannot open destination stream")
+                            mainHandler.post { res.success(uri.toString()) }
+                        } catch (e: Exception) {
+                            mainHandler.post { res.error("SAF_COPY_ERR", e.message, null) }
+                        }
+                    }
+                } else {
+                    res.success(null)
+                }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -370,7 +549,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                         val ext = extensionForMime(mime)
                         val suffix = if (ext.isNotEmpty()) ".$ext" else ""
                         safeName = "file_${System.currentTimeMillis()}$suffix"
-                    } else if (currentExt.isEmpty() || !knownExtensions.contains(currentExt)) {
+                    } else if (currentExt.isEmpty()) {
                         val ext = extensionForMime(mime)
                         if (ext.isNotEmpty()) safeName = "$safeName.$ext"
                     }
@@ -1163,6 +1342,8 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
         unregisterVolumeReceivers()
         releaseMedia()
         thumbExecutor.shutdownNow()
+        pdfProEngine?.shutdown()
+        pdfProEngine = null
         speakSeq++
         pendingSpeak = null
         tts?.stop()

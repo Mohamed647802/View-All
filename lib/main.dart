@@ -8,6 +8,8 @@ import 'core.dart';
 import 'file_manager.dart';
 import 'file_thumbs.dart';
 import 'image_convert.dart';
+import 'office_studio.dart';
+import 'pdf_ocr_scanner.dart';
 import 'pdf_tools.dart';
 import 'safe_save.dart';
 import 'stylus_support.dart';
@@ -1203,7 +1205,7 @@ class HomeTab extends StatelessWidget {
       ]),
       builder: (_, _) {
         final all = index.value;
-        final cats = FType.values.where((e) => e != FType.other).toList();
+        final cats = FType.values.toList();
         final rec = AppState.recents.value.where((x) => File(x).existsSync()).map(infoOf).toList();
         final vols = storageVolumes.value;
         final extVols = vols.where((v) => !v.isPrimary).toList();
@@ -1272,49 +1274,76 @@ class HomeTab extends StatelessWidget {
                         ),
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: Row(children: [
-                            Expanded(
-                              child: Card(
-                                elevation: 2,
-                                child: InkWell(
-                                  borderRadius: BorderRadius.circular(12),
-                                  onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PdfToolsScreen())),
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
-                                    child: Row(children: [
-                                      const ToolThumb(ThumbKind.annotate, size: 46),
-                                      const SizedBox(width: 8),
-                                      Expanded(
-                                        child: Text(
-                                          tr('أدوات PDF\nالشاملة', 'PDF Tools\nHub'),
-                                          style: const TextStyle(fontSize: 13.5),
+                          child: Column(children: [
+                            Row(children: [
+                              Expanded(
+                                child: Card(
+                                  elevation: 2,
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(12),
+                                    onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PdfToolsScreen())),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+                                      child: Row(children: [
+                                        const ToolThumb(ThumbKind.annotate, size: 46),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            tr('أدوات PDF\nالشاملة', 'PDF Tools\nHub'),
+                                            style: const TextStyle(fontSize: 13.5),
+                                          ),
                                         ),
-                                      ),
-                                    ]),
+                                      ]),
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Card(
-                                elevation: 2,
-                                child: InkWell(
-                                  borderRadius: BorderRadius.circular(12),
-                                  onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const ImageConvertScreen())),
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
-                                    child: Row(children: [
-                                      const ToolThumb(ThumbKind.imgConvert, size: 46),
-                                      const SizedBox(width: 8),
-                                      Expanded(
-                                        child: Text(
-                                          tr('تحويل صيغ\nالصور', 'Image\nConverter'),
-                                          style: const TextStyle(fontSize: 13.5),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Card(
+                                  elevation: 2,
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(12),
+                                    onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const ImageConvertScreen())),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+                                      child: Row(children: [
+                                        const ToolThumb(ThumbKind.imgConvert, size: 46),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            tr('تحويل صيغ\nالصور', 'Image\nConverter'),
+                                            style: const TextStyle(fontSize: 13.5),
+                                          ),
                                         ),
-                                      ),
-                                    ]),
+                                      ]),
+                                    ),
                                   ),
+                                ),
+                              ),
+                            ]),
+                            const SizedBox(height: 6),
+                            Card(
+                              elevation: 2,
+                              color: Theme.of(context).colorScheme.primaryContainer.withValues(alpha: 0.55),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(12),
+                                onTap: () => showCreateNewHubSheet(context),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 12),
+                                  child: Row(children: [
+                                    const ToolThumb(ThumbKind.saveAs, size: 44),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                        Text(tr('إنشاء ملف / جدول جديد (واختيار مكان الحفظ)', 'Create File / Table (Choose Save Folder)'),
+                                            style: const TextStyle(fontSize: 13.5)),
+                                        Text(tr('جدول Excel/CSV • مستند Word • شرائح • PDF • مجلد • ZIP', 'XLSX/CSV • DOCX • PPTX • PDF • Folder • ZIP'),
+                                            style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                                      ]),
+                                    ),
+                                    const Icon(Icons.add_circle_rounded, color: Colors.blue),
+                                  ]),
                                 ),
                               ),
                             ),
@@ -1826,6 +1855,46 @@ class _FilesTabState extends State<FilesTab> {
     );
   }
 
+  Widget _buildCategoryEssentialsStrip(BuildContext context, FType cat, String dir) {
+    final chips = <(IconData, String, VoidCallback)>[
+      switch (cat) {
+        FType.pdf => (Icons.note_add_outlined, tr('PDF جديد', 'New PDF'), () => createBlankPdfDialog(context, initialDir: dir)),
+        FType.office => (Icons.table_chart_outlined, tr('جدول جديد', 'New Table'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => TableEditorScreen(initialDir: dir)))),
+        FType.image => (Icons.transform, tr('تحويل صيغ', 'Convert'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => const ImageConvertScreen()))),
+        FType.code => (Icons.table_chart_outlined, tr('جدول CSV', 'New CSV'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => TableEditorScreen(initialDir: dir, preferCsv: true)))),
+        FType.archive => (Icons.folder_zip_outlined, tr('إنشاء ZIP', 'New ZIP'), () => showCreateNewHubSheet(context, initialDir: dir, category: cat)),
+        _ => (Icons.add_circle_outline, tr('إنشاء جديد', 'Create'), () => showCreateNewHubSheet(context, initialDir: dir, category: cat)),
+      },
+      if (cat == FType.pdf) ...[
+        (Icons.document_scanner_rounded, tr('مسح كاميرا', 'Scan'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => const DocumentScannerScreen()))),
+        (Icons.handyman_outlined, tr('أدوات PDF', 'PDF Hub'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PdfToolsScreen()))),
+      ],
+      if (cat == FType.office) ...[
+        (Icons.description_outlined, tr('مستند Word', 'New Word'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => DocxEditorScreen(initialDir: dir)))),
+        (Icons.slideshow_outlined, tr('عرض شرائح', 'New Slides'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => PptxEditorScreen(initialDir: dir)))),
+      ],
+      if (cat == FType.image)
+        (Icons.picture_as_pdf_outlined, tr('صور إلى PDF', 'Images→PDF'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PdfToolsScreen()))),
+      if (cat == FType.code)
+        (Icons.note_add_outlined, tr('ملف نصي/كود', 'New Text'), () => showCreateNewHubSheet(context, initialDir: dir, category: cat)),
+    ];
+
+    return SizedBox(
+      height: 44,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        itemCount: chips.length,
+        separatorBuilder: (_, _) => const SizedBox(width: 8),
+        itemBuilder: (_, i) => ActionChip(
+          avatar: Icon(chips[i].$1, size: 16, color: colorOf(cat)),
+          label: Text(chips[i].$2, style: const TextStyle(fontSize: 12)),
+          onPressed: chips[i].$3,
+        ),
+      ),
+    );
+  }
+
   Widget _buildCategoryView(BuildContext context, FType cat) {
     final cs = Theme.of(context).colorScheme;
     final allOfCat = (index.value ?? []).where((f) => f.type == cat).toList();
@@ -1882,6 +1951,12 @@ class _FilesTabState extends State<FilesTab> {
       }
       final wide = isWideScreen(context);
       return Scaffold(
+        floatingActionButton: FloatingActionButton.extended(
+          heroTag: 'cat_fab_1',
+          icon: const Icon(Icons.add),
+          label: Text(tr('إنشاء', 'Create')),
+          onPressed: () => showCreateNewHubSheet(context, initialDir: curDir.value, category: cat),
+        ),
         appBar: AppBar(
           title: Text('${t(cat.name)} — ${tr('أماكن التخزين', 'Storage locations')}', overflow: TextOverflow.ellipsis),
           leading: BackButton(onPressed: stepBackFromCategory),
@@ -1901,9 +1976,12 @@ class _FilesTabState extends State<FilesTab> {
             ),
           ],
         ),
-        body: index.value == null
-            ? const Center(child: CircularProgressIndicator())
-            : volEntries.isEmpty
+        body: Column(children: [
+          _buildCategoryEssentialsStrip(context, cat, curDir.value),
+          Expanded(
+            child: index.value == null
+                ? const Center(child: CircularProgressIndicator())
+                : volEntries.isEmpty
                 ? Center(
                     child: Padding(
                       padding: const EdgeInsets.all(24),
@@ -2113,6 +2191,8 @@ class _FilesTabState extends State<FilesTab> {
                       },
                     ),
                   ),
+          ),
+        ]),
       );
     }
 
@@ -2192,6 +2272,12 @@ class _FilesTabState extends State<FilesTab> {
             )
           : volumeSwitchBar();
       return Scaffold(
+        floatingActionButton: FloatingActionButton.extended(
+          heroTag: 'cat_fab_3',
+          icon: const Icon(Icons.add),
+          label: Text(tr('إنشاء', 'Create')),
+          onPressed: () => showCreateNewHubSheet(context, initialDir: activeFolder ?? curDir.value, category: cat),
+        ),
         appBar: AppBar(
           title: Text(titleText, overflow: TextOverflow.ellipsis),
           leading: BackButton(onPressed: stepBackFromCategory),
@@ -2223,18 +2309,23 @@ class _FilesTabState extends State<FilesTab> {
             sortButton(),
           ],
         ),
-        body: index.value == null
-            ? const Center(child: CircularProgressIndicator())
-            : RefreshIndicator(
-                onRefresh: loadIndex,
-                child: SelectableFileList(
-                  list,
-                  showOpenLocation: true,
-                  showVolumeFilter: false,
-                  externalSelectTrigger: _catSelectTrigger,
-                  topBanner: topBanner,
-                ),
-              ),
+        body: Column(children: [
+          _buildCategoryEssentialsStrip(context, cat, activeFolder ?? curDir.value),
+          Expanded(
+            child: index.value == null
+                ? const Center(child: CircularProgressIndicator())
+                : RefreshIndicator(
+                    onRefresh: loadIndex,
+                    child: SelectableFileList(
+                      list,
+                      showOpenLocation: true,
+                      showVolumeFilter: false,
+                      externalSelectTrigger: _catSelectTrigger,
+                      topBanner: topBanner,
+                    ),
+                  ),
+          ),
+        ]),
       );
     }
 
@@ -2263,6 +2354,14 @@ class _FilesTabState extends State<FilesTab> {
     final switchBar = volumeSwitchBar();
 
     return Scaffold(
+      floatingActionButton: _catFolderSelecting
+          ? null
+          : FloatingActionButton.extended(
+              heroTag: 'cat_fab_2',
+              icon: const Icon(Icons.add),
+              label: Text(tr('إنشاء', 'Create')),
+              onPressed: () => showCreateNewHubSheet(context, initialDir: activeFolder ?? curDir.value, category: cat),
+            ),
       appBar: _catFolderSelecting
           ? AppBar(
               leading: IconButton(
@@ -2325,6 +2424,7 @@ class _FilesTabState extends State<FilesTab> {
           : folderEntries.isEmpty
               ? Center(child: Text(t('empty')))
               : Column(children: [
+                  _buildCategoryEssentialsStrip(context, cat, activeFolder ?? curDir.value),
                   ?switchBar,
                   Expanded(
                     child: RefreshIndicator(
@@ -2547,6 +2647,14 @@ class _FilesTabState extends State<FilesTab> {
         final thumbSz = AppState.thumbSize.value;
 
         return Scaffold(
+          floatingActionButton: _selecting
+              ? null
+              : FloatingActionButton.extended(
+                  heroTag: 'files_fab',
+                  icon: const Icon(Icons.add),
+                  label: Text(tr('إنشاء', 'Create')),
+                  onPressed: () => showCreateNewHubSheet(context, initialDir: curDir.value),
+                ),
           appBar: _selecting
               ? AppBar(
                   leading: IconButton(
@@ -2770,6 +2878,7 @@ class SettingsTab extends StatelessWidget {
         AppState.confirmCommands,
         AppState.pdfSaveMode,
         AppState.autoSavePdf,
+        AppState.alwaysAskSaveDir,
         AppState.scrollbarAlways,
         AppState.fontScale,
         AppState.thumbSize,
@@ -3056,6 +3165,27 @@ class SettingsTab extends StatelessWidget {
                     context,
                     v ? tr('تم تفعيل الحفظ التلقائي', 'Auto-save enabled') : tr('تم إيقاف الحفظ التلقائي', 'Auto-save disabled'),
                     icon: v ? Icons.cloud_done : Icons.cloud_off,
+                  );
+                },
+              ),
+              SwitchListTile(
+                secondary: Icon(Icons.drive_file_move_outline, color: cs.primary),
+                title: Text(
+                  tr('اختيار مكان الحفظ دائماً عند التصدير', 'Always choose save folder on export'),
+                  style: TextStyle(color: cs.onSurface),
+                ),
+                subtitle: Text(
+                  tr('يفتح متصفح اختيار المجلد (الهاتف / SD / USB / إنشاء مجلد) عند التحويل والتشفير والتسطيح',
+                      'Opens save location explorer on conversions, encryption, flattening & exports'),
+                  style: TextStyle(color: cs.onSurfaceVariant),
+                ),
+                value: AppState.alwaysAskSaveDir.value,
+                onChanged: (v) {
+                  AppState.setAlwaysAskSaveDir(v);
+                  notifyCmd(
+                    context,
+                    v ? tr('سيتم سؤالك عن مكان الحفظ في كل تصدير', 'Will ask save location on export') : tr('سيُستخدم المجلد الافتراضي مباشرة', 'Using default output folder'),
+                    icon: Icons.folder_open_rounded,
                   );
                 },
               ),

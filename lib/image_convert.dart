@@ -10,6 +10,7 @@ import 'pdf_convert.dart';
 import 'pdf_tools.dart';
 import 'safe_save.dart';
 import 'tool_thumbs.dart';
+import 'universal_save.dart';
 import 'viewers.dart';
 
 enum ImgOutFormat { jpg, png, webp, bmp, gif, tiff, ico, tga, pdf }
@@ -151,7 +152,19 @@ class _ImageConvertScreenState extends State<ImageConvertScreen> {
 
   Future<void> _convert() async {
     if (paths.isEmpty) return;
-    final outDir = Directory(p.join(await outDirPath(), 'Converted Images'));
+    Directory outDir = Directory(p.join(await outDirPath(), 'Converted Images'));
+    if (AppState.alwaysAskSaveDir.value && mounted) {
+      final loc = await pickSaveLocationDialog(
+        context,
+        initialFileName: paths.length == 1
+            ? '${p.basenameWithoutExtension(paths.first)}.${format.ext}'
+            : 'converted_images.${format.ext}',
+        initialDir: outDir.path,
+        title: tr('اختر مجلد حفظ الصور المحوّلة', 'Choose output folder'),
+      );
+      if (loc == null || !mounted) return;
+      outDir = Directory(loc.dir);
+    }
     await outDir.create(recursive: true);
 
     var beforeBytes = 0;

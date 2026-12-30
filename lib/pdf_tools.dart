@@ -9,8 +9,12 @@ import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
 import 'core.dart';
+import 'doc_to_pdf.dart';
+import 'office_studio.dart';
 import 'pdf_convert.dart';
 import 'pdf_editor.dart';
+import 'pdf_ocr_scanner.dart';
+import 'pdf_pro_tools.dart';
 import 'safe_save.dart';
 import 'tool_thumbs.dart';
 import 'viewers.dart';
@@ -805,8 +809,28 @@ Future<void> extractTextDialog(BuildContext c, String path, {int? currentPage}) 
 
   if (text == null || !c.mounted) return;
   if (text.isEmpty) {
-    notifyCmd(c, tr('لا يوجد نص قابل للاستخراج (قد تكون الصفحات مصوّرة)', 'No extractable text found'),
-        icon: Icons.text_snippet_outlined);
+    final goOcr = await showDialog<bool>(
+      context: c,
+      builder: (dc) => AlertDialog(
+        icon: const ToolThumb(ThumbKind.ocr, size: 48),
+        title: Text(tr('الملف مصوّر (Scanned PDF)', 'Scanned / Image PDF')),
+        content: Text(tr(
+          'لا توجد طبقة نصية داخل هذه الصفحات. هل تريد تشغيل التعرف الضوئي OCR (عربي + إنجليزي بدون إنترنت) لاستخراج النص أو تحويل الملف لـ PDF قابل للبحث؟',
+          'No embedded text found. Run offline Arabic+English OCR to extract text or create a searchable PDF?',
+        )),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dc, false), child: Text(t('cancel'))),
+          FilledButton.icon(
+            icon: const Icon(Icons.document_scanner_rounded),
+            label: Text(tr('تشغيل OCR', 'Run OCR')),
+            onPressed: () => Navigator.pop(dc, true),
+          ),
+        ],
+      ),
+    );
+    if (goOcr == true && c.mounted) {
+      Navigator.push(c, MaterialPageRoute(builder: (_) => PdfOcrScreen(path, initialPage: currentPage ?? 1)));
+    }
     return;
   }
 
@@ -862,8 +886,9 @@ Future<void> extractTextDialog(BuildContext c, String path, {int? currentPage}) 
 
 class PickScreen extends StatefulWidget {
   final FType type;
+  final Set<FType>? allowedTypes;
   final bool multi;
-  const PickScreen(this.type, {this.multi = false, super.key});
+  const PickScreen(this.type, {this.allowedTypes, this.multi = false, super.key});
   @override
   State<PickScreen> createState() => _PickScreenState();
 }
@@ -875,10 +900,11 @@ class _PickScreenState extends State<PickScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.type == FType.image) {
+    if (widget.allowedTypes == null && widget.type == FType.image) {
       return ImageGridPickerScreen(multi: widget.multi);
     }
-    final allOfType = (index.value ?? []).where((f) => f.type == widget.type).toList()
+    final allowed = widget.allowedTypes ?? {widget.type};
+    final allOfType = (index.value ?? []).where((f) => allowed.contains(f.type)).toList()
       ..sort((a, b) => b.modified.compareTo(a.modified));
     final volCounts = <String, int>{};
     for (final f in allOfType) {
@@ -972,8 +998,11 @@ class _PickScreenState extends State<PickScreen> {
   }
 }
 
-Future<List<String>?> pick(BuildContext c, FType type, {bool multi = false}) =>
-    Navigator.push<List<String>>(c, MaterialPageRoute(builder: (_) => PickScreen(type, multi: multi)));
+Future<List<String>?> pick(BuildContext c, FType type, {Set<FType>? allowedTypes, bool multi = false}) =>
+    Navigator.push<List<String>>(
+      c,
+      MaterialPageRoute(builder: (_) => PickScreen(type, allowedTypes: allowedTypes, multi: multi)),
+    );
 
 // ───────────────────────── Dialogs ─────────────────────────
 
@@ -1354,6 +1383,13 @@ class PdfToolsScreen extends StatelessWidget {
   const PdfToolsScreen({super.key});
 
   Map<String, (ThumbKind, String, Future<void> Function(BuildContext))> _buildToolsMap() => {
+        'new_pdf': (
+          ThumbKind.newPdf,
+          tr('إنشاء ملف PDF جديد', 'Create New PDF'),
+          (c) async {
+            await createBlankPdfDialog(c);
+          },
+        ),
         'annotate': (
           ThumbKind.annotate,
           tr('كتابة وتعليق وتوقيع', 'Annotate & Write'),
@@ -1478,6 +1514,108 @@ class PdfToolsScreen extends StatelessWidget {
             if (l == null || !c.mounted) return;
             final r = await unlockPdf(c, l.first);
             if (r != null && c.mounted) savedSnack(c, r);
+          },
+        ),
+        'scanner': (
+          ThumbKind.scanner,
+          tr('ماسح المستندات بالكاميرا ← PDF', 'Camera Scanner → PDF'),
+          (c) async {
+            Navigator.push(c, MaterialPageRoute(builder: (_) => const DocumentScannerScreen()));
+          },
+        ),
+        'ocr': (
+          ThumbKind.ocr,
+          tr('التعرف الضوئي OCR وتحويل لقابل للبحث', 'Offline OCR & Searchable PDF'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              Navigator.push(c, MaterialPageRoute(builder: (_) => PdfOcrScreen(l.first)));
+            }
+          },
+        ),
+        'doc_to_pdf': (
+          ThumbKind.docToPdf,
+          tr('تحويل Office / نص / كود / كتب ← PDF', 'Docs / Code / EPUB → PDF'),
+          (c) async {
+            final l = await pick(c, FType.office, allowedTypes: const {FType.office, FType.code, FType.book});
+            if (l != null && c.mounted) {
+              await convertAnyFileToPdfDialog(c, initialPath: l.first);
+            }
+          },
+        ),
+        'crop': (
+          ThumbKind.cropMargins,
+          tr('قص الهوامش البيضاء', 'Crop PDF Margins'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              await showCropMarginsDialog(c, l.first);
+            }
+          },
+        ),
+        'forms': (
+          ThumbKind.forms,
+          tr('تعبئة نماذج واستمارات PDF', 'Fill AcroForms'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              await showAcroFormsSheet(c, l.first);
+            }
+          },
+        ),
+        'lock_pdf': (
+          ThumbKind.lockPdf,
+          tr('قفل وتشفير PDF بكلمة مرور', 'Encrypt & Lock PDF'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              await lockPdfDialog(c, l.first);
+            }
+          },
+        ),
+        'redact': (
+          ThumbKind.redact,
+          tr('طمس أمني نهائي للنصوص الحساسة', 'True Security Redaction'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              Navigator.push(
+                c,
+                MaterialPageRoute(
+                  builder: (_) => PdfScreen(infoOf(l.first), startInEditMode: true, initialAction: 'redact'),
+                ),
+              );
+            }
+          },
+        ),
+        'flatten': (
+          ThumbKind.flatten,
+          tr('تسطيح التعليقات والنماذج (Flatten)', 'Flatten PDF'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              await flattenPdfDialog(c, l.first);
+            }
+          },
+        ),
+        'print': (
+          ThumbKind.printPdf,
+          tr('طباعة ملف PDF مباشرة', 'Print PDF'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              await printPdfDialog(c, l.first);
+            }
+          },
+        ),
+        'metadata': (
+          ThumbKind.metadata,
+          tr('عرض وتعديل البيانات الوصفية', 'Edit PDF Metadata'),
+          (c) async {
+            final l = await pick(c, FType.pdf);
+            if (l != null && c.mounted) {
+              await showPdfMetadataDialog(c, l.first);
+            }
           },
         ),
       };
