@@ -13,6 +13,7 @@ import 'package:photo_view/photo_view.dart';
 import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 import 'core.dart';
+import 'excel_suite.dart';
 import 'image_convert.dart';
 import 'office_studio.dart';
 import 'other_viewers.dart';
@@ -26,6 +27,7 @@ import 'stylus_support.dart';
 import 'tool_thumbs.dart';
 import 'tts_helper.dart';
 import 'universal_save.dart';
+import 'word_ppt_suite.dart';
 
 void openFile(
   BuildContext c,
@@ -55,7 +57,14 @@ void openFile(
       final auds = (siblings ?? [f]).where((x) => x.type == FType.audio).toList();
       w = MediaViewerScreen(f, isVideo: false, siblings: auds.isEmpty ? [f] : auds);
     case FType.office:
-      w = OfficeViewerScreen(f);
+      final ext = p.extension(f.path).toLowerCase();
+      if (ext == '.xlsx' || ext == '.xls' || ext == '.xltx' || ext == '.ods' || ext == '.tsv') {
+        w = ExcelSuiteScreen(initialPath: f.path, startInEdit: startInEditMode);
+      } else if (ext == '.pptx' || ext == '.ppt' || ext == '.potx' || ext == '.odp') {
+        w = PowerPointSuiteScreen(initialPath: f.path, startInEdit: startInEditMode);
+      } else {
+        w = WordSuiteScreen(initialPath: f.path, startInEdit: startInEditMode);
+      }
     case FType.code:
       w = CodeViewerScreen(f, forceViewOnly: forceViewOnly);
     case FType.archive:
@@ -3415,6 +3424,7 @@ class _ImageScreenState extends State<ImageScreen> {
   late final PageController pc = PageController(initialPage: widget.index);
   late int cur = widget.index;
   final rot = <int, int>{};
+  bool _hdFullRes = false;
   Timer? slide;
 
   // Samsung S Pen annotation state per image index
@@ -3749,6 +3759,23 @@ class _ImageScreenState extends State<ImageScreen> {
               onSaved: (newPath) => setState(() => widget.imgs[cur] = infoOf(newPath)),
             ),
             IconButton(
+              tooltip: _hdFullRes ? tr('الدقة الكاملة (مفعّلة)', 'Full HD (On)') : tr('الدقة الكاملة (توفير الذاكرة)', 'Full HD (Off)'),
+              icon: Icon(
+                _hdFullRes ? Icons.hd_rounded : Icons.hd_outlined,
+                color: _hdFullRes ? Colors.lightBlueAccent : Colors.white70,
+              ),
+              onPressed: () {
+                setState(() => _hdFullRes = !_hdFullRes);
+                notifyCmd(
+                  context,
+                  _hdFullRes
+                      ? tr('عرض الصورة بالدقة الأصلية الكاملة', 'Showing full original resolution')
+                      : tr('وضع التصفح السريع لتوفير الذاكرة', 'Fast memory-safe resolution enabled'),
+                  icon: Icons.hd_rounded,
+                );
+              },
+            ),
+            IconButton(
               tooltip: tr('تعديل / قص / قلب', 'Edit / crop / flip'),
               icon: const Icon(Icons.crop_rotate_rounded, color: Colors.white),
               onPressed: _showImageTransformSheet,
@@ -3909,15 +3936,20 @@ class _ImageScreenState extends State<ImageScreen> {
                             setState(() => cur = i);
                             _paintRev.value++;
                           },
-                          itemBuilder: (_, i) => RotatedBox(
-                            quarterTurns: rot[i] ?? 0,
-                            child: PhotoView(
-                              key: ValueKey('${widget.imgs[i].path}_$_revBump'),
-                              imageProvider: FileImage(File(widget.imgs[i].path)),
-                              minScale: PhotoViewComputedScale.contained,
-                              maxScale: PhotoViewComputedScale.covered * 4,
-                            ),
-                          ),
+                          itemBuilder: (_, i) {
+                            final rawImg = FileImage(File(widget.imgs[i].path));
+                            return RotatedBox(
+                              quarterTurns: rot[i] ?? 0,
+                              child: PhotoView(
+                                key: ValueKey('${widget.imgs[i].path}_${_revBump}_$_hdFullRes'),
+                                imageProvider: _hdFullRes
+                                    ? rawImg
+                                    : ResizeImage.resizeIfNeeded(2560, null, rawImg),
+                                minScale: PhotoViewComputedScale.contained,
+                                maxScale: PhotoViewComputedScale.covered * 4,
+                              ),
+                            );
+                          },
                         ),
                         IgnorePointer(
                           child: ValueListenableBuilder<int>(

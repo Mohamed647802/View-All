@@ -10,6 +10,7 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'core.dart';
 import 'doc_to_pdf.dart';
+import 'excel_suite.dart';
 import 'file_manager.dart';
 import 'other_viewers.dart';
 import 'pdf_ocr_scanner.dart';
@@ -17,6 +18,7 @@ import 'pdf_tools.dart';
 import 'safe_save.dart';
 import 'universal_save.dart';
 import 'viewers.dart';
+import 'word_ppt_suite.dart';
 
 // ───────────────────────── XML / CSV / OOXML Builders ─────────────────────────
 
@@ -1935,11 +1937,11 @@ Future<void> showCreateNewHubSheet(
                         case 'folder':
                           await createNewFolderDialog(context, dir);
                         case 'table':
-                          await Navigator.push(context, MaterialPageRoute(builder: (_) => TableEditorScreen(initialDir: dir, preferCsv: category == FType.code)));
+                          await Navigator.push(context, MaterialPageRoute(builder: (_) => ExcelSuiteScreen(initialDir: dir, preferCsv: category == FType.code, startInEdit: true)));
                         case 'docx':
-                          await Navigator.push(context, MaterialPageRoute(builder: (_) => DocxEditorScreen(initialDir: dir)));
+                          await Navigator.push(context, MaterialPageRoute(builder: (_) => WordSuiteScreen(initialDir: dir, startInEdit: true)));
                         case 'pptx':
-                          await Navigator.push(context, MaterialPageRoute(builder: (_) => PptxEditorScreen(initialDir: dir)));
+                          await Navigator.push(context, MaterialPageRoute(builder: (_) => PowerPointSuiteScreen(initialDir: dir, startInEdit: true)));
                         case 'pdf':
                           await createBlankPdfDialog(context, initialDir: dir);
                         case 'scan':
@@ -1987,31 +1989,14 @@ Future<void> showCreateNewHubSheet(
 
 Future<void> openTableEditorFromFile(BuildContext context, String path) async {
   final ext = p.extension(path).toLowerCase();
-  if (ext == '.csv') {
-    final raw = await File(path).readAsString();
-    final rows = parseCsvString(raw);
-    if (!context.mounted) return;
-    await Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => TableEditorScreen(
-          initialPath: path,
-          preferCsv: true,
-          initialSheets: [EditableSheet(name: p.basenameWithoutExtension(path), rows: rows).normalize()],
-        ),
-      ),
-    );
-    return;
-  }
-  final parsed = await compute(parseOfficeFilePublic, path);
-  if (!context.mounted) return;
-  final sheets = parsed.sheets
-      .map((s) => EditableSheet(name: s.name, rows: [for (final r in s.rows) [...r]]).normalize())
-      .toList();
   await Navigator.push(
     context,
     MaterialPageRoute(
-      builder: (_) => TableEditorScreen(initialPath: path, initialSheets: sheets),
+      builder: (_) => ExcelSuiteScreen(
+        initialPath: path,
+        preferCsv: ext == '.csv',
+        startInEdit: true,
+      ),
     ),
   );
 }

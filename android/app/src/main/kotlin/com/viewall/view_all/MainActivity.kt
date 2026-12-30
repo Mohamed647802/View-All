@@ -24,6 +24,7 @@ import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.app.Activity
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
@@ -60,6 +61,10 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private var pendingSafResult: MethodChannel.Result? = null
     private var pendingSafSrcPath: String? = null
     private val reqSystemSave = 9043
+    private var pendingPickImageResult: MethodChannel.Result? = null
+    private val reqPickImage = 9044
+    private var pendingSafTreeResult: MethodChannel.Result? = null
+    private val reqPickSafTree = 9045
     private var initialIntentData: Map<String, Any>? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val thumbExecutor = Executors.newFixedThreadPool(2)
@@ -80,7 +85,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
         "pdf", "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "ico", "tga",
         "mp4", "mkv", "avi", "mov", "webm", "3gp",
         "mp3", "wav", "aac", "m4a", "ogg", "flac",
-        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf",
+        "doc", "docx", "dotx", "xls", "xlsx", "xltx", "ppt", "pptx", "potx", "odt", "ods", "odp", "rtf", "tsv",
         "txt", "json", "xml", "md", "html", "htm", "css", "js", "dart", "csv", "log",
         "zip", "rar", "7z", "tar", "gz", "epub", "apk"
     )
@@ -272,6 +277,15 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     val mimeType = call.argument<String>("mimeType")
                     launchSystemSavePicker(srcPath, suggestedName, mimeType, result)
                 }
+                "listMediaStoreFiles" -> {
+                    listMediaStoreFiles(result)
+                }
+                "pickVisualImage" -> {
+                    launchPickVisualImage(result)
+                }
+                "pickSafFolderCopy" -> {
+                    launchPickSafTree(result)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -345,6 +359,109 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
             pendingSafResult = null
             pendingSafSrcPath = null
             result.error("SAF_ERR", e.message, null)
+        }
+    }
+
+    private fun listMediaStoreFiles(result: MethodChannel.Result) {
+        thumbExecutor.execute {
+            val out = ArrayList<Map<String, Any>>()
+            try {
+                val uri = MediaStore.Files.getContentUri("external")
+                val projection = arrayOf(
+                    MediaStore.Files.FileColumns.DATA,
+                    MediaStore.Files.FileColumns.SIZE,
+                    MediaStore.Files.FileColumns.DATE_MODIFIED
+                )
+                val selection = "${MediaStore.Files.FileColumns.DATA} IS NOT NULL AND ${MediaStore.Files.FileColumns.SIZE} > 0"
+                contentResolver.query(uri, projection, selection, null, null)?.use { cursor ->
+                    val dataIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
+                    val sizeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
+                    val modIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
+                    val seen = HashSet<String>()
+                    while (cursor.moveToNext() && out.size < 15000) {
+                        if (dataIdx < 0) break
+                        val path = cursor.getString(dataIdx) ?: continue
+                        if (path.isBlank()) continue
+                        val lower = path.lowercase(Locale.ROOT)
+                        if (lower.contains("/android/data/") || lower.contains("/android/obb/")) continue
+                        if (lower.contains("/.thumbnails/") || lower.contains("/.thumbs/") || lower.contains("/.shared/")) continue
+                        if (!seen.add(path)) continue
+                        val f = File(path)
+                        if (!f.exists() || !f.isFile) continue
+                        val sz = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else f.length()
+                        val modSec = if (modIdx >= 0) cursor.getLong(modIdx) else (f.lastModified() / 1000L)
+                        out.add(
+                            mapOf(
+                                "path" to path,
+                                "size" to if (sz > 0L) sz else f.length(),
+                                "modifiedMs" to (modSec * 1000L)
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            mainHandler.post { result.success(out) }
+        }
+    }
+
+    private fun launchPickVisualImage(result: MethodChannel.Result) {
+        if (pendingPickImageResult != null) {
+            result.error("BUSY", "Image picker already active", null)
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+            }
+            pendingPickImageResult = result
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, reqPickImage)
+        } catch (e: Exception) {
+            pendingPickImageResult = null
+            result.error("PICK_IMG_ERR", e.message, null)
+        }
+    }
+
+    private fun launchPickSafTree(result: MethodChannel.Result) {
+        if (pendingSafTreeResult != null) {
+            result.error("BUSY", "Folder picker already active", null)
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                )
+            }
+            pendingSafTreeResult = result
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, reqPickSafTree)
+        } catch (e: Exception) {
+            pendingSafTreeResult = null
+            result.error("SAF_TREE_ERR", e.message, null)
+        }
+    }
+
+    private fun resolveTreeDirPath(treeUri: Uri): String? {
+        try {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parts = docId.split(":", limit = 2)
+            val volId = parts.getOrNull(0) ?: return null
+            val rel = parts.getOrNull(1)?.trimStart('/') ?: ""
+            val base = if (volId.equals("primary", ignoreCase = true)) {
+                Environment.getExternalStorageDirectory().absolutePath
+            } else {
+                "/storage/$volId"
+            }
+            val candidate = if (rel.isEmpty()) base else "$base/$rel"
+            return if (File(candidate).exists()) candidate else null
+        } catch (_: Exception) {
+            return null
         }
     }
 
@@ -424,6 +541,57 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     res.success(null)
                 }
             }
+        } else if (requestCode == reqPickImage) {
+            val res = pendingPickImageResult
+            pendingPickImageResult = null
+            val uri = data?.data
+            if (res != null) {
+                if (resultCode == Activity.RESULT_OK && uri != null) {
+                    thumbExecutor.execute {
+                        try {
+                            val dir = File(cacheDir, "picked_images").apply { mkdirs() }
+                            val ext = extensionForMime(contentResolver.getType(uri) ?: "image/jpeg").ifBlank { "jpg" }
+                            val outFile = File(dir, "img_${System.currentTimeMillis()}.$ext")
+                            contentResolver.openInputStream(uri)?.use { input ->
+                                FileOutputStream(outFile).use { output ->
+                                    val buf = ByteArray(128 * 1024)
+                                    while (true) {
+                                        val read = input.read(buf)
+                                        if (read <= 0) break
+                                        output.write(buf, 0, read)
+                                    }
+                                    output.flush()
+                                }
+                            } ?: throw IllegalStateException("Cannot read image")
+                            mainHandler.post { res.success(outFile.absolutePath) }
+                        } catch (e: Exception) {
+                            mainHandler.post { res.error("PICK_IMG_COPY_ERR", e.message, null) }
+                        }
+                    }
+                } else {
+                    res.success(null)
+                }
+            }
+        } else if (requestCode == reqPickSafTree) {
+            val res = pendingSafTreeResult
+            pendingSafTreeResult = null
+            val uri = data?.data
+            if (res != null) {
+                if (resultCode == Activity.RESULT_OK && uri != null) {
+                    try {
+                        val takeFlags = (data.flags) and (
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            )
+                        contentResolver.takePersistableUriPermission(
+                            uri,
+                            if (takeFlags != 0) takeFlags else Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    } catch (_: Exception) {}
+                    res.success(resolveTreeDirPath(uri))
+                } else {
+                    res.success(null)
+                }
+            }
         }
     }
 
@@ -465,7 +633,14 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> "xlsx"
             "application/vnd.ms-powerpoint" -> "ppt"
             "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> "pptx"
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.template" -> "dotx"
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.template" -> "xltx"
+            "application/vnd.openxmlformats-officedocument.presentationml.template" -> "potx"
+            "application/vnd.oasis.opendocument.text" -> "odt"
+            "application/vnd.oasis.opendocument.spreadsheet" -> "ods"
+            "application/vnd.oasis.opendocument.presentation" -> "odp"
             "application/rtf", "text/rtf" -> "rtf"
+            "text/tab-separated-values" -> "tsv"
             "application/json" -> "json"
             "application/xml", "text/xml" -> "xml"
             "application/javascript", "application/x-javascript", "text/javascript" -> "js"
@@ -810,11 +985,18 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
             "flac" -> "audio/flac"
             "doc" -> "application/msword"
             "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "dotx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.template"
             "xls" -> "application/vnd.ms-excel"
             "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "xltx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.template"
             "ppt" -> "application/vnd.ms-powerpoint"
             "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            "potx" -> "application/vnd.openxmlformats-officedocument.presentationml.template"
+            "odt" -> "application/vnd.oasis.opendocument.text"
+            "ods" -> "application/vnd.oasis.opendocument.spreadsheet"
+            "odp" -> "application/vnd.oasis.opendocument.presentation"
             "rtf" -> "application/rtf"
+            "tsv" -> "text/tab-separated-values"
             "zip" -> "application/zip"
             "rar" -> "application/vnd.rar"
             "7z" -> "application/x-7z-compressed"

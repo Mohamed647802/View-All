@@ -13,7 +13,7 @@ const _ext = <FType, List<String>>{
   FType.image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'ico', 'tga'],
   FType.video: ['mp4', 'mkv', 'avi', 'mov', 'webm', '3gp', 'm4v', 'flv', 'ts'],
   FType.audio: ['mp3', 'wav', 'aac', 'm4a', 'ogg', 'flac', 'opus', 'amr', 'wma'],
-  FType.office: ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf'],
+  FType.office: ['doc', 'docx', 'dotx', 'xls', 'xlsx', 'xltx', 'ppt', 'pptx', 'potx', 'odt', 'ods', 'odp', 'rtf', 'tsv'],
   FType.code: [
     'txt', 'json', 'xml', 'md', 'html', 'htm', 'css', 'js', 'dart', 'csv', 'log',
     'py', 'java', 'kt', 'c', 'cpp', 'h', 'sh', 'yaml', 'yml', 'toml', 'ini', 'sql',
@@ -180,9 +180,31 @@ final index = ValueNotifier<List<FInfo>?>(null);
 Future<void> loadIndex({bool silent = false}) async {
   if (!silent && index.value == null) index.value = null;
   final vols = await refreshVolumes();
-  final roots = vols.map((v) => v.path).toList();
+  final roots = <String>[
+    ...vols.map((v) => v.path),
+    ...AppState.extraScanDirs.value.where((d) => d.trim().isNotEmpty),
+  ];
   if (roots.isEmpty) roots.add(root);
-  index.value = await compute(scanAllVolumes, roots);
+  final scanned = await compute(scanAllVolumes, roots);
+  final seen = <String>{for (final f in scanned) f.path};
+  try {
+    final raw = await _filesChCore.invokeMethod<List<dynamic>>('listMediaStoreFiles');
+    if (raw != null && raw.isNotEmpty) {
+      final merged = <FInfo>[...scanned];
+      for (final item in raw) {
+        if (item is Map) {
+          final fp = (item['path'] as String?) ?? '';
+          if (fp.isEmpty || !seen.add(fp)) continue;
+          final sz = (item['size'] as num?)?.toInt() ?? 0;
+          final ms = (item['modifiedMs'] as num?)?.toInt() ?? 0;
+          merged.add(FInfo(fp, sz, DateTime.fromMillisecondsSinceEpoch(ms)));
+        }
+      }
+      index.value = merged;
+      return;
+    }
+  } catch (_) {}
+  index.value = scanned;
 }
 
 FInfo infoOf(String path) {
@@ -197,15 +219,39 @@ FInfo infoOf(String path) {
 /// Top-level so it can run in an isolate via compute().
 List<FInfo> scanAll(String dir) => scanAllVolumes([dir]);
 
+const _skipNoisyDirs = <String>{
+  '.nomedia',
+  '.thumbs',
+  '.shared',
+  '.stickerthumbs',
+  '.links',
+  '.trash',
+  'cache',
+  '.cache',
+  'code_cache',
+  '.thumbnails',
+};
+
 List<FInfo> scanAllVolumes(List<String> roots) {
   final out = <FInfo>[];
   final seen = <String>{};
-  for (final volRoot in roots) {
-    final normRoot = volRoot.replaceAll(RegExp(r'/+$'), '');
+  final uniqueRoots = <String>[];
+  for (final r in roots) {
+    final norm = r.replaceAll(RegExp(r'/+$'), '');
+    if (norm.isNotEmpty && !uniqueRoots.contains(norm)) uniqueRoots.add(norm);
+  }
+  for (final normRoot in uniqueRoots) {
+    final androidDir = '$normRoot/Android';
+    final androidMedia = '$androidDir/media';
+    final androidData = '$androidDir/data';
+    final androidObb = '$androidDir/obb';
+    final visitedDirs = <String>{};
     void walk(Directory d) {
+      if (!visitedDirs.add(d.path)) return;
       try {
         for (final e in d.listSync(followLinks: false)) {
           final n = p.basename(e.path);
+          final lowerN = n.toLowerCase();
           if (n.startsWith('.') ||
               n.endsWith('.tmp') ||
               n.contains('.va_bak_') ||
@@ -214,7 +260,14 @@ List<FInfo> scanAllVolumes(List<String> roots) {
             continue;
           }
           if (e is Directory) {
-            if (e.path == '$normRoot/Android') continue;
+            if (_skipNoisyDirs.contains(lowerN)) continue;
+            final ep = e.path;
+            if (ep == androidData || ep == androidObb) continue;
+            if (ep.startsWith('$androidDir/') &&
+                ep != androidMedia &&
+                !ep.startsWith('$androidMedia/')) {
+              continue;
+            }
             walk(e);
           } else if (e is File) {
             if (seen.add(e.path)) {
@@ -310,6 +363,12 @@ enum PdfViewLayout { verticalContinuous, horizontalBook, horizontalContinuous, t
 
 enum PdfReadingTheme { normal, night, sepia, highContrast, eyeGreen }
 
+enum CreateFabStyle { smallPlus, miniPill, regularPlus, extendedPill, hidden }
+
+enum CreateFabShape { circle, roundedSquare, stadium, diamond }
+
+enum CreateFabPosition { end, start, center }
+
 /// App-wide persisted state.
 class AppState {
   static const _fileSavePrefix = 'pdfSaveFile:';
@@ -349,6 +408,14 @@ class AppState {
   static final pdfBarDock = ValueNotifier<BarDock>(BarDock.top);
   static final editBarDock = ValueNotifier<BarDock>(BarDock.bottom);
   static final tapPdfFullscreen = ValueNotifier<bool>(true);
+  static final createFabStyle = ValueNotifier<CreateFabStyle>(CreateFabStyle.smallPlus);
+  static final createFabShape = ValueNotifier<CreateFabShape>(CreateFabShape.circle);
+  static final createFabPosition = ValueNotifier<CreateFabPosition>(CreateFabPosition.end);
+  static final officeOpenInEdit = ValueNotifier<bool>(false);
+  static final wordPrintLayout = ValueNotifier<bool>(false);
+  static final excelDirectionMode = ValueNotifier<int>(0); // 0=auto, 1=rtl, 2=ltr
+  static final autoSaveOffice = ValueNotifier<bool>(true);
+  static final extraScanDirs = ValueNotifier<List<String>>([]);
   static const defaultEditToolsOrder = <String>[
     'pan', 'select', 'text', 'pen', 'highlight', 'underline', 'strikeout', 'redact',
     'note', 'add_img', 'add_page', 'whiteout', 'eraser', 'shape', 'sign', 'stamp',
@@ -434,6 +501,17 @@ class AppState {
     final eDockIdx = prefs.getInt('editBarDock') ?? BarDock.bottom.index;
     editBarDock.value = BarDock.values[eDockIdx.clamp(0, BarDock.values.length - 1)];
     tapPdfFullscreen.value = prefs.getBool('tapPdfFullscreen') ?? true;
+    final fabStIdx = prefs.getInt('createFabStyle') ?? CreateFabStyle.smallPlus.index;
+    createFabStyle.value = CreateFabStyle.values[fabStIdx.clamp(0, CreateFabStyle.values.length - 1)];
+    final fabShIdx = prefs.getInt('createFabShape') ?? CreateFabShape.circle.index;
+    createFabShape.value = CreateFabShape.values[fabShIdx.clamp(0, CreateFabShape.values.length - 1)];
+    final fabPosIdx = prefs.getInt('createFabPosition') ?? CreateFabPosition.end.index;
+    createFabPosition.value = CreateFabPosition.values[fabPosIdx.clamp(0, CreateFabPosition.values.length - 1)];
+    officeOpenInEdit.value = prefs.getBool('officeOpenInEdit') ?? false;
+    wordPrintLayout.value = prefs.getBool('wordPrintLayout') ?? false;
+    excelDirectionMode.value = (prefs.getInt('excelDirectionMode') ?? 0).clamp(0, 2);
+    autoSaveOffice.value = prefs.getBool('autoSaveOffice') ?? true;
+    extraScanDirs.value = prefs.getStringList('extraScanDirs') ?? [];
     editToolsOrder.value = _normalizeOrder(prefs.getStringList('editToolsOrder'), defaultEditToolsOrder);
     pdfMenuOrder.value = _normalizeOrder(prefs.getStringList('pdfMenuOrder'), defaultPdfMenuOrder);
     pdfHubOrder.value = _normalizeOrder(prefs.getStringList('pdfHubOrder'), defaultPdfHubOrder);
@@ -571,6 +649,66 @@ class AppState {
   static void setTapPdfFullscreen(bool v) {
     tapPdfFullscreen.value = v;
     prefs.setBool('tapPdfFullscreen', v);
+  }
+
+  static void setCreateFabStyle(CreateFabStyle s) {
+    createFabStyle.value = s;
+    prefs.setInt('createFabStyle', s.index);
+  }
+
+  static void setCreateFabShape(CreateFabShape s) {
+    createFabShape.value = s;
+    prefs.setInt('createFabShape', s.index);
+  }
+
+  static void setCreateFabPosition(CreateFabPosition pos) {
+    createFabPosition.value = pos;
+    prefs.setInt('createFabPosition', pos.index);
+  }
+
+  static void resetCreateFab() {
+    setCreateFabStyle(CreateFabStyle.smallPlus);
+    setCreateFabShape(CreateFabShape.circle);
+    setCreateFabPosition(CreateFabPosition.end);
+  }
+
+  static void setOfficeOpenInEdit(bool v) {
+    officeOpenInEdit.value = v;
+    prefs.setBool('officeOpenInEdit', v);
+  }
+
+  static void setWordPrintLayout(bool v) {
+    wordPrintLayout.value = v;
+    prefs.setBool('wordPrintLayout', v);
+  }
+
+  static void setExcelDirectionMode(int mode) {
+    final c = mode.clamp(0, 2);
+    excelDirectionMode.value = c;
+    prefs.setInt('excelDirectionMode', c);
+  }
+
+  static void setAutoSaveOffice(bool v) {
+    autoSaveOffice.value = v;
+    prefs.setBool('autoSaveOffice', v);
+  }
+
+  static void addExtraScanDir(String dir) {
+    final norm = dir.replaceAll(RegExp(r'/+$'), '');
+    if (norm.isEmpty) return;
+    final next = [...extraScanDirs.value];
+    if (!next.contains(norm)) {
+      next.add(norm);
+      extraScanDirs.value = next;
+      prefs.setStringList('extraScanDirs', next);
+    }
+  }
+
+  static void removeExtraScanDir(String dir) {
+    final norm = dir.replaceAll(RegExp(r'/+$'), '');
+    final next = [...extraScanDirs.value]..remove(norm);
+    extraScanDirs.value = next;
+    prefs.setStringList('extraScanDirs', next);
   }
 
   static void setVectorPdfSave(bool v) {
@@ -889,9 +1027,9 @@ String typeLabelOf(String path) {
   final ext = p.extension(path).replaceFirst('.', '').toLowerCase();
   return switch (ext) {
     'pdf' => tr('مستند PDF', 'PDF Document'),
-    'doc' || 'docx' => tr('مستند Word', 'Word Document'),
-    'xls' || 'xlsx' => tr('جدول Excel', 'Excel Spreadsheet'),
-    'ppt' || 'pptx' => tr('عرض PowerPoint', 'PowerPoint Presentation'),
+    'doc' || 'docx' || 'dotx' || 'odt' => tr('مستند Word', 'Word Document'),
+    'xls' || 'xlsx' || 'xltx' || 'ods' || 'tsv' => tr('جدول Excel', 'Excel Spreadsheet'),
+    'ppt' || 'pptx' || 'potx' || 'odp' => tr('عرض PowerPoint', 'PowerPoint Presentation'),
     'rtf' => tr('مستند نص منسق RTF', 'Rich Text Document'),
     'jpg' || 'jpeg' => tr('صورة JPEG', 'JPEG Image'),
     'png' => tr('صورة PNG', 'PNG Image'),

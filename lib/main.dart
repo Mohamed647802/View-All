@@ -4,7 +4,9 @@ import 'package:flutter/services.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
+import 'app_folders.dart';
 import 'core.dart';
+import 'excel_suite.dart';
 import 'file_manager.dart';
 import 'file_thumbs.dart';
 import 'image_convert.dart';
@@ -15,6 +17,7 @@ import 'safe_save.dart';
 import 'stylus_support.dart';
 import 'tool_thumbs.dart';
 import 'viewers.dart';
+import 'word_ppt_suite.dart';
 
 final navKey = GlobalKey<NavigatorState>();
 
@@ -394,6 +397,89 @@ Future<void> showThumbSizeSheet(BuildContext context) async {
       ),
     ),
   );
+}
+
+ShapeBorder _fabShapeBorder(CreateFabShape shape) => switch (shape) {
+      CreateFabShape.circle => const CircleBorder(),
+      CreateFabShape.roundedSquare => RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      CreateFabShape.stadium => const StadiumBorder(),
+      CreateFabShape.diamond => BeveledRectangleBorder(borderRadius: BorderRadius.circular(18)),
+    };
+
+FloatingActionButtonLocation appCreateFabLocation() => switch (AppState.createFabPosition.value) {
+      CreateFabPosition.end => FloatingActionButtonLocation.endFloat,
+      CreateFabPosition.start => FloatingActionButtonLocation.startFloat,
+      CreateFabPosition.center => FloatingActionButtonLocation.centerFloat,
+    };
+
+class AppCreateFab extends StatelessWidget {
+  final String heroTag;
+  final VoidCallback onPressed;
+  final bool forceHide;
+
+  const AppCreateFab({
+    super.key,
+    required this.heroTag,
+    required this.onPressed,
+    this.forceHide = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (forceHide) return const SizedBox.shrink();
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        AppState.createFabStyle,
+        AppState.createFabShape,
+        AppState.lang,
+        activeSelectionClearer,
+      ]),
+      builder: (_, _) {
+        if (activeSelectionClearer.value != null) return const SizedBox.shrink();
+        final style = AppState.createFabStyle.value;
+        if (style == CreateFabStyle.hidden) return const SizedBox.shrink();
+        final shape = _fabShapeBorder(AppState.createFabShape.value);
+        final tip = tr('إنشاء جديد', 'Create new');
+        return switch (style) {
+          CreateFabStyle.smallPlus => FloatingActionButton.small(
+              heroTag: heroTag,
+              tooltip: tip,
+              shape: shape,
+              onPressed: onPressed,
+              child: const Icon(Icons.add_rounded, size: 22),
+            ),
+          CreateFabStyle.miniPill => SizedBox(
+              height: 40,
+              child: FloatingActionButton.extended(
+                heroTag: heroTag,
+                tooltip: tip,
+                shape: shape,
+                extendedPadding: const EdgeInsets.symmetric(horizontal: 12),
+                icon: const Icon(Icons.add_rounded, size: 18),
+                label: Text(tr('إنشاء', 'New'), style: const TextStyle(fontSize: 12)),
+                onPressed: onPressed,
+              ),
+            ),
+          CreateFabStyle.regularPlus => FloatingActionButton(
+              heroTag: heroTag,
+              tooltip: tip,
+              shape: shape,
+              onPressed: onPressed,
+              child: const Icon(Icons.add_rounded, size: 26),
+            ),
+          CreateFabStyle.extendedPill => FloatingActionButton.extended(
+              heroTag: heroTag,
+              tooltip: tip,
+              shape: shape,
+              icon: const Icon(Icons.add_rounded),
+              label: Text(tr('إنشاء', 'Create')),
+              onPressed: onPressed,
+            ),
+          CreateFabStyle.hidden => const SizedBox.shrink(),
+        };
+      },
+    );
+  }
 }
 
 class Shell extends StatefulWidget {
@@ -1076,7 +1162,7 @@ class _SelectableFileListState extends State<SelectableFileList> {
                         );
                         return GridView.builder(
                           controller: sc,
-                          padding: const EdgeInsets.all(10),
+                          padding: const EdgeInsets.fromLTRB(10, 10, 10, 80),
                           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                             crossAxisCount: cols,
                             childAspectRatio: 0.78,
@@ -1152,6 +1238,7 @@ class _SelectableFileListState extends State<SelectableFileList> {
                       }
                       return ListView.builder(
                         controller: sc,
+                        padding: const EdgeInsets.only(bottom: 80),
                         physics: widget.physics,
                         itemCount: s.length,
                         itemBuilder: (_, i) {
@@ -1349,6 +1436,7 @@ class HomeTab extends StatelessWidget {
                             ),
                           ]),
                         ),
+                        HomeAppFoldersSection(all),
                         Padding(
                           padding: const EdgeInsets.all(12),
                           child: Text(t('categories'), style: Theme.of(context).textTheme.titleMedium),
@@ -1695,12 +1783,16 @@ class _FilesTabState extends State<FilesTab> {
             ),
           ),
         ),
+      FilesAppShortcutsStrip(index.value ?? const []),
     ]);
   }
 
   Widget _buildFolderTile(BuildContext context, Directory d) {
     final cs = Theme.of(context).colorScheme;
     final sel = _selected.contains(d.path);
+    final friendly = friendlyFolderDisplay(d.path);
+    final appMatch = classifyAppSource('${d.path}/');
+    final useAppBadge = appMatch != null && friendly.badge != null;
     int? count;
     try {
       count = d.listSync(followLinks: false).length;
@@ -1721,7 +1813,9 @@ class _FilesTabState extends State<FilesTab> {
                   width: thumbSz,
                   height: thumbSz,
                   child: Stack(children: [
-                    FolderThumbnail(size: thumbSz, radius: rad),
+                    useAppBadge
+                        ? AppFolderThumbnail(def: appMatch.def, count: count ?? 0, size: thumbSz)
+                        : FolderThumbnail(size: thumbSz, radius: rad),
                     if (_selecting)
                       Positioned.fill(
                         child: DecoratedBox(
@@ -1748,7 +1842,12 @@ class _FilesTabState extends State<FilesTab> {
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-                    Text(p.basename(d.path), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: cs.onSurface, fontSize: 14.5)),
+                    Text(
+                      friendly.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: cs.onSurface, fontSize: 14.5),
+                    ),
                     const SizedBox(height: 2),
                     Text(
                       count != null ? '$count ${tr('عنصر', 'items')}' : tr('مجلد', 'Folder'),
@@ -1859,9 +1958,9 @@ class _FilesTabState extends State<FilesTab> {
     final chips = <(IconData, String, VoidCallback)>[
       switch (cat) {
         FType.pdf => (Icons.note_add_outlined, tr('PDF جديد', 'New PDF'), () => createBlankPdfDialog(context, initialDir: dir)),
-        FType.office => (Icons.table_chart_outlined, tr('جدول جديد', 'New Table'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => TableEditorScreen(initialDir: dir)))),
+        FType.office => (Icons.table_chart_outlined, tr('جدول جديد', 'New Table'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => ExcelSuiteScreen(initialDir: dir, startInEdit: true)))),
         FType.image => (Icons.transform, tr('تحويل صيغ', 'Convert'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => const ImageConvertScreen()))),
-        FType.code => (Icons.table_chart_outlined, tr('جدول CSV', 'New CSV'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => TableEditorScreen(initialDir: dir, preferCsv: true)))),
+        FType.code => (Icons.table_chart_outlined, tr('جدول CSV', 'New CSV'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => ExcelSuiteScreen(initialDir: dir, preferCsv: true, startInEdit: true)))),
         FType.archive => (Icons.folder_zip_outlined, tr('إنشاء ZIP', 'New ZIP'), () => showCreateNewHubSheet(context, initialDir: dir, category: cat)),
         _ => (Icons.add_circle_outline, tr('إنشاء جديد', 'Create'), () => showCreateNewHubSheet(context, initialDir: dir, category: cat)),
       },
@@ -1870,8 +1969,8 @@ class _FilesTabState extends State<FilesTab> {
         (Icons.handyman_outlined, tr('أدوات PDF', 'PDF Hub'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PdfToolsScreen()))),
       ],
       if (cat == FType.office) ...[
-        (Icons.description_outlined, tr('مستند Word', 'New Word'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => DocxEditorScreen(initialDir: dir)))),
-        (Icons.slideshow_outlined, tr('عرض شرائح', 'New Slides'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => PptxEditorScreen(initialDir: dir)))),
+        (Icons.description_outlined, tr('مستند Word', 'New Word'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => WordSuiteScreen(initialDir: dir, startInEdit: true)))),
+        (Icons.slideshow_outlined, tr('عرض شرائح', 'New Slides'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => PowerPointSuiteScreen(initialDir: dir, startInEdit: true)))),
       ],
       if (cat == FType.image)
         (Icons.picture_as_pdf_outlined, tr('صور إلى PDF', 'Images→PDF'), () => Navigator.push(context, MaterialPageRoute(builder: (_) => const PdfToolsScreen()))),
@@ -1951,10 +2050,9 @@ class _FilesTabState extends State<FilesTab> {
       }
       final wide = isWideScreen(context);
       return Scaffold(
-        floatingActionButton: FloatingActionButton.extended(
+        floatingActionButtonLocation: appCreateFabLocation(),
+        floatingActionButton: AppCreateFab(
           heroTag: 'cat_fab_1',
-          icon: const Icon(Icons.add),
-          label: Text(tr('إنشاء', 'Create')),
           onPressed: () => showCreateNewHubSheet(context, initialDir: curDir.value, category: cat),
         ),
         appBar: AppBar(
@@ -1978,6 +2076,7 @@ class _FilesTabState extends State<FilesTab> {
         ),
         body: Column(children: [
           _buildCategoryEssentialsStrip(context, cat, curDir.value),
+          CategoryAppFoldersStrip(categoryFiles: allOfCat, category: cat),
           Expanded(
             child: index.value == null
                 ? const Center(child: CircularProgressIndicator())
@@ -2151,7 +2250,7 @@ class _FilesTabState extends State<FilesTab> {
 
                         return ListView(
                           controller: sc,
-                          padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
+                          padding: const EdgeInsets.fromLTRB(12, 12, 12, 80),
                           children: [
                             Padding(
                               padding: const EdgeInsets.fromLTRB(4, 2, 4, 10),
@@ -2250,7 +2349,7 @@ class _FilesTabState extends State<FilesTab> {
           ? allOfCat.where((f) => p.dirname(f.path) == activeFolder).toList()
           : scopedFiles;
       final titleText = activeFolder != null
-          ? p.basename(activeFolder)
+          ? friendlyFolderDisplay(activeFolder).title
           : '${t(cat.name)} • $volTitle';
       final topBanner = activeFolder != null
           ? Container(
@@ -2272,10 +2371,9 @@ class _FilesTabState extends State<FilesTab> {
             )
           : volumeSwitchBar();
       return Scaffold(
-        floatingActionButton: FloatingActionButton.extended(
+        floatingActionButtonLocation: appCreateFabLocation(),
+        floatingActionButton: AppCreateFab(
           heroTag: 'cat_fab_3',
-          icon: const Icon(Icons.add),
-          label: Text(tr('إنشاء', 'Create')),
           onPressed: () => showCreateNewHubSheet(context, initialDir: activeFolder ?? curDir.value, category: cat),
         ),
         appBar: AppBar(
@@ -2354,14 +2452,12 @@ class _FilesTabState extends State<FilesTab> {
     final switchBar = volumeSwitchBar();
 
     return Scaffold(
-      floatingActionButton: _catFolderSelecting
-          ? null
-          : FloatingActionButton.extended(
-              heroTag: 'cat_fab_2',
-              icon: const Icon(Icons.add),
-              label: Text(tr('إنشاء', 'Create')),
-              onPressed: () => showCreateNewHubSheet(context, initialDir: activeFolder ?? curDir.value, category: cat),
-            ),
+      floatingActionButtonLocation: appCreateFabLocation(),
+      floatingActionButton: AppCreateFab(
+        heroTag: 'cat_fab_2',
+        forceHide: _catFolderSelecting,
+        onPressed: () => showCreateNewHubSheet(context, initialDir: activeFolder ?? curDir.value, category: cat),
+      ),
       appBar: _catFolderSelecting
           ? AppBar(
               leading: IconButton(
@@ -2425,6 +2521,7 @@ class _FilesTabState extends State<FilesTab> {
               ? Center(child: Text(t('empty')))
               : Column(children: [
                   _buildCategoryEssentialsStrip(context, cat, activeFolder ?? curDir.value),
+                  CategoryAppFoldersStrip(categoryFiles: scopedFiles, category: cat),
                   ?switchBar,
                   Expanded(
                     child: RefreshIndicator(
@@ -2440,7 +2537,7 @@ class _FilesTabState extends State<FilesTab> {
                             );
                             return GridView.builder(
                               controller: sc,
-                              padding: const EdgeInsets.all(10),
+                              padding: const EdgeInsets.fromLTRB(10, 10, 10, 80),
                               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                                 crossAxisCount: cols,
                                 childAspectRatio: 0.78,
@@ -2453,6 +2550,7 @@ class _FilesTabState extends State<FilesTab> {
                                 final vol = volumeForPath(e.key);
                                 final lead = sorted(e.value).first;
                                 final sel = _catFolderSel.contains(e.key);
+                                final friendly = friendlyFolderDisplay(e.key);
                                 return Card(
                                   margin: EdgeInsets.zero,
                                   color: sel ? cs.primaryContainer : null,
@@ -2477,7 +2575,7 @@ class _FilesTabState extends State<FilesTab> {
                                           ),
                                           const SizedBox(height: 5),
                                           Text(
-                                            p.basename(e.key),
+                                            friendly.title,
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             textAlign: TextAlign.center,
@@ -2509,6 +2607,7 @@ class _FilesTabState extends State<FilesTab> {
                           }
                           return ListView.builder(
                             controller: sc,
+                            padding: const EdgeInsets.only(bottom: 80),
                             itemCount: folderEntries.length,
                             itemBuilder: (_, i) {
                               final e = folderEntries[i];
@@ -2516,6 +2615,7 @@ class _FilesTabState extends State<FilesTab> {
                               final filesInDir = e.value;
                               final lead = sorted(filesInDir).first;
                               final vol = volumeForPath(dirPath);
+                              final friendly = friendlyFolderDisplay(dirPath);
                               final totalBytes = filesInDir.fold<int>(0, (acc, x) => acc + x.size);
                               final relParent = dirPath.startsWith(vol.path)
                                   ? dirPath.substring(vol.path.length).replaceFirst(RegExp(r'^/'), '')
@@ -2555,7 +2655,7 @@ class _FilesTabState extends State<FilesTab> {
                                       Expanded(
                                         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                                           Text(
-                                            p.basename(dirPath),
+                                            friendly.title,
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: const TextStyle(fontSize: 15),
@@ -2618,6 +2718,7 @@ class _FilesTabState extends State<FilesTab> {
         AppState.showHiddenFiles,
         AppState.thumbSize,
         AppState.categoryByFolder,
+        AppState.createFabPosition,
         fileManagerRev,
       ]),
       builder: (_, _) {
@@ -2647,14 +2748,12 @@ class _FilesTabState extends State<FilesTab> {
         final thumbSz = AppState.thumbSize.value;
 
         return Scaffold(
-          floatingActionButton: _selecting
-              ? null
-              : FloatingActionButton.extended(
-                  heroTag: 'files_fab',
-                  icon: const Icon(Icons.add),
-                  label: Text(tr('إنشاء', 'Create')),
-                  onPressed: () => showCreateNewHubSheet(context, initialDir: curDir.value),
-                ),
+          floatingActionButtonLocation: appCreateFabLocation(),
+          floatingActionButton: AppCreateFab(
+            heroTag: 'files_fab',
+            forceHide: _selecting,
+            onPressed: () => showCreateNewHubSheet(context, initialDir: curDir.value),
+          ),
           appBar: _selecting
               ? AppBar(
                   leading: IconButton(
@@ -2765,7 +2864,7 @@ class _FilesTabState extends State<FilesTab> {
                                   if (atVolRoot)
                                     SliverToBoxAdapter(child: _buildStorageAndShortcuts(context)),
                                   SliverPadding(
-                                    padding: const EdgeInsets.all(10),
+                                    padding: const EdgeInsets.fromLTRB(10, 10, 10, 80),
                                     sliver: SliverGrid(
                                       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                                         crossAxisCount: cols,
@@ -2797,7 +2896,7 @@ class _FilesTabState extends State<FilesTab> {
                                     onLongPressSelect: () => _toggleSelect(f.path),
                                     onStartSelect: () => _toggleSelect(f.path),
                                   ),
-                                const SizedBox(height: 20),
+                                const SizedBox(height: 80),
                               ],
                             );
                           },
@@ -2893,6 +2992,14 @@ class SettingsTab extends StatelessWidget {
         AppState.pdfBarDock,
         AppState.editBarDock,
         AppState.tapPdfFullscreen,
+        AppState.createFabStyle,
+        AppState.createFabShape,
+        AppState.createFabPosition,
+        AppState.officeOpenInEdit,
+        AppState.wordPrintLayout,
+        AppState.excelDirectionMode,
+        AppState.autoSaveOffice,
+        AppState.extraScanDirs,
         AppState.filePrefsRev,
       ]),
       builder: (_, _) {
@@ -3238,6 +3345,197 @@ class SettingsTab extends StatelessWidget {
                     ),
                   ),
                 ]),
+              ),
+              const Divider(),
+              // ── Create FAB Customization ──
+              ListTile(
+                leading: Icon(Icons.add_circle_outline_rounded, color: cs.primary),
+                title: Text(tr('زر الإنشاء السريع (+)', 'Quick Create button (+)'), style: TextStyle(color: cs.primary)),
+                trailing: TextButton.icon(
+                  icon: const Icon(Icons.restore, size: 18),
+                  label: Text(tr('افتراضي', 'Reset')),
+                  onPressed: () {
+                    AppState.resetCreateFab();
+                    notifyCmd(context, tr('تمت استعادة زر (+) الصغير الافتراضي', 'Create button reset to compact +'), icon: Icons.add_rounded);
+                  },
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Container(
+                    height: 68,
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Align(
+                      alignment: switch (AppState.createFabPosition.value) {
+                        CreateFabPosition.end => AlignmentDirectional.centerEnd,
+                        CreateFabPosition.start => AlignmentDirectional.centerStart,
+                        CreateFabPosition.center => Alignment.center,
+                      },
+                      child: switch (AppState.createFabStyle.value) {
+                        CreateFabStyle.hidden => Text(
+                            tr('الزر مخفي — يمكنك الإنشاء من الشريط العلوي', 'Hidden — create from top bars'),
+                            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                          ),
+                        CreateFabStyle.smallPlus => Material(
+                            color: cs.primaryContainer,
+                            shape: _fabShapeBorder(AppState.createFabShape.value),
+                            elevation: 2,
+                            child: SizedBox(width: 40, height: 40, child: Icon(Icons.add_rounded, size: 22, color: cs.onPrimaryContainer)),
+                          ),
+                        CreateFabStyle.miniPill => Material(
+                            color: cs.primaryContainer,
+                            shape: _fabShapeBorder(AppState.createFabShape.value),
+                            elevation: 2,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                Icon(Icons.add_rounded, size: 18, color: cs.onPrimaryContainer),
+                                const SizedBox(width: 4),
+                                Text(tr('إنشاء', 'New'), style: TextStyle(fontSize: 12, color: cs.onPrimaryContainer)),
+                              ]),
+                            ),
+                          ),
+                        CreateFabStyle.regularPlus => Material(
+                            color: cs.primaryContainer,
+                            shape: _fabShapeBorder(AppState.createFabShape.value),
+                            elevation: 3,
+                            child: SizedBox(width: 52, height: 52, child: Icon(Icons.add_rounded, size: 26, color: cs.onPrimaryContainer)),
+                          ),
+                        CreateFabStyle.extendedPill => Material(
+                            color: cs.primaryContainer,
+                            shape: _fabShapeBorder(AppState.createFabShape.value),
+                            elevation: 3,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                Icon(Icons.add_rounded, size: 22, color: cs.onPrimaryContainer),
+                                const SizedBox(width: 6),
+                                Text(tr('إنشاء', 'Create'), style: TextStyle(fontSize: 14, color: cs.onPrimaryContainer)),
+                              ]),
+                            ),
+                          ),
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(tr('الحجم والنمط', 'Style & size'), style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant)),
+                  const SizedBox(height: 4),
+                  Wrap(spacing: 6, runSpacing: 6, children: [
+                    for (final item in [
+                      (CreateFabStyle.smallPlus, tr('+ صغير', 'Small +')),
+                      (CreateFabStyle.miniPill, tr('كبسولة صغيرة', 'Mini pill')),
+                      (CreateFabStyle.regularPlus, tr('+ عادي', 'Regular +')),
+                      (CreateFabStyle.extendedPill, tr('زر ممتد', 'Extended')),
+                      (CreateFabStyle.hidden, tr('إخفاء', 'Hidden')),
+                    ])
+                      ChoiceChip(
+                        label: Text(item.$2, style: const TextStyle(fontSize: 12)),
+                        selected: AppState.createFabStyle.value == item.$1,
+                        onSelected: (_) => AppState.setCreateFabStyle(item.$1),
+                      ),
+                  ]),
+                  const SizedBox(height: 8),
+                  Text(tr('الشكل', 'Shape'), style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant)),
+                  const SizedBox(height: 4),
+                  Wrap(spacing: 6, runSpacing: 6, children: [
+                    for (final item in [
+                      (CreateFabShape.circle, tr('دائري', 'Circle')),
+                      (CreateFabShape.roundedSquare, tr('مربع ناعم', 'Rounded')),
+                      (CreateFabShape.stadium, tr('بيضاوي', 'Stadium')),
+                      (CreateFabShape.diamond, tr('ماسي', 'Diamond')),
+                    ])
+                      ChoiceChip(
+                        label: Text(item.$2, style: const TextStyle(fontSize: 12)),
+                        selected: AppState.createFabShape.value == item.$1,
+                        onSelected: (_) => AppState.setCreateFabShape(item.$1),
+                      ),
+                  ]),
+                  const SizedBox(height: 8),
+                  Text(tr('المكان', 'Position'), style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant)),
+                  const SizedBox(height: 4),
+                  Wrap(spacing: 6, runSpacing: 6, children: [
+                    for (final item in [
+                      (CreateFabPosition.end, tr('الجانب المعتاد', 'End')),
+                      (CreateFabPosition.start, tr('الجانب المقابل', 'Start')),
+                      (CreateFabPosition.center, tr('الوسط', 'Center')),
+                    ])
+                      ChoiceChip(
+                        label: Text(item.$2, style: const TextStyle(fontSize: 12)),
+                        selected: AppState.createFabPosition.value == item.$1,
+                        onSelected: (_) => AppState.setCreateFabPosition(item.$1),
+                      ),
+                  ]),
+                ]),
+              ),
+              const Divider(),
+              // ── Office Suite Settings ──
+              ListTile(
+                leading: Icon(Icons.work_outline_rounded, color: cs.primary),
+                title: Text(tr('إعدادات ملفات Office (Word • Excel • PowerPoint)', 'Office Suite Settings'), style: TextStyle(color: cs.primary)),
+              ),
+              SwitchListTile(
+                title: Text(tr('فتح ملفات Office في وضع التعديل مباشرة', 'Open Office files in edit mode'), style: TextStyle(color: cs.onSurface)),
+                value: AppState.officeOpenInEdit.value,
+                onChanged: AppState.setOfficeOpenInEdit,
+              ),
+              SwitchListTile(
+                title: Text(tr('تخطيط الطباعة A4 افتراضياً في Word', 'Default A4 print layout in Word'), style: TextStyle(color: cs.onSurface)),
+                value: AppState.wordPrintLayout.value,
+                onChanged: AppState.setWordPrintLayout,
+              ),
+              SwitchListTile(
+                title: Text(tr('الحفظ التلقائي لملفات Office', 'Auto-save Office documents'), style: TextStyle(color: cs.onSurface)),
+                value: AppState.autoSaveOffice.value,
+                onChanged: AppState.setAutoSaveOffice,
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(tr('اتجاه أوراق Excel الافتراضي', 'Default Excel sheet direction'), style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant)),
+                  const SizedBox(height: 6),
+                  Wrap(spacing: 8, children: [
+                    for (final item in [
+                      (0, tr('تلقائي', 'Auto')),
+                      (1, tr('من اليمين لليسار (عربي)', 'RTL')),
+                      (2, tr('من اليسار لليمين (إنجليزي)', 'LTR')),
+                    ])
+                      ChoiceChip(
+                        label: Text(item.$2, style: const TextStyle(fontSize: 12)),
+                        selected: AppState.excelDirectionMode.value == item.$1,
+                        onSelected: (_) => AppState.setExcelDirectionMode(item.$1),
+                      ),
+                  ]),
+                ]),
+              ),
+              const Divider(),
+              // ── Smart App Folders ──
+              ListTile(
+                leading: Icon(Icons.forum_outlined, color: cs.primary),
+                title: Text(tr('مجلدات التطبيقات (واتساب • تيليجرام • وغيرها)', 'App Folders (WhatsApp • Telegram • More)'), style: TextStyle(color: cs.primary)),
+                subtitle: Text(
+                  tr('فحص تلقائي لمسار Android/media و MediaStore مع إمكانية ربط مجلدات إضافية', 'Scans Android/media & MediaStore plus custom linked folders'),
+                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.folder_special_rounded, color: Colors.green),
+                title: Text(tr('تصفّح كل مجلدات التطبيقات', 'Browse all app folders'), style: TextStyle(color: cs.onSurface)),
+                trailing: const Icon(Icons.chevron_left),
+                onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const AllAppFoldersScreen())),
+              ),
+              ListTile(
+                leading: const Icon(Icons.create_new_folder_outlined, color: Colors.blue),
+                title: Text(tr('إضافة أو إدارة مجلد تطبيق مخصّص', 'Link or manage custom app folder'), style: TextStyle(color: cs.onSurface)),
+                subtitle: AppState.extraScanDirs.value.isNotEmpty
+                    ? Text('${AppState.extraScanDirs.value.length} ${tr('مجلد مربوط', 'linked folder(s)')}', style: TextStyle(fontSize: 11.5, color: cs.primary))
+                    : null,
+                trailing: const Icon(Icons.chevron_left),
+                onTap: () => addCustomAppFolderDialog(context),
               ),
               const Divider(),
               ListTile(title: Text(t('theme'), style: TextStyle(color: cs.primary))),

@@ -85,6 +85,12 @@
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>
                 <data android:mimeType="application/vnd.ms-powerpoint"/>
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation"/>
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.template"/>
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.template"/>
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.template"/>
+                <data android:mimeType="application/vnd.oasis.opendocument.text"/>
+                <data android:mimeType="application/vnd.oasis.opendocument.spreadsheet"/>
+                <data android:mimeType="application/vnd.oasis.opendocument.presentation"/>
                 <data android:mimeType="application/rtf"/>
                 <data android:mimeType="text/rtf"/>
             </intent-filter>
@@ -166,6 +172,13 @@
                 <data android:pathPattern=".*\\.ppt"/>
                 <data android:pathPattern=".*\\.pptx"/>
                 <data android:pathPattern=".*\\..*\\.pptx"/>
+                <data android:pathPattern=".*\\.dotx"/>
+                <data android:pathPattern=".*\\.xltx"/>
+                <data android:pathPattern=".*\\.potx"/>
+                <data android:pathPattern=".*\\.odt"/>
+                <data android:pathPattern=".*\\.ods"/>
+                <data android:pathPattern=".*\\.odp"/>
+                <data android:pathPattern=".*\\.tsv"/>
                 <data android:pathPattern=".*\\.zip"/>
                 <data android:pathPattern=".*\\..*\\.zip"/>
                 <data android:pathPattern=".*\\.rar"/>
@@ -199,6 +212,12 @@
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>
                 <data android:mimeType="application/vnd.ms-powerpoint"/>
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation"/>
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.template"/>
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.template"/>
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.template"/>
+                <data android:mimeType="application/vnd.oasis.opendocument.text"/>
+                <data android:mimeType="application/vnd.oasis.opendocument.spreadsheet"/>
+                <data android:mimeType="application/vnd.oasis.opendocument.presentation"/>
                 <data android:mimeType="application/rtf"/>
                 <data android:mimeType="application/json"/>
                 <data android:mimeType="application/xml"/>

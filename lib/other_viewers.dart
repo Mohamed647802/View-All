@@ -11,8 +11,10 @@ import 'package:path/path.dart' as p;
 import 'package:xml/xml.dart';
 import 'core.dart';
 import 'doc_to_pdf.dart';
+import 'excel_suite.dart';
 import 'file_manager.dart';
 import 'file_thumbs.dart';
+import 'office_parsers.dart';
 import 'office_studio.dart';
 import 'pdf_tools.dart';
 import 'safe_save.dart';
@@ -580,8 +582,19 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
   double _fontSize = 14;
   String _query = '';
   String? _error;
+  String? _cachedDisplayText;
+  List<String>? _cachedLines;
+  int _cachedWords = 0;
+  RichSheetData? _cachedCsvSheet;
   late TextEditingController _editCtrl;
   final _searchCtrl = TextEditingController();
+
+  void _invalidateCaches() {
+    _cachedDisplayText = null;
+    _cachedLines = null;
+    _cachedWords = 0;
+    _cachedCsvSheet = null;
+  }
 
   String get _ext => p.extension(_curFile.path).replaceFirst('.', '').toLowerCase();
   bool get _isJson => _ext == 'json';
@@ -628,6 +641,7 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
         _windowOffset = safeOffset;
         _raw = text;
         _editCtrl.text = text;
+        _invalidateCaches();
         _loading = false;
       });
     } catch (e) {
@@ -640,12 +654,23 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
   }
 
   String _displayText() {
+    if (_cachedDisplayText != null) return _cachedDisplayText!;
+    String result = _raw;
     if (_isJson && _prettyJson && !_isWindowed) {
       try {
-        return const JsonEncoder.withIndent('  ').convert(jsonDecode(_raw));
+        result = const JsonEncoder.withIndent('  ').convert(jsonDecode(_raw));
       } catch (_) {}
     }
-    return _raw;
+    _cachedDisplayText = result;
+    _cachedLines = const LineSplitter().convert(result);
+    final trimmed = result.trim();
+    _cachedWords = trimmed.isEmpty ? 0 : trimmed.split(RegExp(r'\s+')).length;
+    return result;
+  }
+
+  List<String> _displayLines() {
+    _displayText();
+    return _cachedLines ?? const [];
   }
 
   Future<void> _save({bool saveAs = false}) async {
@@ -664,6 +689,7 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
         setState(() {
           if (!_isWindowed) _curFile = infoOf(saved);
           _raw = text;
+          _invalidateCaches();
           _editing = false;
         });
       }
@@ -679,6 +705,7 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
       if (!mounted) return;
       setState(() {
         _raw = text;
+        _invalidateCaches();
         _editing = false;
         if (res.usedFallback) _curFile = infoOf(res.path);
       });
@@ -726,27 +753,22 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
   }
 
   Widget _buildCsvView() {
-    final rows = parseCsvString(_raw).take(400).toList();
-    if (rows.isEmpty) return Center(child: Text(t('empty')));
-    final cols = rows.fold<int>(0, (m, r) => math.max(m, r.length));
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: SingleChildScrollView(
-        child: DataTable(
-          headingRowColor: WidgetStateProperty.all(Colors.blue.withValues(alpha: 0.14)),
-          columns: [
-            for (var c = 0; c < cols; c++)
-              DataColumn(label: Text(c < rows.first.length ? rows.first[c] : 'C${c + 1}')),
-          ],
-          rows: [
-            for (final r in rows.skip(1))
-              DataRow(cells: [
-                for (var c = 0; c < cols; c++)
-                  DataCell(Text(c < r.length ? r[c] : '', style: TextStyle(fontSize: _fontSize - 1))),
-              ]),
-          ],
-        ),
-      ),
+    _cachedCsvSheet ??= () {
+      final rows = parseCsvString(_raw);
+      return RichSheetData(
+        name: p.basenameWithoutExtension(_curFile.path),
+        rows: rows,
+        freezeTopRow: true,
+        rtl: RegExp(r'[\u0600-\u06FF]').hasMatch(_raw.length > 500 ? _raw.substring(0, 500) : _raw),
+      );
+    }();
+    final sheet = _cachedCsvSheet!;
+    if (sheet.rows.isEmpty) return Center(child: Text(t('empty')));
+    return VirtualSpreadsheetViewport(
+      sheet: sheet,
+      rtl: sheet.rtl ?? false,
+      searchQuery: _query,
+      zoom: (_fontSize / 14.0).clamp(0.75, 1.8),
     );
   }
 
@@ -755,16 +777,25 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
       final doc = html_parser.parse(_raw);
       doc.querySelectorAll('script,style').forEach((e) => e.remove());
       final txt = doc.body?.text.replaceAll(RegExp(r'\n{3,}'), '\n\n').trim() ?? _raw;
-      return SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
-        child: SelectableText(
-          txt,
-          textDirection: RegExp(r'[\u0600-\u06FF]').hasMatch(txt) ? TextDirection.rtl : TextDirection.ltr,
-          style: TextStyle(fontSize: _fontSize + 1, height: 1.65),
+      final paras = const LineSplitter().convert(txt);
+      final rtl = RegExp(r'[\u0600-\u06FF]').hasMatch(txt.length > 400 ? txt.substring(0, 400) : txt);
+      return Directionality(
+        textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
+        child: ListView.builder(
+          padding: const EdgeInsets.all(16),
+          itemCount: paras.length,
+          itemBuilder: (_, i) {
+            final line = paras[i];
+            if (line.trim().isEmpty) return const SizedBox(height: 8);
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: SelectableText(line, style: TextStyle(fontSize: _fontSize + 1, height: 1.65)),
+            );
+          },
         ),
       );
     }
-    final lines = const LineSplitter().convert(_raw);
+    final lines = _displayLines();
     return ListView.builder(
       padding: const EdgeInsets.all(16),
       itemCount: lines.length,
@@ -806,8 +837,8 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
   @override
   Widget build(BuildContext context) {
     final text = _displayText();
-    final lines = const LineSplitter().convert(text);
-    final words = text.trim().isEmpty ? 0 : text.trim().split(RegExp(r'\s+')).length;
+    final lines = _displayLines();
+    final words = _cachedWords;
     final matchCount = _query.isEmpty ? 0 : lines.where((l) => l.toLowerCase().contains(_query)).length;
     final selectTextMode = _sPenActive && _sPenMode == StylusMode.selectText;
     final endByte = math.min(_totalBytes, _windowOffset + _kWindowBytes);
@@ -956,7 +987,10 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
                   case 'wrap':
                     setState(() => _wordWrap = !_wordWrap);
                   case 'json':
-                    setState(() => _prettyJson = !_prettyJson);
+                    setState(() {
+                      _prettyJson = !_prettyJson;
+                      _invalidateCaches();
+                    });
                   case 'csv':
                     setState(() => _csvTable = !_csvTable);
                   case 'preview':
@@ -1024,23 +1058,39 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
                             Container(
                               color: Theme.of(context).colorScheme.surfaceContainerHighest,
                               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                              child: Row(children: [
-                                Expanded(
-                                  child: Text(
-                                    '${tr('ملف كبير', 'Large file')} (${fmtSize(_totalBytes)}) • ${fmtSize(_windowOffset)}–${fmtSize(endByte)}',
-                                    style: const TextStyle(fontSize: 11.5),
-                                    overflow: TextOverflow.ellipsis,
+                              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                                Row(children: [
+                                  Expanded(
+                                    child: Text(
+                                      '${tr('ملف كبير', 'Large file')} (${fmtSize(_totalBytes)}) • ${fmtSize(_windowOffset)}–${fmtSize(endByte)}',
+                                      style: const TextStyle(fontSize: 11.5),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
                                   ),
-                                ),
-                                IconButton(
-                                  visualDensity: VisualDensity.compact,
-                                  icon: const Icon(Icons.chevron_right),
-                                  onPressed: _windowOffset > 0 ? () => _load(offset: math.max(0, _windowOffset - _kWindowBytes)) : null,
-                                ),
-                                IconButton(
-                                  visualDensity: VisualDensity.compact,
-                                  icon: const Icon(Icons.chevron_left),
-                                  onPressed: endByte < _totalBytes ? () => _load(offset: _windowOffset + _kWindowBytes) : null,
+                                  Text(
+                                    '${((_windowOffset / math.max(1, _totalBytes)) * 100).round()}%',
+                                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
+                                  ),
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(Icons.chevron_right),
+                                    onPressed: _windowOffset > 0 ? () => _load(offset: math.max(0, _windowOffset - _kWindowBytes)) : null,
+                                  ),
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(Icons.chevron_left),
+                                    onPressed: endByte < _totalBytes ? () => _load(offset: _windowOffset + _kWindowBytes) : null,
+                                  ),
+                                ]),
+                                SizedBox(
+                                  height: 22,
+                                  child: Slider(
+                                    min: 0,
+                                    max: math.max(1, _totalBytes - _kWindowBytes).toDouble(),
+                                    value: _windowOffset.clamp(0, math.max(1, _totalBytes - _kWindowBytes)).toDouble(),
+                                    onChanged: (_) {},
+                                    onChangeEnd: (v) => _load(offset: v.round()),
+                                  ),
                                 ),
                               ]),
                             ),
@@ -1527,168 +1577,51 @@ class OfficeDataPublic {
   });
 }
 
-int _colIdx(String ref) {
-  final letters = ref.replaceAll(RegExp(r'[^A-Za-z]'), '').toUpperCase();
-  var idx = 0;
-  for (var i = 0; i < letters.length; i++) {
-    idx = idx * 26 + (letters.codeUnitAt(i) - 64);
-  }
-  return math.max(0, idx - 1);
-}
-
 Future<OfficeDataPublic> parseOfficeFilePublic(String path) async {
-  final ext = p.extension(path).toLowerCase();
-
-  if (ext == '.docx') {
-    final inp = InputFileStream(path);
-    try {
-      final arc = ZipDecoder().decodeStream(inp);
-      final docXml = arc.findFile('word/document.xml');
-      if (docXml == null) return OfficeDataPublic(kind: 'docx');
-      final xml = XmlDocument.parse(utf8.decode(docXml.content, allowMalformed: true));
-      final body = xml.findAllElements('body', namespace: '*').firstOrNull;
-      final blocks = <OfficeBlockPublic>[];
-      if (body != null) {
-        for (final node in body.childElements) {
-          if (node.name.local == 'p') {
-            final txt = node.findAllElements('t', namespace: '*').map((e) => e.innerText).join();
-            if (txt.trim().isEmpty) continue;
-            final pStyle = node.findAllElements('pStyle', namespace: '*').firstOrNull?.getAttribute('w:val') ?? '';
-            final isH = pStyle.toLowerCase().contains('head') || pStyle.toLowerCase().contains('title');
-            blocks.add(OfficeBlockPublic(isHeading: isH, text: txt));
-          } else if (node.name.local == 'tbl') {
-            final rows = <List<String>>[];
-            for (final tr in node.findElements('tr', namespace: '*')) {
-              final row = <String>[];
-              for (final tc in tr.findElements('tc', namespace: '*')) {
-                final ct = tc.findAllElements('t', namespace: '*').map((e) => e.innerText).join(' ');
-                row.add(ct.trim());
-              }
-              if (row.isNotEmpty) rows.add(row);
-            }
-            if (rows.isNotEmpty) blocks.add(OfficeBlockPublic(isTable: true, rows: rows));
-          }
-        }
+  final bundle = await parseRichOfficeFile({'path': path});
+  final kind = switch (bundle.kind) {
+    'word' => 'docx',
+    'excel' => 'xlsx',
+    'ppt' => 'pptx',
+    _ => 'legacy',
+  };
+  if (kind == 'docx') {
+    final blocks = <OfficeBlockPublic>[];
+    for (final b in bundle.docBlocks) {
+      if (b.kind == 'table' && b.tableRows.isNotEmpty) {
+        blocks.add(OfficeBlockPublic(isTable: true, rows: b.tableRows));
+      } else if (b.text.trim().isNotEmpty) {
+        blocks.add(OfficeBlockPublic(
+          isHeading: b.kind == 'heading1' || b.kind == 'heading2' || b.kind == 'heading3',
+          text: b.text,
+        ));
       }
-      return OfficeDataPublic(kind: 'docx', docBlocks: blocks);
-    } finally {
-      await inp.close();
     }
+    return OfficeDataPublic(kind: 'docx', docBlocks: blocks);
   }
-
-  if (ext == '.xlsx') {
-    final inp = InputFileStream(path);
-    try {
-      final arc = ZipDecoder().decodeStream(inp);
-      final shared = <String>[];
-      final ssFile = arc.findFile('xl/sharedStrings.xml');
-      if (ssFile != null) {
-        final doc = XmlDocument.parse(utf8.decode(ssFile.content, allowMalformed: true));
-        for (final si in doc.findAllElements('si', namespace: '*')) {
-          shared.add(si.findAllElements('t', namespace: '*').map((e) => e.innerText).join());
-        }
-      }
-      final names = <String>[];
-      final wbFile = arc.findFile('xl/workbook.xml');
-      if (wbFile != null) {
-        final doc = XmlDocument.parse(utf8.decode(wbFile.content, allowMalformed: true));
-        for (final sh in doc.findAllElements('sheet', namespace: '*')) {
-          names.add(sh.getAttribute('name') ?? 'Sheet');
-        }
-      }
-      final sheetFiles = arc.files
-          .where((f) => f.isFile && RegExp(r'^xl/worksheets/sheet\d+\.xml$').hasMatch(f.name))
-          .toList()
-        ..sort((a, b) => a.name.compareTo(b.name));
-      final sheets = <OfficeSheetPublic>[];
-      for (var i = 0; i < sheetFiles.length; i++) {
-        final xml = XmlDocument.parse(utf8.decode(sheetFiles[i].content, allowMalformed: true));
-        final rows = <List<String>>[];
-        for (final rowEl in xml.findAllElements('row', namespace: '*').take(300)) {
-          final cells = <int, String>{};
-          var maxC = -1;
-          for (final c in rowEl.findElements('c', namespace: '*')) {
-            final r = c.getAttribute('r') ?? '';
-            final idx = r.isNotEmpty ? _colIdx(r) : (maxC + 1);
-            final ty = c.getAttribute('t');
-            var val = '';
-            if (ty == 's') {
-              final sIdx = int.tryParse(c.findElements('v', namespace: '*').firstOrNull?.innerText ?? '');
-              if (sIdx != null && sIdx >= 0 && sIdx < shared.length) val = shared[sIdx];
-            } else if (ty == 'inlineStr') {
-              val = c.findAllElements('t', namespace: '*').map((e) => e.innerText).join();
-            } else {
-              val = c.findElements('v', namespace: '*').firstOrNull?.innerText ?? '';
-            }
-            cells[idx] = val;
-            if (idx > maxC) maxC = idx;
-          }
-          if (maxC >= 0) {
-            rows.add([for (var k = 0; k <= math.min(maxC, 40); k++) cells[k] ?? '']);
-          }
-        }
-        sheets.add(OfficeSheetPublic(i < names.length ? names[i] : 'Sheet ${i + 1}', rows));
-      }
-      return OfficeDataPublic(kind: 'xlsx', sheets: sheets);
-    } finally {
-      await inp.close();
-    }
+  if (kind == 'xlsx') {
+    final sheets = bundle.sheets
+        .map((s) => OfficeSheetPublic(s.name, s.rows.take(500).toList()))
+        .toList();
+    return OfficeDataPublic(kind: 'xlsx', sheets: sheets);
   }
-
-  if (ext == '.pptx') {
-    final inp = InputFileStream(path);
-    try {
-      final arc = ZipDecoder().decodeStream(inp);
-      final slideFiles = arc.files
-          .where((f) => f.isFile && RegExp(r'^ppt/slides/slide\d+\.xml$').hasMatch(f.name))
-          .toList()
-        ..sort((a, b) {
-          int n(String s) => int.tryParse(RegExp(r'slide(\d+)\.xml').firstMatch(s)?.group(1) ?? '0') ?? 0;
-          return n(a.name).compareTo(n(b.name));
-        });
-      final slides = <List<String>>[];
-      for (final sf in slideFiles) {
-        final xml = XmlDocument.parse(utf8.decode(sf.content, allowMalformed: true));
-        final paras = <String>[];
-        for (final pEl in xml.findAllElements('p', namespace: '*')) {
-          final t = pEl.findAllElements('t', namespace: '*').map((e) => e.innerText).join().trim();
-          if (t.isNotEmpty) paras.add(t);
-        }
-        slides.add(paras);
-      }
-      return OfficeDataPublic(kind: 'pptx', slides: slides);
-    } finally {
-      await inp.close();
-    }
+  if (kind == 'pptx') {
+    final slides = bundle.slides.map((sl) {
+      final paras = <String>[
+        if (sl.title.trim().isNotEmpty) sl.title.trim(),
+        for (final el in sl.elements)
+          if (el.text.trim().isNotEmpty) el.text.trim(),
+      ];
+      return paras;
+    }).toList();
+    return OfficeDataPublic(kind: 'pptx', slides: slides);
   }
-
-  final f = File(path);
-  final total = await f.length();
-  final toRead = math.min(total, 8 * 1024 * 1024);
-  final raf = await f.open(mode: FileMode.read);
-  Uint8List bytes;
-  try {
-    bytes = await raf.read(toRead);
-  } finally {
-    await raf.close().catchError((_) {});
-  }
-  if (ext == '.rtf') {
-    var txt = latin1.decode(bytes);
-    txt = txt.replaceAll(RegExp(r'\\[a-zA-Z]+-?\d* ?'), '').replaceAll(RegExp(r'[{}]'), '');
-    return OfficeDataPublic(kind: 'legacy', legacyText: txt.trim());
-  }
-  final runs = <String>[];
-  final sb = StringBuffer();
-  for (final b in bytes) {
-    if ((b >= 32 && b <= 126) || b == 10 || b == 13) {
-      sb.writeCharCode(b);
-    } else {
-      if (sb.length >= 6) runs.add(sb.toString().trim());
-      sb.clear();
-    }
-  }
-  if (sb.length >= 6) runs.add(sb.toString().trim());
-  return OfficeDataPublic(kind: 'legacy', legacyText: runs.join('\n').trim());
+  final legacy = bundle.docBlocks
+      .map((b) => b.text)
+      .where((t) => t.trim().isNotEmpty)
+      .join('\n')
+      .trim();
+  return OfficeDataPublic(kind: 'legacy', legacyText: legacy);
 }
 
 class OfficeViewerScreen extends StatefulWidget {
@@ -2409,16 +2342,30 @@ class _EpubViewerScreenState extends State<EpubViewerScreen> {
                           onModeChanged: (m) => setState(() => _sPenMode = m),
                           onCloseBar: () => setState(() => _sPenActive = false),
                           child: AppScrollbar(
-                            builder: (_, sc) => SingleChildScrollView(
-                              controller: sc,
-                              padding: const EdgeInsets.all(18),
-                              child: AdaptiveStylusText(
-                                ch.text,
-                                selectTextMode: selectTextMode,
+                            builder: (_, sc) {
+                              final paras = ch.text.split(RegExp(r'\n+'));
+                              return Directionality(
                                 textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
-                                style: TextStyle(fontFamily: 'Amiri', fontSize: _fontSize, height: 1.7, color: _fg),
-                              ),
-                            ),
+                                child: ListView.builder(
+                                  controller: sc,
+                                  padding: const EdgeInsets.all(18),
+                                  itemCount: paras.length,
+                                  itemBuilder: (_, i) {
+                                    final para = paras[i].trim();
+                                    if (para.isEmpty) return const SizedBox(height: 8);
+                                    return Padding(
+                                      padding: const EdgeInsets.only(bottom: 10),
+                                      child: AdaptiveStylusText(
+                                        para,
+                                        selectTextMode: selectTextMode,
+                                        textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
+                                        style: TextStyle(fontFamily: 'Amiri', fontSize: _fontSize, height: 1.7, color: _fg),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              );
+                            },
                           ),
                         ),
         ),
