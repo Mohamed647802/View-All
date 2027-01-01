@@ -756,8 +756,9 @@ class FileTile extends StatelessWidget {
       valueListenable: AppState.thumbSize,
       builder: (_, thumbSz, _) {
         final rad = (thumbSz * 0.19).clamp(8.0, 16.0);
-        return Material(
-          color: selected ? cs.primaryContainer.withValues(alpha: 0.48) : Colors.transparent,
+        return RepaintBoundary(
+          child: Material(
+            color: selected ? cs.primaryContainer.withValues(alpha: 0.48) : Colors.transparent,
           child: InkWell(
             onTap: selectionMode ? onSelectToggle : () => openFile(context, f, siblings: siblings),
             onLongPress: onLongPressSelect ??
@@ -816,7 +817,7 @@ class FileTile extends StatelessWidget {
                         ),
                         ValueListenableBuilder<List<String>>(
                           valueListenable: AppState.favs,
-                          builder: (_, l, _) => l.contains(f.path)
+                          builder: (_, _, _) => currentFavsSet().contains(f.path)
                               ? const Padding(
                                   padding: EdgeInsets.symmetric(horizontal: 4),
                                   child: Icon(Icons.star_rounded, color: Colors.amber, size: 17),
@@ -862,6 +863,7 @@ class FileTile extends StatelessWidget {
                   ),
               ]),
             ),
+          ),
           ),
         );
       },
@@ -932,6 +934,16 @@ class _SelectableFileListState extends State<SelectableFileList> {
   String? _volFilter;
   bool get _selecting => _manualSelecting || _selected.isNotEmpty;
 
+  // Memoized volume counts + sorted file list so selection toggles never re-sort thousands of items
+  List<FInfo>? _lastFilesRef;
+  int _lastFilesLen = -1;
+  int _lastVolsLen = -1;
+  String? _lastVolFilterUsed;
+  SortBy? _lastSortBy;
+  bool? _lastAsc;
+  Map<String, int> _cachedVolCounts = const {};
+  List<FInfo> _cachedSorted = const [];
+
   @override
   void dispose() {
     if (activeSelectionClearer.value == _clear) {
@@ -954,8 +966,10 @@ class _SelectableFileListState extends State<SelectableFileList> {
     if (widget.externalSelectTrigger != oldWidget.externalSelectTrigger) {
       _toggleSelectionMode();
     }
-    final valid = widget.files.map((e) => e.path).toSet();
-    _selected.removeWhere((x) => !valid.contains(x));
+    if (_selected.isNotEmpty) {
+      final valid = widget.files.map((e) => e.path).toSet();
+      _selected.removeWhere((x) => !valid.contains(x));
+    }
     if (!_selecting && activeSelectionClearer.value == _clear) {
       activeSelectionClearer.value = null;
     }
@@ -1001,17 +1015,36 @@ class _SelectableFileListState extends State<SelectableFileList> {
     return ListenableBuilder(
       listenable: Listenable.merge([AppState.filesGridView, AppState.thumbSize, storageVolumes]),
       builder: (_, _) {
-        final volCounts = <String, int>{};
-        for (final f in widget.files) {
-          final vp = volumeForPath(f.path).path;
-          volCounts[vp] = (volCounts[vp] ?? 0) + 1;
+        final curSort = AppState.sortBy.value;
+        final curAsc = AppState.asc.value;
+        final curVolsLen = storageVolumes.value.length;
+        if (!identical(widget.files, _lastFilesRef) ||
+            widget.files.length != _lastFilesLen ||
+            curVolsLen != _lastVolsLen) {
+          final vc = <String, int>{};
+          for (final f in widget.files) {
+            final vp = volumeForPath(f.path).path;
+            vc[vp] = (vc[vp] ?? 0) + 1;
+          }
+          _cachedVolCounts = vc;
+          _lastFilesRef = widget.files;
+          _lastFilesLen = widget.files.length;
+          _lastVolsLen = curVolsLen;
+          _lastSortBy = null;
         }
+        final volCounts = _cachedVolCounts;
         final activeVols = storageVolumes.value.where((v) => (volCounts[v.path] ?? 0) > 0).toList();
         final activeVolFilter = (_volFilter != null && volCounts.containsKey(_volFilter)) ? _volFilter : null;
-        final scoped = activeVolFilter == null
-            ? widget.files
-            : widget.files.where((f) => volumeForPath(f.path).path == activeVolFilter).toList();
-        final s = sorted(scoped);
+        if (_lastSortBy != curSort || _lastAsc != curAsc || _lastVolFilterUsed != activeVolFilter) {
+          final scoped = activeVolFilter == null
+              ? widget.files
+              : widget.files.where((f) => volumeForPath(f.path).path == activeVolFilter).toList();
+          _cachedSorted = sorted(scoped);
+          _lastSortBy = curSort;
+          _lastAsc = curAsc;
+          _lastVolFilterUsed = activeVolFilter;
+        }
+        final s = _cachedSorted;
         final showVolChips = widget.showVolumeFilter && (storageVolumes.value.length > 1 || volCounts.length > 1) && activeVols.isNotEmpty;
 
         final isGrid = widget.allowGrid && AppState.filesGridView.value && !widget.shrinkWrap;
@@ -1183,6 +1216,7 @@ class _SelectableFileListState extends State<SelectableFileList> {
                         );
                         return GridView.builder(
                           controller: sc,
+                          cacheExtent: 600,
                           padding: const EdgeInsets.fromLTRB(10, 10, 10, 80),
                           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                             crossAxisCount: cols,
@@ -1275,6 +1309,7 @@ class _SelectableFileListState extends State<SelectableFileList> {
                       }
                       return ListView.builder(
                         controller: sc,
+                        cacheExtent: 600,
                         padding: const EdgeInsets.only(bottom: 80),
                         physics: widget.physics,
                         itemCount: s.length,
@@ -1330,7 +1365,8 @@ class HomeTab extends StatelessWidget {
       builder: (_, _) {
         final all = index.value;
         final cats = FType.values.toList();
-        final rec = AppState.recents.value.where((x) => File(x).existsSync()).map(infoOf).toList();
+        final catCounts = all == null ? const <FType, int>{} : indexCountsByType(all);
+        final rec = resolveIndexedFiles(AppState.recents.value, limit: 16);
         final vols = storageVolumes.value;
         final extVols = vols.where((v) => !v.isPrimary).toList();
         final contentW = MediaQuery.sizeOf(context).width - (isWideScreen(context) ? 90 : 0);
@@ -1378,6 +1414,7 @@ class HomeTab extends StatelessWidget {
                         storageKey: 'home_tab',
                         builder: (_, sc) => ListView(
                       controller: sc,
+                      cacheExtent: 600,
                       children: [
                         if (extVols.isNotEmpty)
                           SizedBox(
@@ -1551,7 +1588,7 @@ class HomeTab extends StatelessWidget {
                                         ),
                                       ),
                                       Text(
-                                        '${all.where((f) => f.type == c).length}',
+                                        '${catCounts[c] ?? 0}',
                                         style: Theme.of(context).textTheme.bodySmall,
                                       ),
                                     ]),
@@ -1607,6 +1644,65 @@ class Search extends SearchDelegate<void> {
   }
 }
 
+/// Non-blocking async folder item counter cache so scrolling through directories
+/// never runs synchronous Directory.listSync() on the main UI thread.
+class _AsyncFolderCountCache {
+  final _notifiers = <String, ValueNotifier<int?>>{};
+  final _queued = <String>{};
+  final _queue = <String>[];
+  int _inFlight = 0;
+  int _rev = -1;
+
+  void syncRev(int rev) {
+    if (_rev == rev) return;
+    _rev = rev;
+    _queue.clear();
+    _queued.clear();
+    for (final vn in _notifiers.values) {
+      vn.value = null;
+    }
+  }
+
+  ValueNotifier<int?> notifierFor(String dirPath) {
+    final vn = _notifiers.putIfAbsent(dirPath, () => ValueNotifier<int?>(null));
+    if (vn.value == null && _queued.add(dirPath)) {
+      _queue.add(dirPath);
+      _drain();
+    }
+    return vn;
+  }
+
+  void _drain() {
+    while (_inFlight < 3 && _queue.isNotEmpty) {
+      final path = _queue.removeAt(0);
+      final snapRev = _rev;
+      _inFlight++;
+      Directory(path)
+          .list(followLinks: false)
+          .length
+          .then((len) {
+            if (_rev == snapRev) {
+              _notifiers[path]?.value = len;
+            }
+          })
+          .catchError((_) {})
+          .whenComplete(() {
+            _inFlight--;
+            _drain();
+          });
+    }
+  }
+
+  void dispose() {
+    _queue.clear();
+    _queued.clear();
+    for (final vn in _notifiers.values) {
+      vn.dispose();
+    }
+    _notifiers.clear();
+  }
+}
+
 class FilesTab extends StatefulWidget {
   const FilesTab({super.key});
   @override
@@ -1621,6 +1717,8 @@ class _FilesTabState extends State<FilesTab> {
   bool _manualCatFolderSelecting = false;
   bool get _selecting => _manualSelecting || _selected.isNotEmpty;
   bool get _catFolderSelecting => _manualCatFolderSelecting || _catFolderSel.isNotEmpty;
+
+  final _folderCounts = _AsyncFolderCountCache();
 
   // Cached directory listing so toggling selection never re-reads disk or jumps scroll position
   String? _cachedDirKey;
@@ -1641,7 +1739,8 @@ class _FilesTabState extends State<FilesTab> {
     } catch (_) {}
     _cachedFolders = ents.whereType<Directory>().toList()
       ..sort((a, b) => p.basename(a.path).toLowerCase().compareTo(p.basename(b.path).toLowerCase()));
-    _cachedFiles = sorted(ents.whereType<File>().map((e) => infoOf(e.path)).toList());
+    final byPath = indexMapByPath();
+    _cachedFiles = sorted(ents.whereType<File>().map((e) => byPath[e.path] ?? infoOf(e.path)).toList());
   }
 
   @override
@@ -1653,6 +1752,7 @@ class _FilesTabState extends State<FilesTab> {
 
   @override
   void dispose() {
+    _folderCounts.dispose();
     fileManagerRev.removeListener(_onManagerRev);
     if (activeSelectionClearer.value == _clearAllSelection) {
       activeSelectionClearer.value = null;
@@ -1911,35 +2011,33 @@ class _FilesTabState extends State<FilesTab> {
     ]);
   }
 
-  Widget _buildFolderTile(BuildContext context, Directory d) {
+  Widget _buildFolderTile(BuildContext context, Directory d, double thumbSz) {
     final cs = Theme.of(context).colorScheme;
     final sel = _selected.contains(d.path);
     final friendly = friendlyFolderDisplay(d.path);
     final appMatch = classifyAppSource('${d.path}/');
     final useAppBadge = appMatch != null && friendly.badge != null;
-    int? count;
-    try {
-      count = d.listSync(followLinks: false).length;
-    } catch (_) {}
-    return ValueListenableBuilder<double>(
-      valueListenable: AppState.thumbSize,
-      builder: (_, thumbSz, _) {
-        final rad = (thumbSz * 0.19).clamp(8.0, 16.0);
-        return Material(
-          color: sel ? cs.primaryContainer.withValues(alpha: 0.48) : Colors.transparent,
-          child: InkWell(
-            onTap: _selecting ? () => _toggleSelect(d.path) : () => curDir.value = d.path,
-            onLongPress: () => _toggleSelect(d.path),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-              child: Row(children: [
-                SizedBox(
-                  width: thumbSz,
-                  height: thumbSz,
-                  child: Stack(children: [
-                    useAppBadge
-                        ? AppFolderThumbnail(def: appMatch.def, count: count ?? 0, size: thumbSz)
-                        : FolderThumbnail(size: thumbSz, radius: rad),
+    final countVN = _folderCounts.notifierFor(d.path);
+    final rad = (thumbSz * 0.19).clamp(8.0, 16.0);
+    return RepaintBoundary(
+      child: Material(
+        color: sel ? cs.primaryContainer.withValues(alpha: 0.48) : Colors.transparent,
+        child: InkWell(
+          onTap: _selecting ? () => _toggleSelect(d.path) : () => curDir.value = d.path,
+          onLongPress: () => _toggleSelect(d.path),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            child: Row(children: [
+              SizedBox(
+                width: thumbSz,
+                height: thumbSz,
+                child: Stack(children: [
+                  useAppBadge
+                      ? ValueListenableBuilder<int?>(
+                          valueListenable: countVN,
+                          builder: (_, cnt, _) => AppFolderThumbnail(def: appMatch.def, count: cnt ?? 0, size: thumbSz),
+                        )
+                      : FolderThumbnail(size: thumbSz, radius: rad),
                     if (_selecting)
                       Positioned.fill(
                         child: DecoratedBox(
@@ -1973,9 +2071,12 @@ class _FilesTabState extends State<FilesTab> {
                       style: TextStyle(color: cs.onSurface, fontSize: 14.5),
                     ),
                     const SizedBox(height: 2),
-                    Text(
-                      count != null ? '$count ${tr('عنصر', 'items')}' : tr('مجلد', 'Folder'),
-                      style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5),
+                    ValueListenableBuilder<int?>(
+                      valueListenable: countVN,
+                      builder: (_, cnt, _) => Text(
+                        cnt != null ? '$cnt ${tr('عنصر', 'items')}' : tr('مجلد', 'Folder'),
+                        style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5),
+                      ),
                     ),
                   ]),
                 ),
@@ -1991,19 +2092,19 @@ class _FilesTabState extends State<FilesTab> {
               ]),
             ),
           ),
-        );
-      },
-    );
+        ),
+      );
   }
 
-  Widget _buildGridItem(BuildContext context, FileSystemEntity entity, List<FInfo> files, double thumbSz) {
+  Widget _buildGridItem(BuildContext context, FileSystemEntity entity, List<FInfo> files, double thumbSz, {FInfo? preInfo}) {
     final cs = Theme.of(context).colorScheme;
     final isDir = entity is Directory;
     final path = entity.path;
     final sel = _selected.contains(path);
-    final fInfo = isDir ? null : infoOf(path);
+    final fInfo = isDir ? null : (preInfo ?? infoOf(path));
     final gSize = (thumbSz * 1.12).clamp(52.0, 128.0);
-    return Card(
+    return RepaintBoundary(
+      child: Card(
       margin: EdgeInsets.zero,
       color: sel ? cs.primaryContainer : null,
       clipBehavior: Clip.antiAlias,
@@ -2091,6 +2192,7 @@ class _FilesTabState extends State<FilesTab> {
               ),
             ),
         ]),
+      ),
       ),
     );
   }
@@ -2681,6 +2783,7 @@ class _FilesTabState extends State<FilesTab> {
                             );
                             return GridView.builder(
                               controller: sc,
+                              cacheExtent: 600,
                               padding: const EdgeInsets.fromLTRB(10, 10, 10, 80),
                               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                                 crossAxisCount: cols,
@@ -2751,6 +2854,7 @@ class _FilesTabState extends State<FilesTab> {
                           }
                           return ListView.builder(
                             controller: sc,
+                            cacheExtent: 600,
                             padding: const EdgeInsets.only(bottom: 80),
                             itemCount: folderEntries.length,
                             itemBuilder: (_, i) {
@@ -2872,6 +2976,7 @@ class _FilesTabState extends State<FilesTab> {
         }
 
         final atVolRoot = isVolumeRoot(curDir.value);
+        _folderCounts.syncRev(fileManagerRev.value);
         _ensureDirCache(curDir.value);
         final folders = _cachedFolders;
         final files = _cachedFiles;
@@ -2987,18 +3092,16 @@ class _FilesTabState extends State<FilesTab> {
                           storageKey: 'files_dir:${curDir.value}',
                           builder: (_, sc) {
                             if (isGrid) {
-                              final allEnts = <FileSystemEntity>[
-                                ...folders,
-                                for (final f in files) File(f.path),
-                              ];
                               final cols = adaptiveCols(
                                 MediaQuery.sizeOf(context).width - (isWideScreen(context) ? 90 : 0),
                                 tileWidth: (thumbSz + 58).clamp(108, 175),
                                 min: 2,
                                 max: 7,
                               );
+                              final totalGrid = folders.length + files.length;
                               return CustomScrollView(
                                 controller: sc,
+                                cacheExtent: 600,
                                 slivers: [
                                   if (atVolRoot)
                                     SliverToBoxAdapter(child: _buildStorageAndShortcuts(context)),
@@ -3012,8 +3115,14 @@ class _FilesTabState extends State<FilesTab> {
                                         mainAxisSpacing: 8,
                                       ),
                                       delegate: SliverChildBuilderDelegate(
-                                        (_, i) => _buildGridItem(context, allEnts[i], files, thumbSz),
-                                        childCount: allEnts.length,
+                                        (_, i) {
+                                          if (i < folders.length) {
+                                            return _buildGridItem(context, folders[i], files, thumbSz);
+                                          }
+                                          final fi = files[i - folders.length];
+                                          return _buildGridItem(context, File(fi.path), files, thumbSz, preInfo: fi);
+                                        },
+                                        childCount: totalGrid,
                                       ),
                                     ),
                                   ),
@@ -3024,6 +3133,7 @@ class _FilesTabState extends State<FilesTab> {
                             final totalCount = headerOff + folders.length + files.length + 1;
                             return ListView.builder(
                               controller: sc,
+                              cacheExtent: 600,
                               itemCount: totalCount,
                               itemBuilder: (_, idx) {
                                 if (atVolRoot && idx == 0) {
@@ -3031,7 +3141,7 @@ class _FilesTabState extends State<FilesTab> {
                                 }
                                 final rel = idx - headerOff;
                                 if (rel < folders.length) {
-                                  return _buildFolderTile(context, folders[rel]);
+                                  return _buildFolderTile(context, folders[rel], thumbSz);
                                 }
                                 final fIdx = rel - folders.length;
                                 if (fIdx < files.length) {
@@ -3077,7 +3187,7 @@ class FavsTab extends StatelessWidget {
       builder: (_, _) => Scaffold(
         appBar: AppBar(title: Text(t('favs')), actions: [sortButton()]),
         body: SelectableFileList(
-          AppState.favs.value.where((x) => File(x).existsSync()).map(infoOf).toList(),
+          resolveIndexedFiles(AppState.favs.value),
           showOpenLocation: true,
           scrollStorageKey: 'favs_tab',
         ),

@@ -379,8 +379,23 @@ AppSourceMatch? classifyAppSource(String path) {
   return null;
 }
 
+List<FInfo>? _gfaCacheFiles;
+int _gfaCacheLen = -1;
+bool _gfaCachePinned = true;
+String _gfaCacheLang = '';
+List<AppFolderBucket>? _gfaCacheResult;
+
 /// Groups scanned files into ordered AppFolderBuckets (pinned apps first, then by count).
+/// Memoized by list identity + length + lang for O(1) UI rebuilds.
 List<AppFolderBucket> groupFilesByApp(List<FInfo> files, {bool includeEmptyPinned = true}) {
+  final curLang = AppState.lang.value;
+  if (_gfaCacheResult != null &&
+      identical(files, _gfaCacheFiles) &&
+      files.length == _gfaCacheLen &&
+      includeEmptyPinned == _gfaCachePinned &&
+      curLang == _gfaCacheLang) {
+    return _gfaCacheResult!;
+  }
   final map = <String, List<FInfo>>{};
   final defs = <String, AppFolderDef>{};
   for (final f in files) {
@@ -422,6 +437,11 @@ List<AppFolderBucket> groupFilesByApp(List<FInfo> files, {bool includeEmptyPinne
     if (bi >= 0) return 1;
     return b.files.length.compareTo(a.files.length);
   });
+  _gfaCacheFiles = files;
+  _gfaCacheLen = files.length;
+  _gfaCachePinned = includeEmptyPinned;
+  _gfaCacheLang = curLang;
+  _gfaCacheResult = buckets;
   return buckets;
 }
 

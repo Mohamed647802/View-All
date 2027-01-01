@@ -18,10 +18,13 @@ final _thumbCache = <String, String>{};
 final _snippetCache = <String, List<String>>{};
 final _jobQueue = Queue<Future<void> Function()>();
 int _inFlight = 0;
-const _maxConcurrent = 3;
+const _maxConcurrent = 4;
 
 void _scheduleJob(Future<void> Function() job) {
-  _jobQueue.add(job);
+  _jobQueue.addFirst(job);
+  while (_jobQueue.length > 64) {
+    _jobQueue.removeLast();
+  }
   _drainQueue();
 }
 
@@ -244,12 +247,16 @@ class FolderThumbnail extends StatelessWidget {
             child: Icon(Icons.folder_rounded, color: col, size: size * 0.68),
           );
         }
-        return SizedBox(
-          width: size,
-          height: size,
-          child: CustomPaint(
-            painter: _FolderGraphicPainter(col),
-            size: Size(size, size),
+        return RepaintBoundary(
+          child: SizedBox(
+            width: size,
+            height: size,
+            child: CustomPaint(
+              isComplex: true,
+              willChange: false,
+              painter: _FolderGraphicPainter(col),
+              size: Size(size, size),
+            ),
           ),
         );
       },
@@ -492,6 +499,7 @@ class _FileThumbnailState extends State<FileThumbnail> {
             height: widget.size,
             cacheWidth: cw,
             fit: BoxFit.cover,
+            filterQuality: FilterQuality.low,
             gaplessPlayback: true,
             errorBuilder: (_, _, _) => _styledPhotoFallback(),
           ),
@@ -924,7 +932,8 @@ class _FileThumbnailState extends State<FileThumbnail> {
 
   @override
   Widget build(BuildContext context) {
-    return switch (widget.file.type) {
+    return RepaintBoundary(
+      child: switch (widget.file.type) {
       FType.image => _buildImage(),
       FType.pdf => _buildPdf(),
       FType.video => _buildVideo(),
@@ -935,7 +944,8 @@ class _FileThumbnailState extends State<FileThumbnail> {
       FType.office => _buildOffice(),
       FType.archive => _buildArchive(),
       FType.other => _buildOther(),
-    };
+      },
+    );
   }
 }
 

@@ -10,27 +10,37 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 enum FType { pdf, image, video, audio, office, code, archive, book, apk, other }
 
-const _ext = <FType, List<String>>{
-  FType.pdf: ['pdf'],
-  FType.image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'ico', 'tga', 'heic', 'heif'],
-  FType.video: ['mp4', 'mkv', 'avi', 'mov', 'webm', '3gp', 'm4v', 'flv', 'ts'],
-  FType.audio: ['mp3', 'wav', 'aac', 'm4a', 'ogg', 'flac', 'opus', 'amr', 'wma'],
-  FType.office: ['doc', 'docx', 'dotx', 'xls', 'xlsx', 'xltx', 'ppt', 'pptx', 'potx', 'odt', 'ods', 'odp', 'rtf', 'tsv'],
-  FType.code: [
-    'txt', 'json', 'xml', 'md', 'html', 'htm', 'css', 'js', 'dart', 'csv', 'log',
-    'py', 'java', 'kt', 'c', 'cpp', 'h', 'sh', 'yaml', 'yml', 'toml', 'ini', 'sql',
-  ],
-  FType.archive: ['zip', 'rar', '7z', 'tar', 'gz', 'tgz'],
-  FType.book: ['epub'],
-  FType.apk: ['apk'],
+const _extToType = <String, FType>{
+  'pdf': FType.pdf,
+  'jpg': FType.image, 'jpeg': FType.image, 'png': FType.image, 'gif': FType.image,
+  'webp': FType.image, 'bmp': FType.image, 'tif': FType.image, 'tiff': FType.image,
+  'ico': FType.image, 'tga': FType.image, 'heic': FType.image, 'heif': FType.image,
+  'mp4': FType.video, 'mkv': FType.video, 'avi': FType.video, 'mov': FType.video,
+  'webm': FType.video, '3gp': FType.video, 'm4v': FType.video, 'flv': FType.video, 'ts': FType.video,
+  'mp3': FType.audio, 'wav': FType.audio, 'aac': FType.audio, 'm4a': FType.audio,
+  'ogg': FType.audio, 'flac': FType.audio, 'opus': FType.audio, 'amr': FType.audio, 'wma': FType.audio,
+  'doc': FType.office, 'docx': FType.office, 'dotx': FType.office,
+  'xls': FType.office, 'xlsx': FType.office, 'xltx': FType.office,
+  'ppt': FType.office, 'pptx': FType.office, 'potx': FType.office,
+  'odt': FType.office, 'ods': FType.office, 'odp': FType.office, 'rtf': FType.office, 'tsv': FType.office,
+  'txt': FType.code, 'json': FType.code, 'xml': FType.code, 'md': FType.code,
+  'html': FType.code, 'htm': FType.code, 'css': FType.code, 'js': FType.code,
+  'dart': FType.code, 'csv': FType.code, 'log': FType.code, 'py': FType.code,
+  'java': FType.code, 'kt': FType.code, 'c': FType.code, 'cpp': FType.code,
+  'h': FType.code, 'sh': FType.code, 'yaml': FType.code, 'yml': FType.code,
+  'toml': FType.code, 'ini': FType.code, 'sql': FType.code,
+  'zip': FType.archive, 'rar': FType.archive, '7z': FType.archive,
+  'tar': FType.archive, 'gz': FType.archive, 'tgz': FType.archive,
+  'epub': FType.book,
+  'apk': FType.apk,
 };
 
 FType typeOf(String path) {
-  final e = p.extension(path).replaceFirst('.', '').toLowerCase();
-  for (final en in _ext.entries) {
-    if (en.value.contains(e)) return en.key;
-  }
-  return FType.other;
+  final dot = path.lastIndexOf('.');
+  if (dot < 0 || dot == path.length - 1) return FType.other;
+  final slash = path.lastIndexOf('/');
+  if (slash > dot) return FType.other;
+  return _extToType[path.substring(dot + 1).toLowerCase()] ?? FType.other;
 }
 
 IconData iconOf(FType t) => switch (t) {
@@ -63,9 +73,65 @@ class FInfo {
   final String path;
   final int size;
   final DateTime modified;
+  late final String name = p.basename(path);
+  late final FType type = typeOf(path);
   FInfo(this.path, this.size, this.modified);
-  String get name => p.basename(path);
-  FType get type => typeOf(path);
+}
+
+List<FInfo>? _cachedIndexRef;
+Map<String, FInfo>? _cachedIndexByPath;
+Map<FType, int>? _cachedIndexCounts;
+
+Map<String, FInfo> indexMapByPath() {
+  final cur = index.value;
+  if (cur == null) return const {};
+  if (!identical(cur, _cachedIndexRef) || _cachedIndexByPath == null) {
+    _cachedIndexRef = cur;
+    _cachedIndexByPath = {for (final f in cur) f.path: f};
+    _cachedIndexCounts = null;
+  }
+  return _cachedIndexByPath!;
+}
+
+Map<FType, int> indexCountsByType(List<FInfo> files) {
+  if (identical(files, _cachedIndexRef) && _cachedIndexCounts != null) {
+    return _cachedIndexCounts!;
+  }
+  final counts = <FType, int>{for (final ft in FType.values) ft: 0};
+  for (final f in files) {
+    counts[f.type] = (counts[f.type] ?? 0) + 1;
+  }
+  if (identical(files, index.value)) {
+    _cachedIndexRef = files;
+    _cachedIndexCounts = counts;
+  }
+  return counts;
+}
+
+/// Resolves paths to FInfo using the O(1) in-memory index first (zero UI-thread statSync I/O).
+List<FInfo> resolveIndexedFiles(Iterable<String> paths, {int? limit}) {
+  final byPath = indexMapByPath();
+  final out = <FInfo>[];
+  for (final x in paths) {
+    final hit = byPath[x];
+    if (hit != null) {
+      out.add(hit);
+      if (limit != null && out.length >= limit) break;
+    }
+  }
+  return out;
+}
+
+List<String>? _lastFavsListRef;
+Set<String> _cachedFavsSet = const {};
+
+Set<String> currentFavsSet() {
+  final l = AppState.favs.value;
+  if (!identical(l, _lastFavsListRef)) {
+    _lastFavsListRef = l;
+    _cachedFavsSet = l.toSet();
+  }
+  return _cachedFavsSet;
 }
 
 const root = '/storage/emulated/0';
@@ -1296,7 +1362,25 @@ class ScrollPositionRegistry {
   static void clearAll() => _offsets.clear();
 }
 
-/// Reusable interactive scrollbar with scroll-position restoration + floating Top/Bottom jump buttons.
+class _JumpOverlayState {
+  final bool showOverlay;
+  final bool showTop;
+  final bool showBottom;
+  const _JumpOverlayState(this.showOverlay, this.showTop, this.showBottom);
+
+  @override
+  bool operator ==(Object other) =>
+      other is _JumpOverlayState &&
+      other.showOverlay == showOverlay &&
+      other.showTop == showTop &&
+      other.showBottom == showBottom;
+
+  @override
+  int get hashCode => Object.hash(showOverlay, showTop, showBottom);
+}
+
+/// Zero-rebuild interactive scrollbar with scroll-position restoration + floating Top/Bottom jump buttons.
+/// Never calls setState() during scroll so inner ListView/GridView runs at locked 60/120 FPS.
 class AppScrollbar extends StatefulWidget {
   final Widget Function(BuildContext context, ScrollController controller) builder;
   final String? storageKey;
@@ -1315,8 +1399,9 @@ class AppScrollbar extends StatefulWidget {
 
 class _AppScrollbarState extends State<AppScrollbar> {
   final _ctrl = ScrollController();
-  double _offset = 0;
-  double _maxExtent = 0;
+  final _jumpState = ValueNotifier<_JumpOverlayState>(
+    const _JumpOverlayState(false, false, false),
+  );
   bool _scrollingRecently = false;
   bool _restoring = false;
   Timer? _hideTimer;
@@ -1325,6 +1410,8 @@ class _AppScrollbarState extends State<AppScrollbar> {
   void initState() {
     super.initState();
     _ctrl.addListener(_onScroll);
+    AppState.scrollbarAlways.addListener(_syncJumpState);
+    AppState.showQuickJumpButtons.addListener(_syncJumpState);
     _scheduleRestoreForKey(widget.storageKey);
   }
 
@@ -1336,8 +1423,32 @@ class _AppScrollbarState extends State<AppScrollbar> {
     }
   }
 
+  void _syncJumpState() {
+    if (!mounted || !_ctrl.hasClients) return;
+    final jumpEnabled = widget.showJumpButtons && AppState.showQuickJumpButtons.value;
+    if (!jumpEnabled) {
+      _jumpState.value = const _JumpOverlayState(false, false, false);
+      return;
+    }
+    final pos = _ctrl.position;
+    final maxE = pos.maxScrollExtent;
+    final off = pos.pixels;
+    final canScroll = maxE > 260;
+    if (!canScroll) {
+      _jumpState.value = const _JumpOverlayState(false, false, false);
+      return;
+    }
+    final showOverlay = AppState.scrollbarAlways.value || _scrollingRecently;
+    final showTop = off > 160;
+    final showBottom = off < maxE - 160;
+    _jumpState.value = _JumpOverlayState(showOverlay, showTop, showBottom);
+  }
+
   void _scheduleRestoreForKey(String? key) {
-    if (key == null || key.isEmpty) return;
+    if (key == null || key.isEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncJumpState());
+      return;
+    }
     final saved = AppState.preserveScrollOnBack.value
         ? (ScrollPositionRegistry.read(key) ?? 0.0)
         : 0.0;
@@ -1349,39 +1460,28 @@ class _AppScrollbarState extends State<AppScrollbar> {
         if ((_ctrl.offset - target).abs() > 0.5) {
           _ctrl.jumpTo(target);
         }
-        setState(() {
-          _offset = _ctrl.offset;
-          _maxExtent = _ctrl.position.maxScrollExtent;
-        });
       }
       _restoring = false;
+      _syncJumpState();
     });
   }
 
   void _onScroll() {
     if (!_ctrl.hasClients) return;
-    final off = _ctrl.offset;
-    final maxE = _ctrl.position.maxScrollExtent;
+    final pos = _ctrl.position;
     if (!_restoring && widget.storageKey != null) {
-      ScrollPositionRegistry.save(widget.storageKey!, off);
+      ScrollPositionRegistry.save(widget.storageKey!, pos.pixels);
     }
-    _hideTimer?.cancel();
-    _hideTimer = Timer(const Duration(milliseconds: 2200), () {
-      if (mounted && _scrollingRecently) {
-        setState(() => _scrollingRecently = false);
+    if (widget.showJumpButtons && AppState.showQuickJumpButtons.value && pos.maxScrollExtent > 260) {
+      if (!_scrollingRecently) {
+        _scrollingRecently = true;
       }
-    });
-    final shouldShow = maxE > 260;
-    if ((off - _offset).abs() > 16 ||
-        (maxE - _maxExtent).abs() > 40 ||
-        (shouldShow && !_scrollingRecently)) {
-      if (mounted) {
-        setState(() {
-          _offset = off;
-          _maxExtent = maxE;
-          _scrollingRecently = shouldShow;
-        });
-      }
+      _hideTimer?.cancel();
+      _hideTimer = Timer(const Duration(milliseconds: 1800), () {
+        _scrollingRecently = false;
+        _syncJumpState();
+      });
+      _syncJumpState();
     }
   }
 
@@ -1389,7 +1489,7 @@ class _AppScrollbarState extends State<AppScrollbar> {
     if (!_ctrl.hasClients) return;
     _ctrl.animateTo(
       0.0,
-      duration: const Duration(milliseconds: 300),
+      duration: const Duration(milliseconds: 280),
       curve: Curves.easeOutCubic,
     );
   }
@@ -1398,7 +1498,7 @@ class _AppScrollbarState extends State<AppScrollbar> {
     if (!_ctrl.hasClients) return;
     _ctrl.animateTo(
       _ctrl.position.maxScrollExtent,
-      duration: const Duration(milliseconds: 320),
+      duration: const Duration(milliseconds: 300),
       curve: Curves.easeOutCubic,
     );
   }
@@ -1406,95 +1506,79 @@ class _AppScrollbarState extends State<AppScrollbar> {
   @override
   void dispose() {
     _hideTimer?.cancel();
+    AppState.scrollbarAlways.removeListener(_syncJumpState);
+    AppState.showQuickJumpButtons.removeListener(_syncJumpState);
     _ctrl.removeListener(_onScroll);
     _ctrl.dispose();
+    _jumpState.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return ListenableBuilder(
-      listenable: Listenable.merge([
-        AppState.scrollbarAlways,
-        AppState.showQuickJumpButtons,
-      ]),
-      builder: (_, _) {
-        final always = AppState.scrollbarAlways.value;
-        final jumpEnabled = widget.showJumpButtons && AppState.showQuickJumpButtons.value;
-        final canScroll = _maxExtent > 260;
-        final showOverlay = jumpEnabled && canScroll && (always || _scrollingRecently);
-        final showTop = _offset > 160;
-        final showBottom = _offset < _maxExtent - 160;
+    final content = widget.builder(context, _ctrl);
 
-        Widget jumpBtn(IconData icon, String tip, VoidCallback onTap) => Tooltip(
-              message: tip,
-              child: Material(
-                color: cs.surfaceContainerHighest.withValues(alpha: 0.92),
-                elevation: 3,
-                shape: const CircleBorder(),
-                child: InkWell(
-                  customBorder: const CircleBorder(),
-                  onTap: onTap,
-                  child: Container(
-                    width: 36,
-                    height: 36,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      border: Border.all(color: cs.primary.withValues(alpha: 0.45), width: 1.2),
-                    ),
-                    child: Icon(icon, size: 20, color: cs.primary),
-                  ),
+    Widget jumpBtn(IconData icon, String tip, VoidCallback onTap) => Tooltip(
+          message: tip,
+          child: Material(
+            color: cs.surfaceContainerHighest.withValues(alpha: 0.92),
+            elevation: 3,
+            shape: const CircleBorder(),
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: onTap,
+              child: Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(color: cs.primary.withValues(alpha: 0.45), width: 1.2),
                 ),
+                child: Icon(icon, size: 20, color: cs.primary),
               ),
-            );
-
-        return Stack(children: [
-          NotificationListener<ScrollMetricsNotification>(
-            onNotification: (n) {
-              final maxE = n.metrics.maxScrollExtent;
-              if ((maxE - _maxExtent).abs() > 40 && mounted) {
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (mounted && _ctrl.hasClients) {
-                    setState(() {
-                      _offset = _ctrl.offset;
-                      _maxExtent = _ctrl.position.maxScrollExtent;
-                    });
-                  }
-                });
-              }
-              return false;
-            },
-            child: Scrollbar(
-              controller: _ctrl,
-              interactive: true,
-              thickness: 9,
-              radius: const Radius.circular(10),
-              thumbVisibility: always,
-              trackVisibility: always,
-              child: widget.builder(context, _ctrl),
             ),
           ),
-          if (jumpEnabled && canScroll && (showTop || showBottom))
-            PositionedDirectional(
+        );
+
+    return Stack(children: [
+      ValueListenableBuilder<bool>(
+        valueListenable: AppState.scrollbarAlways,
+        child: content,
+        builder: (_, always, child) => Scrollbar(
+          controller: _ctrl,
+          interactive: true,
+          thickness: 9,
+          radius: const Radius.circular(10),
+          thumbVisibility: always,
+          trackVisibility: always,
+          child: child!,
+        ),
+      ),
+      if (widget.showJumpButtons)
+        ValueListenableBuilder<_JumpOverlayState>(
+          valueListenable: _jumpState,
+          builder: (_, st, _) {
+            if (!st.showTop && !st.showBottom) return const SizedBox.shrink();
+            return PositionedDirectional(
               end: 14,
               bottom: 94,
               child: IgnorePointer(
-                ignoring: !showOverlay,
+                ignoring: !st.showOverlay,
                 child: AnimatedOpacity(
-                  opacity: showOverlay ? 1.0 : 0.0,
-                  duration: const Duration(milliseconds: 220),
+                  opacity: st.showOverlay ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 180),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (showTop)
+                      if (st.showTop)
                         jumpBtn(
                           Icons.vertical_align_top_rounded,
                           tr('الذهاب لأعلى القائمة', 'Scroll to top'),
                           _jumpTop,
                         ),
-                      if (showTop && showBottom) const SizedBox(height: 8),
-                      if (showBottom)
+                      if (st.showTop && st.showBottom) const SizedBox(height: 8),
+                      if (st.showBottom)
                         jumpBtn(
                           Icons.vertical_align_bottom_rounded,
                           tr('الذهاب لآخر المجلد', 'Scroll to bottom'),
@@ -1504,10 +1588,9 @@ class _AppScrollbarState extends State<AppScrollbar> {
                   ),
                 ),
               ),
-            ),
-        ]);
-      },
-    );
+            );
+          },
+        ),
+    ]);
   }
 }
-
