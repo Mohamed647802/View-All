@@ -18,6 +18,7 @@ import 'pdf_convert.dart';
 import 'pdf_pro_tools.dart';
 import 'pdf_tools.dart';
 import 'safe_save.dart';
+import 'trash_manager.dart';
 import 'universal_save.dart';
 import 'viewers.dart';
 
@@ -35,7 +36,7 @@ final fileManagerRev = ValueNotifier<int>(0);
 
 void bumpFileManager() {
   fileManagerRev.value++;
-  loadIndex();
+  loadIndex(silent: true);
 }
 
 Future<Map<String, int>?> fetchStorageInfo([String? path]) async {
@@ -466,8 +467,92 @@ Future<void> duplicateEntity(BuildContext context, String srcPath) async {
   }
 }
 
-Future<bool> deleteEntities(BuildContext context, List<String> paths) async {
+Future<bool> deleteEntities(
+  BuildContext context,
+  List<String> paths, {
+  bool forcePermanent = false,
+}) async {
   if (paths.isEmpty) return false;
+  final alreadyInTrash = paths.every(TrashManager.isInTrashPath);
+  final useTrash = !forcePermanent && !alreadyInTrash && AppState.useTrashOnDelete.value;
+
+  if (useTrash) {
+    final title = paths.length == 1
+        ? tr('نقل إلى المحذوفة مؤخراً؟', 'Move to Recently Deleted?')
+        : tr('نقل ${paths.length} عنصر إلى المحذوفة مؤخراً؟', 'Move ${paths.length} items to Recently Deleted?');
+    final desc = paths.length == 1
+        ? tr('سيتم نقل "${p.basename(paths.first)}" إلى مجلد المحذوفة مؤخراً ويمكنك استعادته لاحقاً.',
+            '"${p.basename(paths.first)}" will be moved to Recently Deleted and can be restored later.')
+        : tr('سيتم نقل ${paths.length} عنصر إلى مجلد المحذوفة مؤخراً ويمكنك استعادتها لاحقاً.',
+            '${paths.length} items will be moved to Recently Deleted and can be restored later.');
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (dc) => AlertDialog(
+        icon: const Icon(Icons.delete_outline_rounded, color: Colors.orange, size: 36),
+        title: Text(title, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w800)),
+        content: Text(desc, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w700, height: 1.45)),
+        actionsAlignment: MainAxisAlignment.spaceEvenly,
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dc),
+            child: Text(t('cancel')),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dc, 'perm'),
+            child: Text(tr('حذف نهائي', 'Permanent'), style: const TextStyle(color: Colors.red)),
+          ),
+          FilledButton.icon(
+            icon: const Icon(Icons.auto_delete_rounded, size: 18),
+            onPressed: () => Navigator.pop(dc, 'trash'),
+            label: Text(tr('نقل للسلة', 'Move to trash')),
+          ),
+        ],
+      ),
+    );
+    if (choice == null || !context.mounted) return false;
+    if (choice == 'perm') {
+      return deleteEntities(context, paths, forcePermanent: true);
+    }
+
+    final moved = await busy<List<TrashItem>>(context, (st) async {
+      st(tr('جاري النقل إلى المحذوفة مؤخراً...', 'Moving to Recently Deleted...'));
+      final res = await TrashManager.instance.moveToTrash(paths, onStatus: st);
+      for (final item in res) {
+        _updateTrackedPaths(item.originalPath, null);
+      }
+      return res;
+    });
+    if (moved != null && moved.isNotEmpty) {
+      removePathsFromIndex(moved.map((e) => e.originalPath));
+      fileManagerRev.value++;
+      loadIndex(silent: true);
+      if (context.mounted) {
+        final messenger = ScaffoldMessenger.of(context);
+        final movedIds = moved.map((e) => e.id).toList();
+        messenger.hideCurrentSnackBar();
+        messenger.showSnackBar(
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            duration: const Duration(seconds: 4),
+            content: Text(
+              tr('تم نقل ${moved.length} عنصر إلى المحذوفة مؤخراً',
+                  'Moved ${moved.length} item(s) to Recently Deleted'),
+            ),
+            action: SnackBarAction(
+              label: tr('تراجع', 'Undo'),
+              onPressed: () async {
+                await TrashManager.instance.restoreItems(movedIds);
+                bumpFileManager();
+              },
+            ),
+          ),
+        );
+      }
+      return true;
+    }
+    return false;
+  }
+
   final title = paths.length == 1
       ? tr('حذف نهائي؟', 'Delete permanently?')
       : tr('حذف ${paths.length} عنصر نهائياً؟', 'Delete ${paths.length} items?');
@@ -483,7 +568,7 @@ Future<bool> deleteEntities(BuildContext context, List<String> paths) async {
     icon: Icons.delete_forever,
     force: true,
     danger: true,
-    confirmLabel: tr('حذف', 'Delete'),
+    confirmLabel: tr('حذف نهائي', 'Delete forever'),
   );
   if (!ok || !context.mounted) return false;
   final deleted = await busy<int>(context, (st) async {
@@ -500,8 +585,10 @@ Future<bool> deleteEntities(BuildContext context, List<String> paths) async {
     return count;
   });
   if (deleted != null && context.mounted) {
-    bumpFileManager();
-    notifyCmd(context, tr('تم حذف $deleted عنصر', 'Deleted $deleted item(s)'), icon: Icons.delete_outline);
+    removePathsFromIndex(paths);
+    fileManagerRev.value++;
+    loadIndex(silent: true);
+    notifyCmd(context, tr('تم حذف $deleted عنصر نهائياً', 'Permanently deleted $deleted item(s)'), icon: Icons.delete_forever);
     return true;
   }
   return false;
@@ -712,7 +799,8 @@ Future<List<(String, String)>> _loadExtraMeta(String path, bool isDir) async {
     case FType.image:
       if (f.size <= 35 * 1024 * 1024) {
         try {
-          final bytes = await File(path).readAsBytes();
+          final srcPath = await resolveHeicDisplayPath(path, maxDim: 0);
+          final bytes = await File(srcPath).readAsBytes();
           final codec = await ui.instantiateImageCodec(bytes);
           final frame = await codec.getNextFrame();
           out.add((tr('الأبعاد', 'Dimensions'), '${frame.image.width} × ${frame.image.height} px'));

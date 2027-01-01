@@ -16,6 +16,7 @@ import 'pdf_tools.dart';
 import 'safe_save.dart';
 import 'stylus_support.dart';
 import 'tool_thumbs.dart';
+import 'trash_manager.dart';
 import 'viewers.dart';
 import 'word_ppt_suite.dart';
 
@@ -24,6 +25,8 @@ final navKey = GlobalKey<NavigatorState>();
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await AppState.init();
+  await loadIndexFromCacheFirst();
+  TrashManager.instance.init();
   cleanupStaleTempFiles();
   runApp(const ViewAllApp());
 }
@@ -840,7 +843,13 @@ class FileTile extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (!selectionMode)
+                if (selectionMode)
+                  IconButton(
+                    tooltip: tr('فتح / معاينة مع إبقاء التحديد', 'Preview (keep selection)'),
+                    icon: Icon(Icons.visibility_rounded, color: cs.primary),
+                    onPressed: () => openFile(context, f, siblings: siblings),
+                  )
+                else
                   IconButton(
                     icon: Icon(Icons.more_vert, color: cs.onSurfaceVariant),
                     onPressed: () => showFileOrFolderActionsSheet(
@@ -896,6 +905,7 @@ class SelectableFileList extends StatefulWidget {
   final Widget? topBanner;
   final ValueChanged<bool>? onSelectionModeChanged;
   final int externalSelectTrigger;
+  final String? scrollStorageKey;
 
   const SelectableFileList(
     this.files, {
@@ -908,6 +918,7 @@ class SelectableFileList extends StatefulWidget {
     this.topBanner,
     this.onSelectionModeChanged,
     this.externalSelectTrigger = 0,
+    this.scrollStorageKey,
     super.key,
   });
 
@@ -1045,13 +1056,18 @@ class _SelectableFileListState extends State<SelectableFileList> {
           if (_selecting) {
             final allSel = s.isNotEmpty && _selected.length == s.length;
             return Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              height: 44,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
               decoration: BoxDecoration(
                 color: cs.primaryContainer.withValues(alpha: 0.7),
                 border: Border(bottom: BorderSide(color: cs.outlineVariant)),
               ),
               child: Row(children: [
-                IconButton(icon: const Icon(Icons.close, size: 20), onPressed: _clear),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.close, size: 20),
+                  onPressed: _clear,
+                ),
                 Expanded(
                   child: Text(
                     '${_selected.length} ${tr('محدد', 'selected')}',
@@ -1059,6 +1075,7 @@ class _SelectableFileListState extends State<SelectableFileList> {
                   ),
                 ),
                 TextButton.icon(
+                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
                   icon: Icon(allSel ? Icons.deselect : Icons.select_all, size: 18),
                   label: Text(allSel ? tr('إلغاء الكل', 'None') : tr('الكل', 'All')),
                   onPressed: () {
@@ -1078,22 +1095,25 @@ class _SelectableFileListState extends State<SelectableFileList> {
             );
           }
           if (!widget.showTopSelectHeader) return const SizedBox.shrink();
-          return Padding(
-            padding: const EdgeInsets.fromLTRB(12, 4, 8, 2),
-            child: Row(children: [
-              Expanded(
-                child: Text(
-                  '${s.length} ${tr('ملف', 'file(s)')}',
-                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+          return SizedBox(
+            height: 44,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 8, 0),
+              child: Row(children: [
+                Expanded(
+                  child: Text(
+                    '${s.length} ${tr('ملف', 'file(s)')}',
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  ),
                 ),
-              ),
-              TextButton.icon(
-                style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-                icon: const Icon(Icons.checklist_rtl_rounded, size: 18),
-                label: Text(tr('تحديد', 'Select'), style: const TextStyle(fontSize: 12.5)),
-                onPressed: _toggleSelectionMode,
-              ),
-            ]),
+                TextButton.icon(
+                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                  icon: const Icon(Icons.checklist_rtl_rounded, size: 18),
+                  label: Text(tr('تحديد', 'Select'), style: const TextStyle(fontSize: 12.5)),
+                  onPressed: _toggleSelectionMode,
+                ),
+              ]),
+            ),
           );
         }
 
@@ -1152,6 +1172,7 @@ class _SelectableFileListState extends State<SelectableFileList> {
             child: s.isEmpty
                 ? Center(child: Text(t('empty')))
                 : AppScrollbar(
+                    storageKey: widget.scrollStorageKey,
                     builder: (_, sc) {
                       if (isGrid) {
                         final cols = adaptiveCols(
@@ -1200,7 +1221,7 @@ class _SelectableFileListState extends State<SelectableFileList> {
                                       ),
                                     ]),
                                   ),
-                                  if (_selecting)
+                                  if (_selecting) ...[
                                     Positioned(
                                       top: 4,
                                       right: 4,
@@ -1209,8 +1230,24 @@ class _SelectableFileListState extends State<SelectableFileList> {
                                         color: sel ? cs.primary : Colors.grey,
                                         size: 22,
                                       ),
-                                    )
-                                  else
+                                    ),
+                                    Positioned(
+                                      top: 2,
+                                      left: 2,
+                                      child: Material(
+                                        color: Colors.black54,
+                                        shape: const CircleBorder(),
+                                        child: InkWell(
+                                          customBorder: const CircleBorder(),
+                                          onTap: () => openFile(context, f, siblings: s),
+                                          child: const Padding(
+                                            padding: EdgeInsets.all(5),
+                                            child: Icon(Icons.visibility_rounded, size: 15, color: Colors.white),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ] else
                                     Positioned(
                                       top: 0,
                                       left: 0,
@@ -1327,10 +1364,19 @@ class HomeTab extends StatelessWidget {
           ),
           body: all == null
               ? const Center(child: CircularProgressIndicator())
-              : RefreshIndicator(
-                  onRefresh: loadIndex,
-                  child: AppScrollbar(
-                    builder: (_, sc) => ListView(
+              : Column(children: [
+                  ValueListenableBuilder<bool>(
+                    valueListenable: indexRefreshing,
+                    builder: (_, refreshing, _) => refreshing
+                        ? const LinearProgressIndicator(minHeight: 2.5)
+                        : const SizedBox.shrink(),
+                  ),
+                  Expanded(
+                    child: RefreshIndicator(
+                      onRefresh: loadIndex,
+                      child: AppScrollbar(
+                        storageKey: 'home_tab',
+                        builder: (_, sc) => ListView(
                       controller: sc,
                       children: [
                         if (extVols.isNotEmpty)
@@ -1436,6 +1482,40 @@ class HomeTab extends StatelessWidget {
                             ),
                           ]),
                         ),
+                        ValueListenableBuilder<List<TrashItem>>(
+                          valueListenable: TrashManager.instance.items,
+                          builder: (_, trashItems, _) => Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                            child: Card(
+                              elevation: 1.5,
+                              clipBehavior: Clip.antiAlias,
+                              child: ListTile(
+                                dense: true,
+                                leading: Container(
+                                  width: 40,
+                                  height: 40,
+                                  decoration: BoxDecoration(
+                                    color: Colors.red.withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(11),
+                                  ),
+                                  child: const Icon(Icons.auto_delete_rounded, color: Colors.red),
+                                ),
+                                title: Text(tr('المحذوفة مؤخراً', 'Recently Deleted')),
+                                subtitle: Text(
+                                  trashItems.isEmpty
+                                      ? tr('لا توجد عناصر محذوفة حالياً', 'No deleted items')
+                                      : '${trashItems.length} ${tr('عنصر', 'items')} • ${fmtSize(TrashManager.instance.totalBytes)}',
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
+                                trailing: const Icon(Icons.chevron_left),
+                                onTap: () => Navigator.push(
+                                  context,
+                                  MaterialPageRoute(builder: (_) => const RecentlyDeletedScreen()),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                         HomeAppFoldersSection(all),
                         Padding(
                           padding: const EdgeInsets.all(12),
@@ -1498,6 +1578,8 @@ class HomeTab extends StatelessWidget {
                     ),
                   ),
                 ),
+                  ),
+                ]),
         );
       },
     );
@@ -1539,6 +1621,28 @@ class _FilesTabState extends State<FilesTab> {
   bool _manualCatFolderSelecting = false;
   bool get _selecting => _manualSelecting || _selected.isNotEmpty;
   bool get _catFolderSelecting => _manualCatFolderSelecting || _catFolderSel.isNotEmpty;
+
+  // Cached directory listing so toggling selection never re-reads disk or jumps scroll position
+  String? _cachedDirKey;
+  List<Directory> _cachedFolders = const [];
+  List<FInfo> _cachedFiles = const [];
+
+  void _ensureDirCache(String dirPath) {
+    final key = '$dirPath|${fileManagerRev.value}|${AppState.showHiddenFiles.value}|${AppState.sortBy.value.index}|${AppState.asc.value}';
+    if (_cachedDirKey == key) return;
+    _cachedDirKey = key;
+    final dir = Directory(dirPath);
+    List<FileSystemEntity> ents = [];
+    try {
+      ents = dir.listSync(followLinks: false).where((e) {
+        if (AppState.showHiddenFiles.value) return true;
+        return !p.basename(e.path).startsWith('.');
+      }).toList();
+    } catch (_) {}
+    _cachedFolders = ents.whereType<Directory>().toList()
+      ..sort((a, b) => p.basename(a.path).toLowerCase().compareTo(p.basename(b.path).toLowerCase()));
+    _cachedFiles = sorted(ents.whereType<File>().map((e) => infoOf(e.path)).toList());
+  }
 
   @override
   void initState() {
@@ -1784,6 +1888,26 @@ class _FilesTabState extends State<FilesTab> {
           ),
         ),
       FilesAppShortcutsStrip(index.value ?? const []),
+      ValueListenableBuilder<List<TrashItem>>(
+        valueListenable: TrashManager.instance.items,
+        builder: (_, trashItems, _) => Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: ActionChip(
+              avatar: const Icon(Icons.auto_delete_rounded, size: 16, color: Colors.red),
+              label: Text(
+                '${tr('المحذوفة مؤخراً', 'Recently Deleted')} (${trashItems.length})',
+                style: const TextStyle(fontSize: 12),
+              ),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const RecentlyDeletedScreen()),
+              ),
+            ),
+          ),
+        ),
+      ),
     ]);
   }
 
@@ -1920,7 +2044,7 @@ class _FilesTabState extends State<FilesTab> {
                 ),
             ]),
           ),
-          if (_selecting)
+          if (_selecting) ...[
             Positioned(
               top: 4,
               right: 4,
@@ -1929,8 +2053,25 @@ class _FilesTabState extends State<FilesTab> {
                 color: sel ? cs.primary : Colors.grey,
                 size: 22,
               ),
-            )
-          else
+            ),
+            if (!isDir && fInfo != null)
+              Positioned(
+                top: 2,
+                left: 2,
+                child: Material(
+                  color: Colors.black54,
+                  shape: const CircleBorder(),
+                  child: InkWell(
+                    customBorder: const CircleBorder(),
+                    onTap: () => openFile(context, fInfo, siblings: files),
+                    child: const Padding(
+                      padding: EdgeInsets.all(5),
+                      child: Icon(Icons.visibility_rounded, size: 15, color: Colors.white),
+                    ),
+                  ),
+                ),
+              ),
+          ] else
             Positioned(
               top: 0,
               left: 0,
@@ -2100,6 +2241,7 @@ class _FilesTabState extends State<FilesTab> {
                 : RefreshIndicator(
                     onRefresh: loadIndex,
                     child: AppScrollbar(
+                      storageKey: 'cat_stage1_${cat.name}',
                       builder: (_, sc) {
                         Widget buildVolCard(StorageVol vol, List<FInfo> files, int folderCount, int totalBytes) {
                           final total = vol.totalBytes;
@@ -2420,6 +2562,7 @@ class _FilesTabState extends State<FilesTab> {
                       showVolumeFilter: false,
                       externalSelectTrigger: _catSelectTrigger,
                       topBanner: topBanner,
+                      scrollStorageKey: 'cat_stage3_${cat.name}_${activeFolder ?? effectiveVol}',
                     ),
                   ),
           ),
@@ -2527,6 +2670,7 @@ class _FilesTabState extends State<FilesTab> {
                     child: RefreshIndicator(
                       onRefresh: loadIndex,
                       child: AppScrollbar(
+                        storageKey: 'cat_stage2_${cat.name}_$effectiveVol',
                         builder: (_, sc) {
                           if (isGrid) {
                             final cols = adaptiveCols(
@@ -2727,19 +2871,10 @@ class _FilesTabState extends State<FilesTab> {
           return _buildCategoryView(context, cat);
         }
 
-        final dir = Directory(curDir.value);
         final atVolRoot = isVolumeRoot(curDir.value);
-        List<FileSystemEntity> ents = [];
-        try {
-          ents = dir.listSync(followLinks: false).where((e) {
-            if (AppState.showHiddenFiles.value) return true;
-            return !p.basename(e.path).startsWith('.');
-          }).toList();
-        } catch (_) {}
-
-        final folders = ents.whereType<Directory>().toList()
-          ..sort((a, b) => p.basename(a.path).toLowerCase().compareTo(p.basename(b.path).toLowerCase()));
-        final files = sorted(ents.whereType<File>().map((e) => infoOf(e.path)).toList());
+        _ensureDirCache(curDir.value);
+        final folders = _cachedFolders;
+        final files = _cachedFiles;
         final allPaths = <String>[
           for (final d in folders) d.path,
           for (final f in files) f.path,
@@ -2817,11 +2952,14 @@ class _FilesTabState extends State<FilesTab> {
                               AppState.setShowHiddenFiles(!AppState.showHiddenFiles.value);
                             case 'refresh':
                               bumpFileManager();
+                            case 'trash':
+                              Navigator.push(context, MaterialPageRoute(builder: (_) => const RecentlyDeletedScreen()));
                             case 'info':
                               showEntityInfoDialog(context, curDir.value);
                           }
                         },
                         itemBuilder: (_) => [
+                          PopupMenuItem(value: 'trash', child: Text(tr('المحذوفة مؤخراً', 'Recently Deleted'))),
                           PopupMenuItem(value: 'thumb_size', child: Text(tr('حجم الصور المصغّرة', 'Thumbnail size'))),
                           PopupMenuItem(value: 'new_txt', child: Text(tr('ملف نصي جديد', 'New text file'))),
                           CheckedPopupMenuItem(
@@ -2846,6 +2984,7 @@ class _FilesTabState extends State<FilesTab> {
                           Center(child: Text(t('empty'))),
                         ])
                       : AppScrollbar(
+                          storageKey: 'files_dir:${curDir.value}',
                           builder: (_, sc) {
                             if (isGrid) {
                               final allEnts = <FileSystemEntity>[
@@ -2881,13 +3020,23 @@ class _FilesTabState extends State<FilesTab> {
                                 ],
                               );
                             }
-                            return ListView(
+                            final headerOff = atVolRoot ? 1 : 0;
+                            final totalCount = headerOff + folders.length + files.length + 1;
+                            return ListView.builder(
                               controller: sc,
-                              children: [
-                                if (atVolRoot) _buildStorageAndShortcuts(context),
-                                for (final d in folders) _buildFolderTile(context, d),
-                                for (final f in files)
-                                  FileTile(
+                              itemCount: totalCount,
+                              itemBuilder: (_, idx) {
+                                if (atVolRoot && idx == 0) {
+                                  return _buildStorageAndShortcuts(context);
+                                }
+                                final rel = idx - headerOff;
+                                if (rel < folders.length) {
+                                  return _buildFolderTile(context, folders[rel]);
+                                }
+                                final fIdx = rel - folders.length;
+                                if (fIdx < files.length) {
+                                  final f = files[fIdx];
+                                  return FileTile(
                                     f,
                                     files,
                                     selected: _selected.contains(f.path),
@@ -2895,9 +3044,10 @@ class _FilesTabState extends State<FilesTab> {
                                     onSelectToggle: () => _toggleSelect(f.path),
                                     onLongPressSelect: () => _toggleSelect(f.path),
                                     onStartSelect: () => _toggleSelect(f.path),
-                                  ),
-                                const SizedBox(height: 80),
-                              ],
+                                  );
+                                }
+                                return const SizedBox(height: 80);
+                              },
                             );
                           },
                         ),
@@ -2929,6 +3079,7 @@ class FavsTab extends StatelessWidget {
         body: SelectableFileList(
           AppState.favs.value.where((x) => File(x).existsSync()).map(infoOf).toList(),
           showOpenLocation: true,
+          scrollStorageKey: 'favs_tab',
         ),
       ),
     );
@@ -3000,6 +3151,14 @@ class SettingsTab extends StatelessWidget {
         AppState.excelDirectionMode,
         AppState.autoSaveOffice,
         AppState.extraScanDirs,
+        AppState.preserveScrollOnBack,
+        AppState.showQuickJumpButtons,
+        AppState.videoNextAfterDelete,
+        AppState.videoSeekSeconds,
+        AppState.videoControlsLtr,
+        AppState.useTrashOnDelete,
+        AppState.trashRetentionDays,
+        TrashManager.instance.items,
         AppState.filePrefsRev,
       ]),
       builder: (_, _) {
@@ -3345,6 +3504,216 @@ class SettingsTab extends StatelessWidget {
                     ),
                   ),
                 ]),
+              ),
+              SwitchListTile(
+                secondary: Icon(Icons.unfold_more_double_rounded, color: cs.primary),
+                title: Text(
+                  tr('إظهار أزرار القفز لأعلى القائمة ولآخر المجلد', 'Show scroll-to-top & bottom buttons'),
+                  style: TextStyle(color: cs.onSurface),
+                ),
+                subtitle: Text(
+                  tr('أزرار سريعة على الجانب للانتقال الفوري لأول أو آخر القائمة', 'Floating side buttons to jump to top or bottom instantly'),
+                  style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5),
+                ),
+                value: AppState.showQuickJumpButtons.value,
+                onChanged: AppState.setShowQuickJumpButtons,
+              ),
+              const Divider(),
+
+              // ── Browsing Scroll Position Memory ──
+              ListTile(
+                leading: Icon(Icons.history_rounded, color: cs.primary),
+                title: Text(tr('موضع التصفح عند الرجوع للخلف', 'Scroll position on Back'), style: TextStyle(color: cs.primary)),
+              ),
+              RadioGroup<bool>(
+                groupValue: AppState.preserveScrollOnBack.value,
+                onChanged: (v) {
+                  if (v == null) return;
+                  AppState.setPreserveScrollOnBack(v);
+                  if (!v) ScrollPositionRegistry.clearAll();
+                },
+                child: Column(children: [
+                  RadioListTile<bool>(
+                    value: true,
+                    title: Text(
+                      tr('الرجوع لنفس المكان الذي كنت عنده (افتراضي)', 'Return to exact previous position (default)'),
+                      style: TextStyle(color: cs.onSurface),
+                    ),
+                  ),
+                  RadioListTile<bool>(
+                    value: false,
+                    title: Text(
+                      tr('العودة لأعلى القائمة دائماً عند الرجوع', 'Always jump to top on back'),
+                      style: TextStyle(color: cs.onSurface),
+                    ),
+                  ),
+                ]),
+              ),
+              const Divider(),
+
+              // ── Video Player Settings ──
+              ListTile(
+                leading: Icon(Icons.video_settings_rounded, color: cs.primary),
+                title: Text(tr('إعدادات مشغّل الفيديو', 'Video Player Settings'), style: TextStyle(color: cs.primary)),
+              ),
+              RadioGroup<bool>(
+                groupValue: AppState.videoControlsLtr.value,
+                onChanged: (v) {
+                  if (v != null) AppState.setVideoControlsLtr(v);
+                },
+                child: Column(children: [
+                  RadioListTile<bool>(
+                    value: true,
+                    title: Text(
+                      tr('اتجاه أدوات الفيديو قياسي (إنجليزي LTR — افتراضي)', 'Standard English LTR video controls (default)'),
+                      style: TextStyle(color: cs.onSurface),
+                    ),
+                    subtitle: Text(
+                      tr('التقديم يمين، الرجوع يسار، وشريط التقدم من اليسار لليمين', 'Forward on right, rewind on left, progress bar left-to-right'),
+                      style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5),
+                    ),
+                  ),
+                  RadioListTile<bool>(
+                    value: false,
+                    title: Text(
+                      tr('اتباع لغة التطبيق في اتجاه أدوات الفيديو', 'Follow app language direction'),
+                      style: TextStyle(color: cs.onSurface),
+                    ),
+                  ),
+                ]),
+              ),
+              RadioGroup<bool>(
+                groupValue: AppState.videoNextAfterDelete.value,
+                onChanged: (v) {
+                  if (v != null) AppState.setVideoNextAfterDelete(v);
+                },
+                child: Column(children: [
+                  RadioListTile<bool>(
+                    value: true,
+                    title: Text(
+                      tr('عند حذف فيديو: الانتقال للفيديو التالي في نفس المجلد (افتراضي)', 'After deleting video: play next in folder (default)'),
+                      style: TextStyle(color: cs.onSurface),
+                    ),
+                  ),
+                  RadioListTile<bool>(
+                    value: false,
+                    title: Text(
+                      tr('عند حذف فيديو: إغلاق المشغّل والرجوع للمجلد', 'After deleting video: close player & go back'),
+                      style: TextStyle(color: cs.onSurface),
+                    ),
+                  ),
+                ]),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Text(
+                    '${tr('مدة التقديم والرجوع بالضغط مرتين (يمين / يسار)', 'Double-tap seek duration (right / left)')}: ${AppState.videoSeekSeconds.value} ${tr('ثانية', 'sec')}',
+                    style: TextStyle(fontSize: 13, color: cs.onSurface),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(spacing: 6, runSpacing: 6, children: [
+                    for (final sec in [5, 10, 15, 20, 30, 60])
+                      ChoiceChip(
+                        label: Text('$sec ${tr('ث', 's')}'),
+                        selected: AppState.videoSeekSeconds.value == sec,
+                        onSelected: (_) => AppState.setVideoSeekSeconds(sec),
+                      ),
+                  ]),
+                  Row(children: [
+                    IconButton(
+                      icon: const Icon(Icons.remove_circle_outline),
+                      onPressed: () => AppState.setVideoSeekSeconds(AppState.videoSeekSeconds.value - 1),
+                    ),
+                    Expanded(
+                      child: Slider(
+                        min: 1,
+                        max: 60,
+                        divisions: 59,
+                        value: AppState.videoSeekSeconds.value.clamp(1, 60).toDouble(),
+                        onChanged: (v) => AppState.setVideoSeekSeconds(v.round()),
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.add_circle_outline),
+                      onPressed: () => AppState.setVideoSeekSeconds(AppState.videoSeekSeconds.value + 1),
+                    ),
+                  ]),
+                ]),
+              ),
+              const Divider(),
+
+              // ── Deletion & Recently Deleted (Trash) ──
+              ListTile(
+                leading: const Icon(Icons.auto_delete_rounded, color: Colors.red),
+                title: Text(tr('الحذف والمحذوفة مؤخراً', 'Deletion & Recently Deleted'), style: TextStyle(color: cs.primary)),
+              ),
+              RadioGroup<bool>(
+                groupValue: AppState.useTrashOnDelete.value,
+                onChanged: (v) {
+                  if (v != null) AppState.setUseTrashOnDelete(v);
+                },
+                child: Column(children: [
+                  RadioListTile<bool>(
+                    value: true,
+                    title: Text(
+                      tr('نقل إلى مجلد "المحذوفة مؤخراً" (افتراضي)', 'Move to "Recently Deleted" folder (default)'),
+                      style: TextStyle(color: cs.onSurface),
+                    ),
+                    subtitle: Text(
+                      tr('يمكنك استعادة الملفات أو حذفها نهائياً من داخل المحذوفة مؤخراً', 'Restore files anytime or delete permanently from Recently Deleted'),
+                      style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5),
+                    ),
+                  ),
+                  RadioListTile<bool>(
+                    value: false,
+                    title: Text(
+                      tr('حذف نهائي فوري من الجهاز مباشرة', 'Delete permanently immediately'),
+                      style: TextStyle(color: cs.onSurface),
+                    ),
+                  ),
+                ]),
+              ),
+              if (AppState.useTrashOnDelete.value)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(
+                      tr('مدة الاحتفاظ بالملفات في المحذوفة مؤخراً:', 'Auto-delete retention period:'),
+                      style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(spacing: 6, runSpacing: 6, children: [
+                      for (final opt in [
+                        (7, tr('7 أيام', '7 days')),
+                        (15, tr('15 يوماً', '15 days')),
+                        (30, tr('30 يوماً', '30 days')),
+                        (60, tr('60 يوماً', '60 days')),
+                        (0, tr('يدوي (بدون حذف تلقائي)', 'Manual')),
+                      ])
+                        ChoiceChip(
+                          label: Text(opt.$2, style: const TextStyle(fontSize: 12)),
+                          selected: AppState.trashRetentionDays.value == opt.$1,
+                          onSelected: (_) => AppState.setTrashRetentionDays(opt.$1),
+                        ),
+                    ]),
+                  ]),
+                ),
+              ListTile(
+                leading: const Icon(Icons.delete_sweep_rounded, color: Colors.red),
+                title: Text(
+                  '${tr('فتح مجلد المحذوفة مؤخراً', 'Open Recently Deleted')} (${TrashManager.instance.items.value.length})',
+                  style: TextStyle(color: cs.onSurface),
+                ),
+                subtitle: Text(
+                  fmtSize(TrashManager.instance.totalBytes),
+                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                ),
+                trailing: const Icon(Icons.chevron_left),
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const RecentlyDeletedScreen()),
+                ),
               ),
               const Divider(),
               // ── Create FAB Customization ──

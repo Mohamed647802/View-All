@@ -195,6 +195,10 @@
                 <data android:pathPattern=".*\\.dart"/>
                 <data android:pathPattern=".*\\.apk"/>
                 <data android:pathPattern=".*\\..*\\.apk"/>
+                <data android:pathPattern=".*\\.heic"/>
+                <data android:pathPattern=".*\\.HEIC"/>
+                <data android:pathPattern=".*\\.heif"/>
+                <data android:pathPattern=".*\\.HEIF"/>
             </intent-filter>
 
             <!-- ACTION_SEND (Share menu from WhatsApp, Telegram, File Managers, etc.) -->

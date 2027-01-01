@@ -6,6 +6,7 @@ import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
 import 'core.dart';
+import 'file_thumbs.dart';
 import 'pdf_convert.dart';
 import 'pdf_tools.dart';
 import 'safe_save.dart';
@@ -182,7 +183,8 @@ class _ImageConvertScreenState extends State<ImageConvertScreen> {
         try {
           for (var i = 0; i < paths.length; i++) {
             st('${i + 1}/${paths.length}');
-            final raw = await File(paths[i]).readAsBytes();
+            final decSrc = await resolveHeicDisplayPath(paths[i], maxDim: 0);
+            final raw = await File(decSrc).readAsBytes();
             final res = await compute(_convertForPdfWorker, [raw, quality, scalePct]);
             if (res == null) continue;
             final w = 595.0;
@@ -211,7 +213,8 @@ class _ImageConvertScreenState extends State<ImageConvertScreen> {
         for (var i = 0; i < paths.length; i++) {
           final src = paths[i];
           st('${i + 1}/${paths.length} — ${p.basename(src)}');
-          final raw = await File(src).readAsBytes();
+          final decSrc = await resolveHeicDisplayPath(src, maxDim: 0);
+          final raw = await File(decSrc).readAsBytes();
           final encoded = await compute(
             _convertImageWorker,
             [raw, format.index, quality, scalePct, webpLossless],
@@ -338,14 +341,7 @@ class _ImageConvertScreenState extends State<ImageConvertScreen> {
                           onTap: () => showImagePreview(context, f.path),
                           child: ClipRRect(
                             borderRadius: BorderRadius.circular(8),
-                            child: Image.file(
-                              File(f.path),
-                              width: 56,
-                              height: 56,
-                              cacheWidth: 200,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, _, _) => const Icon(Icons.broken_image),
-                            ),
+                            child: FileThumbnail(f, size: 56, radius: 8),
                           ),
                         ),
                         title: Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),

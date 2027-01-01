@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
 import 'package:photo_view/photo_view.dart';
 import 'core.dart';
+import 'file_thumbs.dart';
 import 'pdf_tools.dart';
 import 'safe_save.dart';
 import 'viewers.dart';
@@ -51,12 +52,25 @@ Future<void> showImagePreview(
           ),
           body: RotatedBox(
             quarterTurns: quarterTurns,
-            child: PhotoView(
-              imageProvider: FileImage(File(path)),
-              minScale: PhotoViewComputedScale.contained,
-              maxScale: PhotoViewComputedScale.covered * 4,
-              backgroundDecoration: const BoxDecoration(color: Colors.black),
-            ),
+            child: isHeicPath(path)
+                ? FutureBuilder<String>(
+                    future: resolveHeicDisplayPath(path, maxDim: 2560),
+                    builder: (_, snap) {
+                      if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+                      return PhotoView(
+                        imageProvider: FileImage(File(snap.data!)),
+                        minScale: PhotoViewComputedScale.contained,
+                        maxScale: PhotoViewComputedScale.covered * 4,
+                        backgroundDecoration: const BoxDecoration(color: Colors.black),
+                      );
+                    },
+                  )
+                : PhotoView(
+                    imageProvider: FileImage(File(path)),
+                    minScale: PhotoViewComputedScale.contained,
+                    maxScale: PhotoViewComputedScale.covered * 4,
+                    backgroundDecoration: const BoxDecoration(color: Colors.black),
+                  ),
           ),
         ),
       ),
@@ -333,12 +347,14 @@ class _ImageGridPickerScreenState extends State<ImageGridPickerScreen> {
                             child: ClipRRect(
                               borderRadius: BorderRadius.circular(8),
                               child: Stack(fit: StackFit.expand, children: [
-                                Image.file(
-                                  File(f.path),
-                                  cacheWidth: 280,
-                                  fit: BoxFit.cover,
-                                  errorBuilder: (_, _, _) => const Icon(Icons.broken_image),
-                                ),
+                                isHeicPath(f.path)
+                                    ? FileThumbnail(f, size: 160, radius: 8)
+                                    : Image.file(
+                                        File(f.path),
+                                        cacheWidth: 280,
+                                        fit: BoxFit.cover,
+                                        errorBuilder: (_, _, _) => const Icon(Icons.broken_image),
+                                      ),
                                 if (isSel)
                                   Container(color: Colors.blue.withValues(alpha: .22)),
                                 Positioned(
@@ -417,13 +433,15 @@ class _ImageGridPickerScreenState extends State<ImageGridPickerScreen> {
                                   ),
                                   child: ClipRRect(
                                     borderRadius: BorderRadius.circular(6),
-                                    child: Image.file(
-                                      File(path),
-                                      width: 48,
-                                      height: 48,
-                                      cacheWidth: 140,
-                                      fit: BoxFit.cover,
-                                    ),
+                                    child: isHeicPath(path)
+                                        ? FileThumbnail(infoOf(path), size: 48, radius: 6)
+                                        : Image.file(
+                                            File(path),
+                                            width: 48,
+                                            height: 48,
+                                            cacheWidth: 140,
+                                            fit: BoxFit.cover,
+                                          ),
                                   ),
                                 ),
                                 Positioned(
@@ -951,7 +969,8 @@ class _ImagesToPdfScreenState extends State<ImagesToPdfScreen> {
         for (var i = 0; i < entries.length; i++) {
           st('${i + 1}/${entries.length}');
           final e = entries[i];
-          final raw = await File(e.path).readAsBytes();
+          final decSrc = await resolveHeicDisplayPath(e.path, maxDim: 0);
+          final raw = await File(decSrc).readAsBytes();
           final res = await compute(_buildJpgForPdf, [raw, e.rot, fit.index, quality]);
           if (res == null) continue;
           parts.add(await jpegPage(
@@ -1052,12 +1071,14 @@ class _ImagesToPdfScreenState extends State<ImagesToPdfScreen> {
                               child: Stack(fit: StackFit.expand, children: [
                                 RotatedBox(
                                   quarterTurns: e.rot,
-                                  child: Image.file(
-                                    File(e.path),
-                                    cacheWidth: 240,
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (_, _, _) => const Icon(Icons.broken_image),
-                                  ),
+                                  child: isHeicPath(e.path)
+                                      ? FileThumbnail(fi, size: 64, radius: 8)
+                                      : Image.file(
+                                          File(e.path),
+                                          cacheWidth: 240,
+                                          fit: BoxFit.cover,
+                                          errorBuilder: (_, _, _) => const Icon(Icons.broken_image),
+                                        ),
                                 ),
                                 Positioned(
                                   bottom: 2,

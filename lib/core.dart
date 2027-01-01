@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' show PointerDeviceKind;
+import 'package:path_provider/path_provider.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,7 +12,7 @@ enum FType { pdf, image, video, audio, office, code, archive, book, apk, other }
 
 const _ext = <FType, List<String>>{
   FType.pdf: ['pdf'],
-  FType.image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'ico', 'tga'],
+  FType.image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'ico', 'tga', 'heic', 'heif'],
   FType.video: ['mp4', 'mkv', 'avi', 'mov', 'webm', '3gp', 'm4v', 'flv', 'ts'],
   FType.audio: ['mp3', 'wav', 'aac', 'm4a', 'ogg', 'flac', 'opus', 'amr', 'wma'],
   FType.office: ['doc', 'docx', 'dotx', 'xls', 'xlsx', 'xltx', 'ppt', 'pptx', 'potx', 'odt', 'ods', 'odp', 'rtf', 'tsv'],
@@ -176,35 +178,184 @@ IconData volumeIcon(StorageVol v) => switch (v.kind) {
 
 /// Shared file index across all screens (internal + SD + USB).
 final index = ValueNotifier<List<FInfo>?>(null);
+final indexRefreshing = ValueNotifier<bool>(false);
+Future<void>? _activeIndexLoad;
+bool _pendingIndexRescan = false;
+
+bool isHeicPath(String path) {
+  final e = p.extension(path).toLowerCase();
+  return e == '.heic' || e == '.heif';
+}
+
+final _heicDisplayCache = <String, String>{};
+
+/// Resolves a HEIC/HEIF image to a cached decoded JPEG via native Android ImageDecoder.
+/// Returns [path] unchanged for standard formats.
+Future<String> resolveHeicDisplayPath(String path, {int maxDim = 2560}) async {
+  if (!isHeicPath(path)) return path;
+  final key = '$path::$maxDim';
+  final cached = _heicDisplayCache[key];
+  if (cached != null && File(cached).existsSync()) return cached;
+  try {
+    final decoded = await _filesChCore.invokeMethod<String>('decodeHeicToJpg', {
+      'path': path,
+      'maxDim': maxDim,
+    });
+    if (decoded != null && decoded.isNotEmpty && File(decoded).existsSync()) {
+      _heicDisplayCache[key] = decoded;
+      return decoded;
+    }
+  } catch (_) {}
+  return path;
+}
+
+Future<File> _indexCacheFile() async {
+  final sup = await getApplicationSupportDirectory();
+  return File(p.join(sup.path, 'va_index_cache_v1.tsv'));
+}
+
+List<FInfo> _parseIndexCacheIsolate(String raw) {
+  final out = <FInfo>[];
+  if (raw.isEmpty) return out;
+  final lines = raw.split('\n');
+  for (final line in lines) {
+    if (line.isEmpty) continue;
+    final i1 = line.indexOf('\t');
+    if (i1 <= 0) continue;
+    final i2 = line.indexOf('\t', i1 + 1);
+    if (i2 <= i1) continue;
+    final fp = line.substring(0, i1);
+    final sz = int.tryParse(line.substring(i1 + 1, i2)) ?? 0;
+    final ms = int.tryParse(line.substring(i2 + 1)) ?? 0;
+    out.add(FInfo(fp, sz, DateTime.fromMillisecondsSinceEpoch(ms)));
+  }
+  return out;
+}
+
+Future<void> _saveIndexCache(List<FInfo> files) async {
+  try {
+    final f = await _indexCacheFile();
+    await f.parent.create(recursive: true);
+    final sb = StringBuffer();
+    for (final it in files) {
+      if (it.path.contains('\n') || it.path.contains('\t')) continue;
+      sb
+        ..write(it.path)
+        ..write('\t')
+        ..write(it.size)
+        ..write('\t')
+        ..write(it.modified.millisecondsSinceEpoch)
+        ..write('\n');
+    }
+    final tmp = File('${f.path}.tmp');
+    await tmp.writeAsString(sb.toString(), flush: true);
+    await tmp.rename(f.path);
+  } catch (_) {}
+}
+
+/// Immediately hydrates `index` from the last verified disk cache (< 50 ms)
+/// so the UI renders instantly on launch before the accurate background scan finishes.
+Future<bool> loadIndexFromCacheFirst() async {
+  if (index.value != null) return true;
+  try {
+    final f = await _indexCacheFile();
+    if (!await f.exists()) return false;
+    final raw = await f.readAsString();
+    if (raw.isEmpty) return false;
+    final parsed = await compute(_parseIndexCacheIsolate, raw);
+    if (parsed.isNotEmpty && index.value == null) {
+      index.value = parsed;
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+/// Instantly removes deleted/moved paths from the in-memory index (0 ms UI latency).
+void removePathsFromIndex(Iterable<String> removedPaths) {
+  final cur = index.value;
+  if (cur == null || cur.isEmpty) return;
+  final exact = <String>{};
+  final prefixes = <String>[];
+  for (final rp in removedPaths) {
+    final norm = rp.replaceAll(RegExp(r'/+$'), '');
+    if (norm.isEmpty) continue;
+    exact.add(norm);
+    prefixes.add('$norm/');
+  }
+  final next = cur.where((f) {
+    if (exact.contains(f.path)) return false;
+    for (final pref in prefixes) {
+      if (f.path.startsWith(pref)) return false;
+    }
+    return true;
+  }).toList();
+  if (next.length != cur.length) {
+    index.value = next;
+    _saveIndexCache(next);
+  }
+}
 
 Future<void> loadIndex({bool silent = false}) async {
-  if (!silent && index.value == null) index.value = null;
-  final vols = await refreshVolumes();
-  final roots = <String>[
-    ...vols.map((v) => v.path),
-    ...AppState.extraScanDirs.value.where((d) => d.trim().isNotEmpty),
-  ];
-  if (roots.isEmpty) roots.add(root);
-  final scanned = await compute(scanAllVolumes, roots);
-  final seen = <String>{for (final f in scanned) f.path};
+  if (_activeIndexLoad != null) {
+    _pendingIndexRescan = true;
+    return _activeIndexLoad!;
+  }
+  final job = _runLoadIndex(silent: silent);
+  _activeIndexLoad = job;
   try {
-    final raw = await _filesChCore.invokeMethod<List<dynamic>>('listMediaStoreFiles');
+    await job;
+  } finally {
+    _activeIndexLoad = null;
+    if (_pendingIndexRescan) {
+      _pendingIndexRescan = false;
+      unawaited(loadIndex(silent: true));
+    }
+  }
+}
+
+Future<void> _runLoadIndex({required bool silent}) async {
+  if (index.value == null) {
+    await loadIndexFromCacheFirst();
+  }
+  if (!silent && index.value == null) index.value = null;
+  indexRefreshing.value = true;
+  try {
+    final vols = await refreshVolumes();
+    final roots = <String>[
+      ...vols.map((v) => v.path),
+      ...AppState.extraScanDirs.value.where((d) => d.trim().isNotEmpty),
+    ];
+    if (roots.isEmpty) roots.add(root);
+
+    final scanFuture = compute(scanAllVolumes, roots);
+    final mediaStoreFuture = _filesChCore
+        .invokeMethod<List<dynamic>>('listMediaStoreFiles')
+        .catchError((_) => null);
+
+    final scanned = await scanFuture;
+    final raw = await mediaStoreFuture;
+    final seen = <String>{for (final f in scanned) f.path};
+    final merged = <FInfo>[...scanned];
+
     if (raw != null && raw.isNotEmpty) {
-      final merged = <FInfo>[...scanned];
       for (final item in raw) {
         if (item is Map) {
           final fp = (item['path'] as String?) ?? '';
           if (fp.isEmpty || !seen.add(fp)) continue;
+          final low = fp.toLowerCase();
+          if (low.contains('/.recentlydeleted/') || low.contains('/.viewalltrash/')) continue;
           final sz = (item['size'] as num?)?.toInt() ?? 0;
           final ms = (item['modifiedMs'] as num?)?.toInt() ?? 0;
           merged.add(FInfo(fp, sz, DateTime.fromMillisecondsSinceEpoch(ms)));
         }
       }
-      index.value = merged;
-      return;
     }
-  } catch (_) {}
-  index.value = scanned;
+    index.value = merged;
+    unawaited(_saveIndexCache(merged));
+  } finally {
+    indexRefreshing.value = false;
+  }
 }
 
 FInfo infoOf(String path) {
@@ -230,6 +381,8 @@ const _skipNoisyDirs = <String>{
   '.cache',
   'code_cache',
   '.thumbnails',
+  '.recentlydeleted',
+  '.viewalltrash',
 };
 
 List<FInfo> scanAllVolumes(List<String> roots) {
@@ -416,6 +569,13 @@ class AppState {
   static final excelDirectionMode = ValueNotifier<int>(0); // 0=auto, 1=rtl, 2=ltr
   static final autoSaveOffice = ValueNotifier<bool>(true);
   static final extraScanDirs = ValueNotifier<List<String>>([]);
+  static final preserveScrollOnBack = ValueNotifier<bool>(true);
+  static final showQuickJumpButtons = ValueNotifier<bool>(true);
+  static final videoNextAfterDelete = ValueNotifier<bool>(true);
+  static final videoSeekSeconds = ValueNotifier<int>(10);
+  static final videoControlsLtr = ValueNotifier<bool>(true);
+  static final useTrashOnDelete = ValueNotifier<bool>(true);
+  static final trashRetentionDays = ValueNotifier<int>(30);
   static const defaultEditToolsOrder = <String>[
     'pan', 'select', 'text', 'pen', 'highlight', 'underline', 'strikeout', 'redact',
     'note', 'add_img', 'add_page', 'whiteout', 'eraser', 'shape', 'sign', 'stamp',
@@ -512,6 +672,13 @@ class AppState {
     excelDirectionMode.value = (prefs.getInt('excelDirectionMode') ?? 0).clamp(0, 2);
     autoSaveOffice.value = prefs.getBool('autoSaveOffice') ?? true;
     extraScanDirs.value = prefs.getStringList('extraScanDirs') ?? [];
+    preserveScrollOnBack.value = prefs.getBool('preserveScrollOnBack') ?? true;
+    showQuickJumpButtons.value = prefs.getBool('showQuickJumpButtons') ?? true;
+    videoNextAfterDelete.value = prefs.getBool('videoNextAfterDelete') ?? true;
+    videoSeekSeconds.value = (prefs.getInt('videoSeekSeconds') ?? 10).clamp(1, 120);
+    videoControlsLtr.value = prefs.getBool('videoControlsLtr') ?? true;
+    useTrashOnDelete.value = prefs.getBool('useTrashOnDelete') ?? true;
+    trashRetentionDays.value = (prefs.getInt('trashRetentionDays') ?? 30).clamp(0, 365);
     editToolsOrder.value = _normalizeOrder(prefs.getStringList('editToolsOrder'), defaultEditToolsOrder);
     pdfMenuOrder.value = _normalizeOrder(prefs.getStringList('pdfMenuOrder'), defaultPdfMenuOrder);
     pdfHubOrder.value = _normalizeOrder(prefs.getStringList('pdfHubOrder'), defaultPdfHubOrder);
@@ -709,6 +876,43 @@ class AppState {
     final next = [...extraScanDirs.value]..remove(norm);
     extraScanDirs.value = next;
     prefs.setStringList('extraScanDirs', next);
+  }
+
+  static void setPreserveScrollOnBack(bool v) {
+    preserveScrollOnBack.value = v;
+    prefs.setBool('preserveScrollOnBack', v);
+  }
+
+  static void setShowQuickJumpButtons(bool v) {
+    showQuickJumpButtons.value = v;
+    prefs.setBool('showQuickJumpButtons', v);
+  }
+
+  static void setVideoNextAfterDelete(bool v) {
+    videoNextAfterDelete.value = v;
+    prefs.setBool('videoNextAfterDelete', v);
+  }
+
+  static void setVideoSeekSeconds(int sec) {
+    final c = sec.clamp(1, 120);
+    videoSeekSeconds.value = c;
+    prefs.setInt('videoSeekSeconds', c);
+  }
+
+  static void setVideoControlsLtr(bool v) {
+    videoControlsLtr.value = v;
+    prefs.setBool('videoControlsLtr', v);
+  }
+
+  static void setUseTrashOnDelete(bool v) {
+    useTrashOnDelete.value = v;
+    prefs.setBool('useTrashOnDelete', v);
+  }
+
+  static void setTrashRetentionDays(int days) {
+    final c = days.clamp(0, 365);
+    trashRetentionDays.value = c;
+    prefs.setInt('trashRetentionDays', c);
   }
 
   static void setVectorPdfSave(bool v) {
@@ -1037,6 +1241,7 @@ String typeLabelOf(String path) {
     'gif' => tr('صورة متحركة GIF', 'GIF Image'),
     'bmp' => tr('صورة BMP', 'BMP Image'),
     'tif' || 'tiff' => tr('صورة TIFF', 'TIFF Image'),
+    'heic' || 'heif' => tr('صورة HEIC / HEIF', 'HEIC / HEIF Image'),
     'ico' => tr('أيقونة ICO', 'ICO Icon'),
     'tga' => tr('صورة TGA', 'TGA Image'),
     'mp4' || 'mkv' || 'avi' || 'mov' || 'webm' || '3gp' =>
@@ -1072,11 +1277,37 @@ String fmtDateShort(DateTime d) {
   return '${d.day} $mon $h12:$mm $ampm';
 }
 
-/// Reusable scrollbar with its own ScrollController (safe inside IndexedStack)
-/// honoring AppState.scrollbarAlways (auto-hide on scroll vs always visible).
+/// Persists per-screen / per-folder scroll offsets so navigating back restores exact position.
+class ScrollPositionRegistry {
+  static final _offsets = <String, double>{};
+
+  static void save(String key, double offset) {
+    if (key.isEmpty) return;
+    _offsets[key] = offset;
+    if (_offsets.length > 200) {
+      _offsets.remove(_offsets.keys.first);
+    }
+  }
+
+  static double? read(String key) => _offsets[key];
+
+  static void clear(String key) => _offsets.remove(key);
+
+  static void clearAll() => _offsets.clear();
+}
+
+/// Reusable interactive scrollbar with scroll-position restoration + floating Top/Bottom jump buttons.
 class AppScrollbar extends StatefulWidget {
   final Widget Function(BuildContext context, ScrollController controller) builder;
-  const AppScrollbar({required this.builder, super.key});
+  final String? storageKey;
+  final bool showJumpButtons;
+
+  const AppScrollbar({
+    required this.builder,
+    this.storageKey,
+    this.showJumpButtons = true,
+    super.key,
+  });
 
   @override
   State<AppScrollbar> createState() => _AppScrollbarState();
@@ -1084,26 +1315,198 @@ class AppScrollbar extends StatefulWidget {
 
 class _AppScrollbarState extends State<AppScrollbar> {
   final _ctrl = ScrollController();
+  double _offset = 0;
+  double _maxExtent = 0;
+  bool _scrollingRecently = false;
+  bool _restoring = false;
+  Timer? _hideTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl.addListener(_onScroll);
+    _scheduleRestoreForKey(widget.storageKey);
+  }
+
+  @override
+  void didUpdateWidget(covariant AppScrollbar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.storageKey != oldWidget.storageKey) {
+      _scheduleRestoreForKey(widget.storageKey);
+    }
+  }
+
+  void _scheduleRestoreForKey(String? key) {
+    if (key == null || key.isEmpty) return;
+    final saved = AppState.preserveScrollOnBack.value
+        ? (ScrollPositionRegistry.read(key) ?? 0.0)
+        : 0.0;
+    _restoring = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_ctrl.hasClients) {
+        final target = saved.clamp(0.0, _ctrl.position.maxScrollExtent);
+        if ((_ctrl.offset - target).abs() > 0.5) {
+          _ctrl.jumpTo(target);
+        }
+        setState(() {
+          _offset = _ctrl.offset;
+          _maxExtent = _ctrl.position.maxScrollExtent;
+        });
+      }
+      _restoring = false;
+    });
+  }
+
+  void _onScroll() {
+    if (!_ctrl.hasClients) return;
+    final off = _ctrl.offset;
+    final maxE = _ctrl.position.maxScrollExtent;
+    if (!_restoring && widget.storageKey != null) {
+      ScrollPositionRegistry.save(widget.storageKey!, off);
+    }
+    _hideTimer?.cancel();
+    _hideTimer = Timer(const Duration(milliseconds: 2200), () {
+      if (mounted && _scrollingRecently) {
+        setState(() => _scrollingRecently = false);
+      }
+    });
+    final shouldShow = maxE > 260;
+    if ((off - _offset).abs() > 16 ||
+        (maxE - _maxExtent).abs() > 40 ||
+        (shouldShow && !_scrollingRecently)) {
+      if (mounted) {
+        setState(() {
+          _offset = off;
+          _maxExtent = maxE;
+          _scrollingRecently = shouldShow;
+        });
+      }
+    }
+  }
+
+  void _jumpTop() {
+    if (!_ctrl.hasClients) return;
+    _ctrl.animateTo(
+      0.0,
+      duration: const Duration(milliseconds: 300),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  void _jumpBottom() {
+    if (!_ctrl.hasClients) return;
+    _ctrl.animateTo(
+      _ctrl.position.maxScrollExtent,
+      duration: const Duration(milliseconds: 320),
+      curve: Curves.easeOutCubic,
+    );
+  }
 
   @override
   void dispose() {
+    _hideTimer?.cancel();
+    _ctrl.removeListener(_onScroll);
     _ctrl.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<bool>(
-      valueListenable: AppState.scrollbarAlways,
-      builder: (_, always, _) => Scrollbar(
-        controller: _ctrl,
-        interactive: true,
-        thickness: 6,
-        radius: const Radius.circular(8),
-        thumbVisibility: always,
-        trackVisibility: always,
-        child: widget.builder(context, _ctrl),
-      ),
+    final cs = Theme.of(context).colorScheme;
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        AppState.scrollbarAlways,
+        AppState.showQuickJumpButtons,
+      ]),
+      builder: (_, _) {
+        final always = AppState.scrollbarAlways.value;
+        final jumpEnabled = widget.showJumpButtons && AppState.showQuickJumpButtons.value;
+        final canScroll = _maxExtent > 260;
+        final showOverlay = jumpEnabled && canScroll && (always || _scrollingRecently);
+        final showTop = _offset > 160;
+        final showBottom = _offset < _maxExtent - 160;
+
+        Widget jumpBtn(IconData icon, String tip, VoidCallback onTap) => Tooltip(
+              message: tip,
+              child: Material(
+                color: cs.surfaceContainerHighest.withValues(alpha: 0.92),
+                elevation: 3,
+                shape: const CircleBorder(),
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: onTap,
+                  child: Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(color: cs.primary.withValues(alpha: 0.45), width: 1.2),
+                    ),
+                    child: Icon(icon, size: 20, color: cs.primary),
+                  ),
+                ),
+              ),
+            );
+
+        return Stack(children: [
+          NotificationListener<ScrollMetricsNotification>(
+            onNotification: (n) {
+              final maxE = n.metrics.maxScrollExtent;
+              if ((maxE - _maxExtent).abs() > 40 && mounted) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted && _ctrl.hasClients) {
+                    setState(() {
+                      _offset = _ctrl.offset;
+                      _maxExtent = _ctrl.position.maxScrollExtent;
+                    });
+                  }
+                });
+              }
+              return false;
+            },
+            child: Scrollbar(
+              controller: _ctrl,
+              interactive: true,
+              thickness: 9,
+              radius: const Radius.circular(10),
+              thumbVisibility: always,
+              trackVisibility: always,
+              child: widget.builder(context, _ctrl),
+            ),
+          ),
+          if (jumpEnabled && canScroll && (showTop || showBottom))
+            PositionedDirectional(
+              end: 14,
+              bottom: 94,
+              child: IgnorePointer(
+                ignoring: !showOverlay,
+                child: AnimatedOpacity(
+                  opacity: showOverlay ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 220),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (showTop)
+                        jumpBtn(
+                          Icons.vertical_align_top_rounded,
+                          tr('الذهاب لأعلى القائمة', 'Scroll to top'),
+                          _jumpTop,
+                        ),
+                      if (showTop && showBottom) const SizedBox(height: 8),
+                      if (showBottom)
+                        jumpBtn(
+                          Icons.vertical_align_bottom_rounded,
+                          tr('الذهاب لآخر المجلد', 'Scroll to bottom'),
+                          _jumpBottom,
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ]);
+      },
     );
   }
 }

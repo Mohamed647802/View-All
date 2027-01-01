@@ -388,7 +388,7 @@ class _FileThumbnailState extends State<FileThumbnail> {
         FType.audio => 'audio',
         FType.apk => 'apk',
         FType.book => 'epub',
-        _ => 'exotic_img',
+        _ => (_ext == 'heic' || _ext == 'heif') ? 'heic' : 'exotic_img',
       };
       final keySnap = _key;
       final pathSnap = widget.file.path;

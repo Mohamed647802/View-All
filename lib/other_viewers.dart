@@ -38,7 +38,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   static const _ch = MethodChannel('com.viewall/media');
   static const _filesCh = MethodChannel('com.viewall/files');
   Timer? _poller;
-  late final List<FInfo> _playlist;
+  Timer? _seekFeedbackTimer;
+  late List<FInfo> _playlist;
   late int _curIdx;
   int _textureId = -1;
   int _posMs = 0;
@@ -56,6 +57,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   String _artist = '';
   String _album = '';
   int _bitrate = 0;
+  Offset? _lastDoubleTapLocal;
+  int _seekFeedbackSec = 0; // >0 forward (right), <0 backward (left)
 
   static const _speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
@@ -66,8 +69,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     super.initState();
     final sibs = widget.siblings;
     if (sibs != null && sibs.isNotEmpty) {
-      _playlist = sibs;
-      final idx = sibs.indexWhere((x) => p.equals(x.path, widget.file.path));
+      _playlist = List<FInfo>.from(sibs);
+      final idx = _playlist.indexWhere((x) => p.equals(x.path, widget.file.path));
       _curIdx = idx >= 0 ? idx : 0;
     } else {
       _playlist = [widget.file];
@@ -75,6 +78,56 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
     _ch.setMethodCallHandler(_onNativeCall);
     _open();
+  }
+
+  void _triggerQuickSeek(bool forward) {
+    final step = AppState.videoSeekSeconds.value;
+    final deltaSec = forward ? step : -step;
+    _seekTo(_posMs + deltaSec * 1000);
+    _seekFeedbackTimer?.cancel();
+    setState(() {
+      if ((forward && _seekFeedbackSec > 0) || (!forward && _seekFeedbackSec < 0)) {
+        _seekFeedbackSec += deltaSec;
+      } else {
+        _seekFeedbackSec = deltaSec;
+      }
+    });
+    _seekFeedbackTimer = Timer(const Duration(milliseconds: 850), () {
+      if (mounted) setState(() => _seekFeedbackSec = 0);
+    });
+  }
+
+  Future<void> _afterCurrentDeleted() async {
+    if (!mounted) return;
+    if (_playlist.length <= 1 || !AppState.videoNextAfterDelete.value) {
+      Navigator.of(context).pop();
+      return;
+    }
+    _playlist.removeAt(_curIdx);
+    if (_curIdx >= _playlist.length) {
+      _curIdx = _playlist.length - 1;
+    }
+    setState(() {});
+    await _open();
+  }
+
+  Future<void> _deleteCurrentMedia() async {
+    final f = _curFile;
+    if (isExternalTempPath(f.path)) return;
+    final wasPlaying = _playing;
+    if (wasPlaying) {
+      await _ch.invokeMethod('pause').catchError((_) {});
+      if (mounted) setState(() => _playing = false);
+    }
+    if (!mounted) return;
+    final ok = await deleteEntities(context, [f.path]);
+    if (!mounted) return;
+    if (ok) {
+      await _afterCurrentDeleted();
+    } else if (wasPlaying) {
+      await _ch.invokeMethod('play').catchError((_) {});
+      if (mounted) setState(() => _playing = true);
+    }
   }
 
   Future<dynamic> _onNativeCall(MethodCall call) async {
@@ -310,6 +363,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   @override
   void dispose() {
     _poller?.cancel();
+    _seekFeedbackTimer?.cancel();
     _ch.setMethodCallHandler(null);
     _ch.invokeMethod('dispose').catchError((_) {});
     if (_landscape) {
@@ -318,71 +372,96 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     super.dispose();
   }
 
+  Widget _seekStepIcon(int sec, {required bool forward}) {
+    if (sec == 5) return Icon(forward ? Icons.forward_5 : Icons.replay_5);
+    if (sec == 10) return Icon(forward ? Icons.forward_10 : Icons.replay_10);
+    if (sec == 30) return Icon(forward ? Icons.forward_30 : Icons.replay_30);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(forward ? Icons.fast_forward_rounded : Icons.fast_rewind_rounded, size: 20),
+        Text('${forward ? '+' : '-'}${sec}s', style: const TextStyle(color: Colors.white, fontSize: 9.5, height: 1.0)),
+      ],
+    );
+  }
+
   Widget _controls() {
     final maxDur = math.max(1, _durMs).toDouble();
     final hasPrev = _curIdx > 0;
     final hasNext = _curIdx < _playlist.length - 1;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 14),
-      decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: widget.isVideo ? 0.72 : 0.35),
-        borderRadius: widget.isVideo ? null : BorderRadius.circular(20),
-      ),
-      child: SafeArea(
-        top: false,
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          Row(children: [
-            Text(_fmtMs(_posMs), style: const TextStyle(color: Colors.white, fontSize: 12)),
-            Expanded(
-              child: Slider(
-                value: _posMs.clamp(0, math.max(1, _durMs)).toDouble(),
-                max: maxDur,
-                onChanged: (v) => _seekTo(v.round()),
-              ),
+    return ListenableBuilder(
+      listenable: Listenable.merge([AppState.videoControlsLtr, AppState.videoSeekSeconds]),
+      builder: (_, _) {
+        final ltr = AppState.videoControlsLtr.value;
+        final seekSec = AppState.videoSeekSeconds.value;
+        final controlsDir = ltr ? TextDirection.ltr : Directionality.of(context);
+        return Directionality(
+          textDirection: controlsDir,
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 14),
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: widget.isVideo ? 0.72 : 0.35),
+              borderRadius: widget.isVideo ? null : BorderRadius.circular(20),
             ),
-            Text(_fmtMs(_durMs), style: const TextStyle(color: Colors.white, fontSize: 12)),
-          ]),
-          Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-            IconButton(
-              color: _loop ? Colors.lightBlueAccent : Colors.white70,
-              tooltip: tr('تكرار', 'Loop'),
-              icon: Icon(_loop ? Icons.repeat_one : Icons.repeat),
-              onPressed: _toggleLoop,
-            ),
-            if (_playlist.length > 1)
-              IconButton(
-                color: hasPrev ? Colors.white : Colors.white38,
-                icon: const Icon(Icons.skip_previous_rounded),
-                onPressed: hasPrev ? () => _switchTrack(_curIdx - 1) : null,
-              ),
-            IconButton(
-              color: Colors.white,
-              icon: const Icon(Icons.replay_10),
-              onPressed: () => _seekTo(_posMs - 10000),
-            ),
-            FilledButton(
-              style: FilledButton.styleFrom(shape: const CircleBorder(), padding: const EdgeInsets.all(12)),
-              onPressed: _togglePlay,
-              child: Icon(_playing ? Icons.pause : Icons.play_arrow, size: 30),
-            ),
-            IconButton(
-              color: Colors.white,
-              icon: const Icon(Icons.forward_10),
-              onPressed: () => _seekTo(_posMs + 10000),
-            ),
-            if (_playlist.length > 1)
-              IconButton(
-                color: hasNext ? Colors.white : Colors.white38,
-                icon: const Icon(Icons.skip_next_rounded),
-                onPressed: hasNext ? () => _switchTrack(_curIdx + 1) : null,
-              ),
-            ActionChip(
-              backgroundColor: Colors.white24,
-              side: BorderSide.none,
-              label: Text('${_speed}x', style: const TextStyle(color: Colors.white, fontSize: 11.5)),
-              onPressed: _cycleSpeed,
-            ),
-          ]),
+            child: SafeArea(
+              top: false,
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Row(children: [
+                  Text(_fmtMs(_posMs), style: const TextStyle(color: Colors.white, fontSize: 12)),
+                  Expanded(
+                    child: Slider(
+                      value: _posMs.clamp(0, math.max(1, _durMs)).toDouble(),
+                      max: maxDur,
+                      onChanged: (v) => _seekTo(v.round()),
+                    ),
+                  ),
+                  Text(_fmtMs(_durMs), style: const TextStyle(color: Colors.white, fontSize: 12)),
+                ]),
+                Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+                  IconButton(
+                    color: _loop ? Colors.lightBlueAccent : Colors.white70,
+                    tooltip: tr('تكرار', 'Loop'),
+                    icon: Icon(_loop ? Icons.repeat_one : Icons.repeat),
+                    onPressed: _toggleLoop,
+                  ),
+                  if (_playlist.length > 1)
+                    IconButton(
+                      color: hasPrev ? Colors.white : Colors.white38,
+                      tooltip: tr('السابق', 'Previous'),
+                      icon: const Icon(Icons.skip_previous_rounded),
+                      onPressed: hasPrev ? () => _switchTrack(_curIdx - 1) : null,
+                    ),
+                  IconButton(
+                    color: Colors.white,
+                    tooltip: '-${seekSec}s',
+                    icon: _seekStepIcon(seekSec, forward: false),
+                    onPressed: () => _triggerQuickSeek(false),
+                  ),
+                  FilledButton(
+                    style: FilledButton.styleFrom(shape: const CircleBorder(), padding: const EdgeInsets.all(12)),
+                    onPressed: _togglePlay,
+                    child: Icon(_playing ? Icons.pause : Icons.play_arrow, size: 30),
+                  ),
+                  IconButton(
+                    color: Colors.white,
+                    tooltip: '+${seekSec}s',
+                    icon: _seekStepIcon(seekSec, forward: true),
+                    onPressed: () => _triggerQuickSeek(true),
+                  ),
+                  if (_playlist.length > 1)
+                    IconButton(
+                      color: hasNext ? Colors.white : Colors.white38,
+                      tooltip: tr('التالي', 'Next'),
+                      icon: const Icon(Icons.skip_next_rounded),
+                      onPressed: hasNext ? () => _switchTrack(_curIdx + 1) : null,
+                    ),
+                  ActionChip(
+                    backgroundColor: Colors.white24,
+                    side: BorderSide.none,
+                    label: Text('${_speed}x', style: const TextStyle(color: Colors.white, fontSize: 11.5)),
+                    onPressed: _cycleSpeed,
+                  ),
+                ]),
           Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
             IconButton(
               tooltip: _muted ? tr('تشغيل الصوت', 'Unmute') : tr('كتم الصوت', 'Mute'),
@@ -417,9 +496,12 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                 icon: const Icon(Icons.queue_music_rounded),
                 onPressed: _showPlaylistSheet,
               ),
-          ]),
-        ]),
-      ),
+                ]),
+              ]),
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -433,6 +515,12 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         foregroundColor: Colors.white,
         title: Text(f.name, overflow: TextOverflow.ellipsis),
         actions: [
+          if (!isExternalTempPath(f.path))
+            IconButton(
+              tooltip: tr('حذف الملف', 'Delete'),
+              icon: const Icon(Icons.delete_outline_rounded, color: Colors.redAccent),
+              onPressed: _deleteCurrentMedia,
+            ),
           ViewerQuickSaveButton(
             filePath: f.path,
             color: Colors.white,
@@ -442,6 +530,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             filePath: f.path,
             onSavedCopy: (newPath) => setState(() => _playlist[_curIdx] = infoOf(newPath)),
             onRenamed: (newPath) => setState(() => _playlist[_curIdx] = infoOf(newPath)),
+            onDeleted: _afterCurrentDeleted,
           ),
         ],
       ),
@@ -482,29 +571,79 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                       ),
                     )
                   : widget.isVideo
-                      ? GestureDetector(
-                          onTap: () => setState(() => _showOverlay = !_showOverlay),
-                          child: Stack(fit: StackFit.expand, children: [
-                            Center(
-                              child: _textureId >= 0
-                                  ? (_fit == BoxFit.cover
-                                      ? FittedBox(
-                                          fit: BoxFit.cover,
-                                          clipBehavior: Clip.hardEdge,
-                                          child: SizedBox(
-                                            width: 1000,
-                                            height: 1000 / (_aspect.isFinite && _aspect > 0 ? _aspect : 16 / 9),
+                      ? LayoutBuilder(
+                          builder: (_, bc) => GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => setState(() => _showOverlay = !_showOverlay),
+                            onDoubleTapDown: (d) => _lastDoubleTapLocal = d.localPosition,
+                            onDoubleTap: () {
+                              final pos = _lastDoubleTapLocal;
+                              if (pos == null || bc.maxWidth <= 0) return;
+                              final isRightHalf = pos.dx >= bc.maxWidth * 0.5;
+                              _triggerQuickSeek(isRightHalf);
+                            },
+                            child: Stack(fit: StackFit.expand, children: [
+                              Center(
+                                child: _textureId >= 0
+                                    ? (_fit == BoxFit.cover
+                                        ? FittedBox(
+                                            fit: BoxFit.cover,
+                                            clipBehavior: Clip.hardEdge,
+                                            child: SizedBox(
+                                              width: 1000,
+                                              height: 1000 / (_aspect.isFinite && _aspect > 0 ? _aspect : 16 / 9),
+                                              child: Texture(textureId: _textureId),
+                                            ),
+                                          )
+                                        : AspectRatio(
+                                            aspectRatio: _aspect.isFinite && _aspect > 0 ? _aspect : 16 / 9,
                                             child: Texture(textureId: _textureId),
-                                          ),
-                                        )
-                                      : AspectRatio(
-                                          aspectRatio: _aspect.isFinite && _aspect > 0 ? _aspect : 16 / 9,
-                                          child: Texture(textureId: _textureId),
-                                        ))
-                                  : const Icon(Icons.movie, color: Colors.white54, size: 64),
-                            ),
-                            if (_showOverlay) Positioned(left: 0, right: 0, bottom: 0, child: _controls()),
-                          ]),
+                                          ))
+                                    : const Icon(Icons.movie, color: Colors.white54, size: 64),
+                              ),
+                              if (_seekFeedbackSec != 0)
+                                Positioned(
+                                  left: _seekFeedbackSec < 0 ? 28 : null,
+                                  right: _seekFeedbackSec > 0 ? 28 : null,
+                                  top: 0,
+                                  bottom: 0,
+                                  child: IgnorePointer(
+                                    child: Center(
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                                        decoration: BoxDecoration(
+                                          color: Colors.black.withValues(alpha: 0.72),
+                                          borderRadius: BorderRadius.circular(28),
+                                          border: Border.all(color: Colors.white38, width: 1.2),
+                                        ),
+                                        child: Directionality(
+                                          textDirection: TextDirection.ltr,
+                                          child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                            Icon(
+                                              _seekFeedbackSec > 0
+                                                  ? Icons.fast_forward_rounded
+                                                  : Icons.fast_rewind_rounded,
+                                              color: Colors.white,
+                                              size: 24,
+                                            ),
+                                            const SizedBox(width: 6),
+                                            Text(
+                                              '${_seekFeedbackSec > 0 ? '+' : ''}${_seekFeedbackSec}s',
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 16,
+                                                fontWeight: FontWeight.w900,
+                                              ),
+                                            ),
+                                          ]),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              if (_showOverlay) Positioned(left: 0, right: 0, bottom: 0, child: _controls()),
+                            ]),
+                          ),
                         )
                       : SingleChildScrollView(
                           padding: const EdgeInsets.all(20),

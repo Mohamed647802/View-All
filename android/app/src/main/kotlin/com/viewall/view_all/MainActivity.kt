@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.pdf.PdfRenderer
 import android.hardware.usb.UsbManager
 import android.media.AudioAttributes
@@ -67,7 +68,8 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private val reqPickSafTree = 9045
     private var initialIntentData: Map<String, Any>? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val thumbExecutor = Executors.newFixedThreadPool(2)
+    private val thumbExecutor = Executors.newFixedThreadPool(3)
+    private val scanExecutor = Executors.newSingleThreadExecutor()
     private val pdfThumbLock = Any()
     private var speakSeq = 0L
 
@@ -82,7 +84,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     }
 
     private val knownExtensions = setOf(
-        "pdf", "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "ico", "tga",
+        "pdf", "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "ico", "tga", "heic", "heif",
         "mp4", "mkv", "avi", "mov", "webm", "3gp",
         "mp3", "wav", "aac", "m4a", "ogg", "flac",
         "doc", "docx", "dotx", "xls", "xlsx", "xltx", "ppt", "pptx", "potx", "odt", "ods", "odp", "rtf", "tsv",
@@ -286,6 +288,11 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                 "pickSafFolderCopy" -> {
                     launchPickSafTree(result)
                 }
+                "decodeHeicToJpg" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val maxDim = call.argument<Int>("maxDim") ?: 2560
+                    decodeHeicToJpg(path, maxDim, result)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -363,7 +370,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun listMediaStoreFiles(result: MethodChannel.Result) {
-        thumbExecutor.execute {
+        scanExecutor.execute {
             val out = ArrayList<Map<String, Any>>()
             try {
                 val uri = MediaStore.Files.getContentUri("external")
@@ -377,24 +384,25 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     val dataIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
                     val sizeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
                     val modIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
-                    val seen = HashSet<String>()
-                    while (cursor.moveToNext() && out.size < 15000) {
+                    val seen = HashSet<String>(4096)
+                    while (cursor.moveToNext() && out.size < 25000) {
                         if (dataIdx < 0) break
                         val path = cursor.getString(dataIdx) ?: continue
                         if (path.isBlank()) continue
                         val lower = path.lowercase(Locale.ROOT)
                         if (lower.contains("/android/data/") || lower.contains("/android/obb/")) continue
-                        if (lower.contains("/.thumbnails/") || lower.contains("/.thumbs/") || lower.contains("/.shared/")) continue
+                        if (lower.contains("/.thumbnails/") || lower.contains("/.thumbs/") || lower.contains("/.shared/") ||
+                            lower.contains("/.recentlydeleted/") || lower.contains("/.viewalltrash/")) continue
                         if (!seen.add(path)) continue
                         val f = File(path)
-                        if (!f.exists() || !f.isFile) continue
-                        val sz = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else f.length()
-                        val modSec = if (modIdx >= 0) cursor.getLong(modIdx) else (f.lastModified() / 1000L)
+                        if (!f.exists()) continue
+                        val sz = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                        val modSec = if (modIdx >= 0) cursor.getLong(modIdx) else 0L
                         out.add(
                             mapOf(
                                 "path" to path,
                                 "size" to if (sz > 0L) sz else f.length(),
-                                "modifiedMs" to (modSec * 1000L)
+                                "modifiedMs" to if (modSec > 0L) (modSec * 1000L) else f.lastModified()
                             )
                         )
                     }
@@ -662,6 +670,8 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
             "image/gif" -> "gif"
             "image/bmp" -> "bmp"
             "image/tiff" -> "tiff"
+            "image/heic", "image/heic-sequence" -> "heic"
+            "image/heif", "image/heif-sequence" -> "heif"
             "image/x-icon", "image/vnd.microsoft.icon" -> "ico"
             "video/x-matroska" -> "mkv"
             "video/webm" -> "webm"
@@ -970,6 +980,8 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
             "gif" -> "image/gif"
             "bmp" -> "image/bmp"
             "tif", "tiff" -> "image/tiff"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
             "ico" -> "image/x-icon"
             "mp4" -> "video/mp4"
             "mkv" -> "video/x-matroska"
@@ -1016,6 +1028,82 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
         }
         if (mapped.isNotEmpty()) return mapped
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+    }
+
+    private fun decodeImageNative(file: File, maxDim: Int): Bitmap? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val src = ImageDecoder.createSource(file)
+                ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    if (maxDim > 0) {
+                        val w = info.size.width
+                        val h = info.size.height
+                        val big = maxOf(w, h)
+                        if (big > maxDim && big > 0) {
+                            val ratio = maxDim.toFloat() / big.toFloat()
+                            decoder.setTargetSize(
+                                (w * ratio).toInt().coerceAtLeast(1),
+                                (h * ratio).toInt().coerceAtLeast(1)
+                            )
+                        }
+                    }
+                }
+            } else {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                var sample = 1
+                if (maxDim > 0 && bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    while (bounds.outWidth / sample > maxDim * 2 || bounds.outHeight / sample > maxDim * 2) {
+                        sample *= 2
+                    }
+                }
+                val decoded = BitmapFactory.decodeFile(
+                    file.absolutePath,
+                    BitmapFactory.Options().apply { inSampleSize = sample }
+                ) ?: return null
+                if (maxDim > 0) scaleBitmapMax(decoded, maxDim) else decoded
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun decodeHeicToJpg(path: String, maxDim: Int, result: MethodChannel.Result) {
+        thumbExecutor.execute {
+            try {
+                val file = File(path)
+                if (path.isBlank() || !file.exists()) {
+                    mainHandler.post { result.success(null) }
+                    return@execute
+                }
+                val cacheFolder = File(cacheDir, "heic_decoded").apply { mkdirs() }
+                val sig = "${path.hashCode()}_${file.length()}_${file.lastModified()}_$maxDim"
+                val outFile = File(cacheFolder, "$sig.jpg")
+                if (outFile.exists() && outFile.length() > 0L) {
+                    mainHandler.post { result.success(outFile.absolutePath) }
+                    return@execute
+                }
+                val bmp = decodeImageNative(file, maxDim)
+                if (bmp == null) {
+                    mainHandler.post { result.success(null) }
+                    return@execute
+                }
+                try {
+                    val tmp = File(cacheFolder, "$sig.tmp")
+                    FileOutputStream(tmp).use { fos ->
+                        bmp.compress(Bitmap.CompressFormat.JPEG, if (maxDim == 0) 94 else 90, fos)
+                        fos.flush()
+                    }
+                    tmp.renameTo(outFile)
+                    mainHandler.post { result.success(outFile.absolutePath) }
+                } finally {
+                    bmp.recycle()
+                }
+            } catch (_: Exception) {
+                mainHandler.post { result.success(null) }
+            }
+        }
     }
 
     private fun scaleBitmapMax(src: Bitmap, maxDim: Int): Bitmap {
@@ -1177,6 +1265,24 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                                 drawable.draw(canvas)
                                 FileOutputStream(outFile).use { fos ->
                                     bmp!!.compress(Bitmap.CompressFormat.PNG, 92, fos)
+                                }
+                                mainHandler.post { result.success(outFile.absolutePath) }
+                            } else {
+                                mainHandler.post { result.success(null) }
+                            }
+                        } catch (_: Exception) {
+                            mainHandler.post { result.success(null) }
+                        } finally {
+                            try { bmp?.recycle() } catch (_: Exception) {}
+                        }
+                    }
+                    "heic" -> {
+                        var bmp: Bitmap? = null
+                        try {
+                            bmp = decodeImageNative(file, 256)
+                            if (bmp != null) {
+                                FileOutputStream(outFile).use { fos ->
+                                    bmp.compress(Bitmap.CompressFormat.JPEG, 84, fos)
                                 }
                                 mainHandler.post { result.success(outFile.absolutePath) }
                             } else {
@@ -1524,6 +1630,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
         unregisterVolumeReceivers()
         releaseMedia()
         thumbExecutor.shutdownNow()
+        scanExecutor.shutdownNow()
         pdfProEngine?.shutdown()
         pdfProEngine = null
         speakSeq++

@@ -3421,11 +3421,23 @@ class ImageScreen extends StatefulWidget {
 }
 
 class _ImageScreenState extends State<ImageScreen> {
+  late final List<FInfo> _imgs = List<FInfo>.from(widget.imgs);
   late final PageController pc = PageController(initialPage: widget.index);
   late int cur = widget.index;
   final rot = <int, int>{};
+  final Map<String, String> _heicDecodedPaths = {};
   bool _hdFullRes = false;
   Timer? slide;
+
+  Future<String> _ensureDisplayImagePath(String path) async {
+    if (!isHeicPath(path)) return path;
+    final key = '$path::${_hdFullRes ? 0 : 2560}';
+    final existing = _heicDecodedPaths[key];
+    if (existing != null && File(existing).existsSync()) return existing;
+    final resolved = await resolveHeicDisplayPath(path, maxDim: _hdFullRes ? 0 : 2560);
+    _heicDecodedPaths[key] = resolved;
+    return resolved;
+  }
 
   // Samsung S Pen annotation state per image index
   bool _sPenActive = false;
@@ -3500,7 +3512,7 @@ class _ImageScreenState extends State<ImageScreen> {
   }
 
   Future<void> _saveAnnotatedImage() async {
-    final f = widget.imgs[cur];
+    final f = _imgs[cur];
     final strokes = _curStrokes();
     if (strokes.isEmpty) {
       notifyCmd(context, tr('لا توجد كتابات لحفظها على الصورة', 'No ink to save'), icon: Icons.info_outline);
@@ -3605,7 +3617,7 @@ class _ImageScreenState extends State<ImageScreen> {
   }
 
   Future<void> _showImageTransformSheet() async {
-    final f = widget.imgs[cur];
+    final f = _imgs[cur];
     var turns = (rot[cur] ?? 0) % 4;
     var flipH = false;
     var flipV = false;
@@ -3681,8 +3693,9 @@ class _ImageScreenState extends State<ImageScreen> {
     if (action == null || !mounted) return;
     final out = await busy<Uint8List>(context, (st) async {
       st(tr('جاري معالجة الصورة...', 'Processing image...'));
+      final decPath = await resolveHeicDisplayPath(f.path, maxDim: 0);
       return compute(_transformImageIsolate, {
-        'path': f.path,
+        'path': decPath,
         'turns': turns,
         'flipH': flipH,
         'flipV': flipV,
@@ -3722,7 +3735,7 @@ class _ImageScreenState extends State<ImageScreen> {
       slide = null;
     } else {
       slide = Timer.periodic(const Duration(seconds: 3), (_) {
-        final n = (cur + 1) % widget.imgs.length;
+        final n = (cur + 1) % _imgs.length;
         pc.animateToPage(n, duration: const Duration(milliseconds: 300), curve: Curves.easeInOut);
       });
     }
@@ -3731,7 +3744,8 @@ class _ImageScreenState extends State<ImageScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final f = widget.imgs[cur];
+    if (_imgs.isEmpty) return const Scaffold(backgroundColor: Colors.black);
+    final f = _imgs[cur.clamp(0, _imgs.length - 1)];
     final activeColor = switch (_sPenMode) {
       StylusMode.highlight => _hlColor,
       StylusMode.laser => _laserColor,
@@ -3756,7 +3770,7 @@ class _ImageScreenState extends State<ImageScreen> {
             ViewerQuickSaveButton(
               filePath: f.path,
               color: Colors.white,
-              onSaved: (newPath) => setState(() => widget.imgs[cur] = infoOf(newPath)),
+              onSaved: (newPath) => setState(() => _imgs[cur] = infoOf(newPath)),
             ),
             IconButton(
               tooltip: _hdFullRes ? tr('الدقة الكاملة (مفعّلة)', 'Full HD (On)') : tr('الدقة الكاملة (توفير الذاكرة)', 'Full HD (Off)'),
@@ -3805,8 +3819,18 @@ class _ImageScreenState extends State<ImageScreen> {
             ),
             ViewerEssentialsPopupMenu(
               filePath: f.path,
-              onSavedCopy: (newPath) => setState(() => widget.imgs[cur] = infoOf(newPath)),
-              onRenamed: (newPath) => setState(() => widget.imgs[cur] = infoOf(newPath)),
+              onSavedCopy: (newPath) => setState(() => _imgs[cur] = infoOf(newPath)),
+              onRenamed: (newPath) => setState(() => _imgs[cur] = infoOf(newPath)),
+              onDeleted: () {
+                if (_imgs.length <= 1) {
+                  Navigator.of(context).pop();
+                } else {
+                  setState(() {
+                    _imgs.removeAt(cur);
+                    if (cur >= _imgs.length) cur = _imgs.length - 1;
+                  });
+                }
+              },
               onExtraSelected: (v) {
                 switch (v) {
                   case 'convert':
@@ -3829,10 +3853,10 @@ class _ImageScreenState extends State<ImageScreen> {
           ],
         ),
         body: Column(children: [
-          IncomingExternalFileBanner(
-            filePath: f.path,
-            onSaved: (newPath) => setState(() => widget.imgs[cur] = infoOf(newPath)),
-          ),
+            IncomingExternalFileBanner(
+              filePath: f.path,
+              onSaved: (newPath) => setState(() => _imgs[cur] = infoOf(newPath)),
+            ),
           if (_sPenActive)
             Material(
               color: Theme.of(context).colorScheme.surface,
@@ -3929,7 +3953,7 @@ class _ImageScreenState extends State<ImageScreen> {
                         PageView.builder(
                           controller: pc,
                           physics: drawActive ? const NeverScrollableScrollPhysics() : null,
-                          itemCount: widget.imgs.length,
+                          itemCount: _imgs.length,
                           onPageChanged: (i) {
                             _undo.clear();
                             _redo.clear();
@@ -3937,17 +3961,36 @@ class _ImageScreenState extends State<ImageScreen> {
                             _paintRev.value++;
                           },
                           itemBuilder: (_, i) {
-                            final rawImg = FileImage(File(widget.imgs[i].path));
-                            return RotatedBox(
-                              quarterTurns: rot[i] ?? 0,
-                              child: PhotoView(
-                                key: ValueKey('${widget.imgs[i].path}_${_revBump}_$_hdFullRes'),
-                                imageProvider: _hdFullRes
-                                    ? rawImg
-                                    : ResizeImage.resizeIfNeeded(2560, null, rawImg),
-                                minScale: PhotoViewComputedScale.contained,
-                                maxScale: PhotoViewComputedScale.covered * 4,
-                              ),
+                            final origPath = _imgs[i].path;
+                            Widget buildPv(String displayPath) {
+                              final rawImg = FileImage(File(displayPath));
+                              return RotatedBox(
+                                quarterTurns: rot[i] ?? 0,
+                                child: PhotoView(
+                                  key: ValueKey('${displayPath}_${_revBump}_$_hdFullRes'),
+                                  imageProvider: _hdFullRes
+                                      ? rawImg
+                                      : ResizeImage.resizeIfNeeded(2560, null, rawImg),
+                                  minScale: PhotoViewComputedScale.contained,
+                                  maxScale: PhotoViewComputedScale.covered * 4,
+                                ),
+                              );
+                            }
+
+                            if (!isHeicPath(origPath)) return buildPv(origPath);
+                            final cacheKey = '$origPath::${_hdFullRes ? 0 : 2560}';
+                            final cached = _heicDecodedPaths[cacheKey];
+                            if (cached != null && File(cached).existsSync()) {
+                              return buildPv(cached);
+                            }
+                            return FutureBuilder<String>(
+                              future: _ensureDisplayImagePath(origPath),
+                              builder: (_, snap) {
+                                if (!snap.hasData) {
+                                  return const Center(child: CircularProgressIndicator());
+                                }
+                                return buildPv(snap.data!);
+                              },
                             );
                           },
                         ),
