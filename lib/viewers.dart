@@ -21,6 +21,7 @@ import 'pdf_convert.dart';
 import 'pdf_editor.dart';
 import 'pdf_ocr_scanner.dart';
 import 'pdf_pro_tools.dart';
+import 'pdf_tabs_session.dart';
 import 'pdf_tools.dart';
 import 'safe_save.dart';
 import 'stylus_support.dart';
@@ -41,8 +42,9 @@ void openFile(
   Widget w;
   switch (f.type) {
     case FType.pdf:
-      w = PdfScreen(
-        f,
+      PdfTabsSession.openOrActivate(f.path);
+      w = PdfWorkspaceScreen(
+        initialFile: f,
         forceViewOnly: forceViewOnly,
         startInEditMode: startInEditMode,
         initialAction: initialAction,
@@ -108,11 +110,22 @@ class PdfScreen extends StatefulWidget {
   final bool startInEditMode;
   final bool forceViewOnly;
   final String? initialAction;
+  final bool embeddedInWorkspace;
+  final ValueChanged<bool>? onFullscreenChanged;
+  final void Function(int page, int? total)? onPageInfo;
+  final void Function(String oldPath, String newPath)? onPathRenamed;
+  final void Function(Future<void> Function() flushFn)? onRegisterFlush;
+
   const PdfScreen(
     this.f, {
     this.startInEditMode = false,
     this.forceViewOnly = false,
     this.initialAction,
+    this.embeddedInWorkspace = false,
+    this.onFullscreenChanged,
+    this.onPageInfo,
+    this.onPathRenamed,
+    this.onRegisterFlush,
     super.key,
   });
 
@@ -211,6 +224,7 @@ class _PdfScreenState extends State<PdfScreen> {
     super.initState();
     _openTabs.add(widget.f);
     ctrl.addListener(_onCtrlScroll);
+    widget.onRegisterFlush?.call(_flushAutoSaveAndBump);
     _restoreJournalOrVectorLayer();
     _reloadFormFields();
   }
@@ -492,6 +506,7 @@ class _PdfScreenState extends State<PdfScreen> {
   void _setFullscreen(bool v) {
     if (_immersiveFullscreen == v) return;
     setState(() => _immersiveFullscreen = v);
+    widget.onFullscreenChanged?.call(v);
     SystemChrome.setEnabledSystemUIMode(v ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge);
   }
 
@@ -981,8 +996,9 @@ class _PdfScreenState extends State<PdfScreen> {
 
   void _applySavedPath(String? savedPath) {
     if (savedPath == null || !mounted) return;
+    final oldPath = curFile.path;
     _autoSaveTimer?.cancel();
-    PdfEditJournal.delete(curFile.path);
+    PdfEditJournal.delete(oldPath);
     setState(() {
       curFile = infoOf(savedPath);
       isViewOnly = false;
@@ -997,6 +1013,10 @@ class _PdfScreenState extends State<PdfScreen> {
     });
     _repaint();
     AppState.addRecent(savedPath);
+    if (!p.equals(oldPath, savedPath)) {
+      PdfTabsSession.updatePath(oldPath, savedPath);
+      widget.onPathRenamed?.call(oldPath, savedPath);
+    }
   }
 
   void _toggleBookmark() {
@@ -2597,9 +2617,9 @@ class _PdfScreenState extends State<PdfScreen> {
             : colorFilterForReadingTheme(rTheme);
 
         return PopScope(
-          canPop: !needFlushOnPop && !needPromptOnPop,
+          canPop: widget.embeddedInWorkspace || (!needFlushOnPop && !needPromptOnPop),
           onPopInvokedWithResult: (didPop, _) async {
-            if (didPop) return;
+            if (didPop || widget.embeddedInWorkspace) return;
             if (AppState.autoSavePdf.value || !needPromptOnPop) {
               await _flushAutoSaveAndBump();
               if (context.mounted) Navigator.pop(context);
@@ -2692,7 +2712,7 @@ class _PdfScreenState extends State<PdfScreen> {
                   filePath: curFile.path,
                   onSaved: (newPath) => _applySavedPath(newPath),
                 ),
-              if (!_immersiveFullscreen && (_showTabBar || _openTabs.length > 1 || _splitFile != null))
+              if (!widget.embeddedInWorkspace && !_immersiveFullscreen && (_showTabBar || _openTabs.length > 1 || _splitFile != null))
                 _buildTabsAndSplitStrip(),
               if (!_immersiveFullscreen && pdfDock == BarDock.top) _mainActionBar(dock: BarDock.top),
               if (!_immersiveFullscreen && _formFields.isNotEmpty)
@@ -2858,12 +2878,18 @@ class _PdfScreenState extends State<PdfScreen> {
                                           },
                                           onDocumentChanged: (d) {
                                             _doc = d;
-                                            if (d != null) _detectViewOnly(d);
+                                            if (d != null) {
+                                              _detectViewOnly(d);
+                                              PdfTabsSession.updatePageInfo(curFile.path, page: page, totalPages: d.pages.length);
+                                              widget.onPageInfo?.call(page, d.pages.length);
+                                            }
                                           },
                                           onPageChanged: (n) {
                                             if (n != null) {
                                               page = n;
                                               AppState.saveLastPage(curFile.path, n);
+                                              PdfTabsSession.updatePageInfo(curFile.path, page: n, totalPages: _doc?.pages.length);
+                                              widget.onPageInfo?.call(n, _doc?.pages.length);
                                               if (mounted) setState(() {});
                                             }
                                           },
@@ -3282,6 +3308,693 @@ class _PdfScreenState extends State<PdfScreen> {
             onPressed: () => setState(() => _showTabBar = false),
           ),
       ]),
+    );
+  }
+}
+
+/// Persistent Multi-Tab PDF Workspace host.
+/// Leaving this screen via Back keeps all open tabs saved in [PdfTabsSession].
+class PdfWorkspaceScreen extends StatefulWidget {
+  final FInfo initialFile;
+  final bool forceViewOnly;
+  final bool startInEditMode;
+  final String? initialAction;
+
+  const PdfWorkspaceScreen({
+    required this.initialFile,
+    this.forceViewOnly = false,
+    this.startInEditMode = false,
+    this.initialAction,
+    super.key,
+  });
+
+  @override
+  State<PdfWorkspaceScreen> createState() => _PdfWorkspaceScreenState();
+}
+
+class _PdfWorkspaceScreenState extends State<PdfWorkspaceScreen> {
+  final List<String> _lruPaths = [];
+  final Map<String, Future<void> Function()> _flushMap = {};
+  bool _childFullscreen = false;
+  FInfo? _splitFile;
+  double _splitRatio = 0.5;
+  bool _flushingPop = false;
+
+  @override
+  void initState() {
+    super.initState();
+    PdfTabsSession.openOrActivate(widget.initialFile.path);
+    _touchLru(PdfTabsSession.activePath.value ?? widget.initialFile.path);
+  }
+
+  void _touchLru(String path) {
+    final maxKeep = AppState.pdfKeepAliveTabs.value.clamp(1, 5).toInt();
+    _lruPaths.removeWhere((x) => p.equals(x, path));
+    _lruPaths.insert(0, path);
+    while (_lruPaths.length > maxKeep) {
+      final evicted = _lruPaths.removeLast();
+      final fn = _flushMap.remove(evicted);
+      if (fn != null) unawaited(fn().catchError((_) {}));
+    }
+  }
+
+  Future<void> _flushAllAndPop() async {
+    if (_flushingPop) return;
+    _flushingPop = true;
+    try {
+      final fns = _flushMap.values.toList();
+      for (final fn in fns) {
+        try {
+          await fn();
+        } catch (_) {}
+      }
+    } finally {
+      _flushingPop = false;
+    }
+    if (mounted) Navigator.pop(context);
+  }
+
+  Future<void> _closeTab(PdfOpenTab tab) async {
+    final fn = _flushMap.remove(tab.path);
+    if (fn != null) {
+      try {
+        await fn();
+      } catch (_) {}
+    }
+    _lruPaths.removeWhere((x) => p.equals(x, tab.path));
+    if (_splitFile != null && p.equals(_splitFile!.path, tab.path)) {
+      setState(() => _splitFile = null);
+    }
+    final rem = PdfTabsSession.closeTab(tab.path);
+    if (rem == 0) {
+      if (mounted) Navigator.pop(context);
+      return;
+    }
+    final nextAct = PdfTabsSession.activePath.value;
+    if (nextAct != null) {
+      setState(() => _touchLru(nextAct));
+    }
+  }
+
+  Future<void> _pickAndOpenNewTab() async {
+    final picked = await pick(context, FType.pdf);
+    if (picked == null || picked.isEmpty || !mounted) return;
+    for (final fp in picked) {
+      PdfTabsSession.openOrActivate(fp);
+      AppState.addRecent(fp);
+      _touchLru(fp);
+    }
+    setState(() {});
+  }
+
+  Future<void> _toggleSplitView(List<PdfOpenTab> tabs, String activePath) async {
+    if (_splitFile != null) {
+      setState(() => _splitFile = null);
+      return;
+    }
+    final otherTabs = tabs.where((t) => !p.equals(t.path, activePath)).toList();
+    if (otherTabs.isEmpty) {
+      final l = await pick(context, FType.pdf);
+      if (l == null || l.isEmpty || !mounted) return;
+      setState(() => _splitFile = infoOf(l.first));
+      return;
+    }
+    final chosen = await showModalBottomSheet<String>(
+      context: context,
+      builder: (b) => SafeArea(
+        child: ListView(shrinkWrap: true, children: [
+          ListTile(
+            title: Text(tr('اختر ملف PDF للعرض المقسّم', 'Choose PDF for Split View'),
+                style: const TextStyle(fontWeight: FontWeight.w800)),
+          ),
+          for (final t in otherTabs)
+            ListTile(
+              leading: const Icon(Icons.picture_as_pdf, color: Colors.red),
+              title: Text(t.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: Text('${tr('ص', 'p')} ${t.lastPage}${t.totalPages > 0 ? '/${t.totalPages}' : ''}'),
+              onTap: () => Navigator.pop(b, t.path),
+            ),
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.folder_open_rounded, color: Colors.blue),
+            title: Text(tr('اختيار ملف PDF من الجهاز...', 'Pick another PDF from device...')),
+            onTap: () => Navigator.pop(b, '__PICK__'),
+          ),
+        ]),
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    if (chosen == '__PICK__') {
+      final l = await pick(context, FType.pdf);
+      if (l == null || l.isEmpty || !mounted) return;
+      setState(() => _splitFile = infoOf(l.first));
+    } else {
+      setState(() => _splitFile = infoOf(chosen));
+    }
+  }
+
+  void _showTabContextMenu(PdfOpenTab tab, String activePath) {
+    final hasClosed = PdfTabsSession.recentlyClosed.value.isNotEmpty;
+    showModalBottomSheet(
+      context: context,
+      builder: (b) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+            leading: const Icon(Icons.picture_as_pdf, color: Colors.red),
+            title: Text(tab.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w800)),
+            subtitle: Text('${tr('ص', 'p')} ${tab.lastPage}${tab.totalPages > 0 ? '/${tab.totalPages}' : ''}'),
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: Icon(tab.pinned ? Icons.push_pin_outlined : Icons.push_pin_rounded, color: Colors.amber.shade800),
+            title: Text(tab.pinned ? tr('إلغاء تثبيت التبويب', 'Unpin tab') : tr('تثبيت التبويب', 'Pin tab')),
+            onTap: () {
+              Navigator.pop(b);
+              PdfTabsSession.togglePin(tab.path);
+            },
+          ),
+          if (!p.equals(tab.path, activePath))
+            ListTile(
+              leading: const Icon(Icons.vertical_split_rounded, color: Colors.blue),
+              title: Text(tr('فتح بجانب التبويب الحالي (تقسيم الشاشة)', 'Open in Split View')),
+              onTap: () {
+                Navigator.pop(b);
+                setState(() => _splitFile = infoOf(tab.path));
+              },
+            ),
+          ListTile(
+            leading: const Icon(Icons.share_rounded),
+            title: Text(t('share')),
+            onTap: () {
+              Navigator.pop(b);
+              shareFile(tab.path);
+            },
+          ),
+          if (hasClosed)
+            ListTile(
+              leading: const Icon(Icons.restore_page_rounded, color: Colors.teal),
+              title: Text(tr('إعادة فتح آخر تبويب مغلق', 'Reopen last closed tab')),
+              onTap: () {
+                Navigator.pop(b);
+                final r = PdfTabsSession.reopenLastClosed();
+                if (r != null) setState(() => _touchLru(r.path));
+              },
+            ),
+          ListTile(
+            leading: const Icon(Icons.close, color: Colors.red),
+            title: Text(tr('إغلاق هذا التبويب', 'Close this tab'), style: const TextStyle(color: Colors.red)),
+            onTap: () {
+              Navigator.pop(b);
+              _closeTab(tab);
+            },
+          ),
+          ListTile(
+            leading: const Icon(Icons.tab_unselected_rounded),
+            title: Text(tr('إغلاق التبويبات الأخرى', 'Close other tabs')),
+            onTap: () {
+              Navigator.pop(b);
+              PdfTabsSession.closeOthers(tab.path);
+              setState(() {});
+            },
+          ),
+          ListTile(
+            leading: const Icon(Icons.clear_all_rounded, color: Colors.red),
+            title: Text(tr('إغلاق كل التبويبات', 'Close all tabs'), style: const TextStyle(color: Colors.red)),
+            onTap: () {
+              Navigator.pop(b);
+              _flushMap.clear();
+              _lruPaths.clear();
+              PdfTabsSession.closeAll(includePinned: true);
+              if (mounted) Navigator.pop(context);
+            },
+          ),
+        ]),
+      ),
+    );
+  }
+
+  void _showTabsOverviewSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (b) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.sizeOf(b).height * 0.72,
+          child: ListenableBuilder(
+            listenable: Listenable.merge([PdfTabsSession.tabs, PdfTabsSession.activePath, PdfTabsSession.recentlyClosed]),
+            builder: (_, _) {
+              final tabs = PdfTabsSession.tabs.value;
+              final active = PdfTabsSession.activePath.value ?? '';
+              final closed = PdfTabsSession.recentlyClosed.value;
+              return Column(children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                  child: Row(children: [
+                    const Icon(Icons.layers_rounded, color: Colors.red),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '${tr('ملفات PDF المفتوحة', 'Open PDF tabs')} (${tabs.length})',
+                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                    TextButton.icon(
+                      icon: const Icon(Icons.add, size: 18),
+                      label: Text(tr('تبويب', 'Add')),
+                      onPressed: () {
+                        Navigator.pop(b);
+                        _pickAndOpenNewTab();
+                      },
+                    ),
+                    TextButton(
+                      onPressed: tabs.isEmpty
+                          ? null
+                          : () {
+                              Navigator.pop(b);
+                              _flushMap.clear();
+                              _lruPaths.clear();
+                              PdfTabsSession.closeAll(includePinned: true);
+                              if (mounted) Navigator.pop(context);
+                            },
+                      child: Text(tr('إغلاق الكل', 'Close all'), style: const TextStyle(color: Colors.red)),
+                    ),
+                  ]),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: ReorderableListView.builder(
+                    itemCount: tabs.length,
+                    onReorder: (oldI, newI) => PdfTabsSession.reorder(oldI, newI),
+                    itemBuilder: (_, i) {
+                      final tab = tabs[i];
+                      final isAct = p.equals(tab.path, active);
+                      return ListTile(
+                        key: ValueKey('ov_${tab.path}'),
+                        selected: isAct,
+                        leading: Icon(
+                          tab.pinned ? Icons.push_pin_rounded : Icons.picture_as_pdf,
+                          color: tab.pinned ? Colors.amber.shade800 : Colors.red,
+                        ),
+                        title: Text(tab.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text('${tr('صفحة', 'Page')} ${tab.lastPage}${tab.totalPages > 0 ? '/${tab.totalPages}' : ''}'),
+                        onTap: () {
+                          Navigator.pop(b);
+                          PdfTabsSession.openOrActivate(tab.path);
+                          setState(() => _touchLru(tab.path));
+                        },
+                        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                          IconButton(
+                            icon: Icon(tab.pinned ? Icons.push_pin : Icons.push_pin_outlined, size: 18),
+                            onPressed: () => PdfTabsSession.togglePin(tab.path),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () {
+                              _closeTab(tab);
+                              if (PdfTabsSession.tabs.value.isEmpty && b.mounted) {
+                                Navigator.pop(b);
+                              }
+                            },
+                          ),
+                          const Icon(Icons.drag_handle, size: 18, color: Colors.grey),
+                        ]),
+                      );
+                    },
+                  ),
+                ),
+                if (closed.isNotEmpty) ...[
+                  const Divider(height: 1),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                    child: Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: Text(
+                        tr('المغلقة مؤخراً (اضغط لإعادة الفتح)', 'Recently closed'),
+                        style: const TextStyle(fontSize: 12, color: Colors.grey, fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    height: 46,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                      itemCount: closed.length,
+                      separatorBuilder: (_, _) => const SizedBox(width: 6),
+                      itemBuilder: (_, i) {
+                        final ct = closed[i];
+                        return ActionChip(
+                          avatar: const Icon(Icons.restore_page_rounded, size: 16),
+                          label: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 150),
+                            child: Text(ct.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5)),
+                          ),
+                          onPressed: () {
+                            Navigator.pop(b);
+                            PdfTabsSession.openOrActivate(ct.path);
+                            setState(() => _touchLru(ct.path));
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ]);
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        PdfTabsSession.tabs,
+        PdfTabsSession.activePath,
+        AppState.pdfAlwaysShowTabBar,
+        AppState.pdfKeepAliveTabs,
+      ]),
+      builder: (_, _) {
+        final tabs = PdfTabsSession.tabs.value;
+        if (tabs.isEmpty) {
+          return Scaffold(
+            body: Center(
+              child: FilledButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(tr('العودة', 'Back')),
+              ),
+            ),
+          );
+        }
+        final activeRaw = PdfTabsSession.activePath.value;
+        var activeIdx = activeRaw != null ? tabs.indexWhere((t) => p.equals(t.path, activeRaw)) : 0;
+        if (activeIdx < 0) activeIdx = 0;
+        final activeTab = tabs[activeIdx];
+        if (!_lruPaths.any((x) => p.equals(x, activeTab.path))) {
+          _touchLru(activeTab.path);
+        }
+
+        final showStrip = !_childFullscreen &&
+            (AppState.pdfAlwaysShowTabBar.value || tabs.length > 1 || _splitFile != null);
+
+        return PopScope(
+          canPop: false,
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop) return;
+            _flushAllAndPop();
+          },
+          child: Scaffold(
+            body: Column(children: [
+              if (showStrip)
+                Material(
+                  color: cs.surfaceContainerHighest,
+                  elevation: 1,
+                  child: SafeArea(
+                    bottom: false,
+                    child: SizedBox(
+                      height: 44,
+                      child: Row(children: [
+                        Expanded(
+                          child: ListView.builder(
+                            scrollDirection: Axis.horizontal,
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                            itemCount: tabs.length,
+                            itemBuilder: (_, i) {
+                              final tab = tabs[i];
+                              final isActive = i == activeIdx;
+                              return Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 2.5),
+                                child: Material(
+                                  color: isActive ? cs.primaryContainer : cs.surface,
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(10),
+                                    onTap: () {
+                                      PdfTabsSession.openOrActivate(tab.path);
+                                      setState(() => _touchLru(tab.path));
+                                    },
+                                    onLongPress: () => _showTabContextMenu(tab, activeTab.path),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(10),
+                                        border: Border.all(
+                                          color: isActive ? cs.primary : cs.outlineVariant.withValues(alpha: 0.45),
+                                          width: isActive ? 1.5 : 0.8,
+                                        ),
+                                      ),
+                                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                        if (tab.pinned)
+                                          Padding(
+                                            padding: const EdgeInsetsDirectional.only(end: 3),
+                                            child: Icon(Icons.push_pin_rounded, size: 13, color: Colors.amber.shade800),
+                                          ),
+                                        ConstrainedBox(
+                                          constraints: const BoxConstraints(maxWidth: 128),
+                                          child: Text(
+                                            tab.name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
+                                              color: isActive ? cs.onPrimaryContainer : cs.onSurface,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 4),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                                          decoration: BoxDecoration(
+                                            color: isActive
+                                                ? cs.primary.withValues(alpha: 0.16)
+                                                : cs.surfaceContainerHighest,
+                                            borderRadius: BorderRadius.circular(6),
+                                          ),
+                                          child: Text(
+                                            '${tab.lastPage}${tab.totalPages > 0 ? '/${tab.totalPages}' : ''}',
+                                            style: TextStyle(
+                                              fontSize: 9.5,
+                                              color: isActive ? cs.primary : cs.onSurfaceVariant,
+                                            ),
+                                          ),
+                                        ),
+                                        if (!tab.pinned)
+                                          InkWell(
+                                            borderRadius: BorderRadius.circular(10),
+                                            onTap: () => _closeTab(tab),
+                                            child: const Padding(
+                                              padding: EdgeInsetsDirectional.only(start: 4, top: 2, bottom: 2),
+                                              child: Icon(Icons.close, size: 15),
+                                            ),
+                                          ),
+                                      ]),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: tr('فتح PDF في تبويب جديد', 'New PDF tab'),
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.add_rounded, size: 20),
+                          onPressed: _pickAndOpenNewTab,
+                        ),
+                        IconButton(
+                          tooltip: _splitFile == null ? tr('تقسيم الشاشة (ملفان)', 'Split View') : tr('إغلاق التقسيم', 'Close Split'),
+                          visualDensity: VisualDensity.compact,
+                          icon: Icon(
+                            _splitFile == null ? Icons.vertical_split_rounded : Icons.view_stream_outlined,
+                            size: 19,
+                            color: _splitFile != null ? cs.primary : null,
+                          ),
+                          onPressed: () => _toggleSplitView(tabs, activeTab.path),
+                        ),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: _showTabsOverviewSheet,
+                          child: Container(
+                            margin: const EdgeInsetsDirectional.only(end: 6),
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                            decoration: BoxDecoration(
+                              border: Border.all(color: cs.primary, width: 1.4),
+                              borderRadius: BorderRadius.circular(7),
+                            ),
+                            child: Row(mainAxisSize: MainAxisSize.min, children: [
+                              Text('${tabs.length}', style: TextStyle(fontSize: 11.5, color: cs.primary, fontWeight: FontWeight.w800)),
+                              Icon(Icons.arrow_drop_down, size: 15, color: cs.primary),
+                            ]),
+                          ),
+                        ),
+                      ]),
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: Row(children: [
+                  Expanded(
+                    flex: _splitFile == null ? 100 : (_splitRatio * 100).round().clamp(25, 75).toInt(),
+                    child: IndexedStack(
+                      index: activeIdx,
+                      children: [
+                        for (final tab in tabs)
+                          if (_lruPaths.any((x) => p.equals(x, tab.path)))
+                            PdfScreen(
+                              infoOf(tab.path),
+                              key: ValueKey('pdf_ws_${tab.path}'),
+                              embeddedInWorkspace: true,
+                              forceViewOnly: p.equals(tab.path, widget.initialFile.path) ? widget.forceViewOnly : false,
+                              startInEditMode: p.equals(tab.path, widget.initialFile.path) ? widget.startInEditMode : false,
+                              initialAction: p.equals(tab.path, widget.initialFile.path) ? widget.initialAction : null,
+                              onFullscreenChanged: (v) {
+                                if (mounted && _childFullscreen != v) {
+                                  setState(() => _childFullscreen = v);
+                                }
+                              },
+                              onRegisterFlush: (fn) => _flushMap[tab.path] = fn,
+                              onPathRenamed: (oldP, newP) {
+                                final prev = _flushMap.remove(oldP);
+                                if (prev != null) _flushMap[newP] = prev;
+                                _lruPaths.removeWhere((x) => p.equals(x, oldP));
+                                _touchLru(newP);
+                                PdfTabsSession.updatePath(oldP, newP);
+                                if (mounted) setState(() {});
+                              },
+                            )
+                          else
+                            const SizedBox.shrink(),
+                      ],
+                    ),
+                  ),
+                  if (_splitFile != null) ...[
+                    GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onHorizontalDragUpdate: (d) {
+                        final w = MediaQuery.sizeOf(context).width;
+                        if (w > 120) {
+                          final delta = Directionality.of(context) == TextDirection.rtl ? -d.delta.dx : d.delta.dx;
+                          setState(() => _splitRatio = (_splitRatio + delta / w).clamp(0.25, 0.75).toDouble());
+                        }
+                      },
+                      child: Container(
+                        width: 10,
+                        color: cs.outlineVariant.withValues(alpha: 0.45),
+                        child: const Center(child: Icon(Icons.drag_indicator, size: 14)),
+                      ),
+                    ),
+                    Expanded(
+                      flex: ((1 - _splitRatio) * 100).round().clamp(25, 75).toInt(),
+                      child: _SecondaryPdfPane(
+                        file: _splitFile!,
+                        onSwap: () {
+                          final old = infoOf(activeTab.path);
+                          final next = _splitFile!;
+                          PdfTabsSession.openOrActivate(next.path);
+                          setState(() {
+                            _touchLru(next.path);
+                            _splitFile = old;
+                          });
+                        },
+                        onClose: () => setState(() => _splitFile = null),
+                      ),
+                    ),
+                  ],
+                ]),
+              ),
+            ]),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Compact banner showing open persistent PDF tabs on HomeTab and the PDF category view.
+class OpenPdfTabsBanner extends StatelessWidget {
+  const OpenPdfTabsBanner({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        PdfTabsSession.tabs,
+        PdfTabsSession.activePath,
+        AppState.pdfShowOpenTabsBanner,
+      ]),
+      builder: (_, _) {
+        if (!AppState.pdfShowOpenTabsBanner.value) return const SizedBox.shrink();
+        final tabs = PdfTabsSession.tabs.value;
+        if (tabs.isEmpty) return const SizedBox.shrink();
+        final act = PdfTabsSession.activePath.value ?? '';
+        return Container(
+          margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+          padding: const EdgeInsets.fromLTRB(10, 6, 6, 8),
+          decoration: BoxDecoration(
+            color: Colors.red.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.red.withValues(alpha: 0.25)),
+          ),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Row(children: [
+              const Icon(Icons.layers_rounded, size: 17, color: Colors.red),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '${tr('ملفات PDF المفتوحة', 'Open PDF tabs')} (${tabs.length})',
+                  style: const TextStyle(fontSize: 12.5, color: Colors.red, fontWeight: FontWeight.w800),
+                ),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+                onPressed: () => PdfTabsSession.closeAll(includePinned: false),
+                child: Text(tr('إغلاق الكل', 'Close all'), style: const TextStyle(fontSize: 11.5, color: Colors.red)),
+              ),
+            ]),
+            const SizedBox(height: 4),
+            SizedBox(
+              height: 36,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: tabs.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 6),
+                itemBuilder: (_, i) {
+                  final tab = tabs[i];
+                  final isAct = p.equals(tab.path, act);
+                  return InputChip(
+                    visualDensity: VisualDensity.compact,
+                    selected: isAct,
+                    avatar: Icon(
+                      tab.pinned ? Icons.push_pin_rounded : Icons.picture_as_pdf,
+                      size: 15,
+                      color: tab.pinned ? Colors.amber.shade800 : Colors.red,
+                    ),
+                    label: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 150),
+                      child: Text(
+                        '${tab.name} (${tab.lastPage})',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11.5, color: isAct ? cs.primary : cs.onSurface),
+                      ),
+                    ),
+                    onPressed: () => openFile(context, infoOf(tab.path)),
+                    onDeleted: tab.pinned ? null : () => PdfTabsSession.closeTab(tab.path),
+                  );
+                },
+              ),
+            ),
+          ]),
+        );
+      },
     );
   }
 }

@@ -18,7 +18,6 @@ final _thumbCache = <String, String>{};
 final _snippetCache = <String, List<String>>{};
 final _jobQueue = Queue<Future<void> Function()>();
 int _inFlight = 0;
-const _maxConcurrent = 4;
 
 void _scheduleJob(Future<void> Function() job) {
   _jobQueue.addFirst(job);
@@ -29,7 +28,8 @@ void _scheduleJob(Future<void> Function() job) {
 }
 
 void _drainQueue() {
-  while (_inFlight < _maxConcurrent && _jobQueue.isNotEmpty) {
+  final maxConcurrent = AppState.thumbConcurrency.value.clamp(2, 8).toInt();
+  while (_inFlight < maxConcurrent && _jobQueue.isNotEmpty) {
     final job = _jobQueue.removeFirst();
     _inFlight++;
     job().whenComplete(() {

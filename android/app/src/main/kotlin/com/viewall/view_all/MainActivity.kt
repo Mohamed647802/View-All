@@ -4,12 +4,15 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.pdf.PdfRenderer
 import android.hardware.usb.UsbManager
 import android.media.AudioAttributes
@@ -40,6 +43,7 @@ import io.flutter.view.TextureRegistry
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -56,6 +60,8 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private var filesChannel: MethodChannel? = null
     private var pdfProChannel: MethodChannel? = null
     private var pdfProEngine: PdfProEngine? = null
+    private var archiveChannel: MethodChannel? = null
+    private var archiveEngine: ArchiveEngine? = null
     private var pendingCameraResult: MethodChannel.Result? = null
     private var pendingCameraPath: String? = null
     private val reqCameraScan = 9042
@@ -66,15 +72,19 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private val reqPickImage = 9044
     private var pendingSafTreeResult: MethodChannel.Result? = null
     private val reqPickSafTree = 9045
+    private var pendingSafTreeGrantResult: MethodChannel.Result? = null
+    private val reqGrantSafTree = 9046
     private var initialIntentData: Map<String, Any>? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val thumbExecutor = Executors.newFixedThreadPool(3)
     private val scanExecutor = Executors.newSingleThreadExecutor()
+    private val ioExecutor = Executors.newFixedThreadPool(2)
+    private val mediaExecutor = Executors.newSingleThreadExecutor()
     private val pdfThumbLock = Any()
     private var speakSeq = 0L
 
-    private var mediaPlayer: MediaPlayer? = null
-    private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
+    @Volatile private var mediaPlayer: MediaPlayer? = null
+    @Volatile private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
     private var currentIsVideo = false
     private var mediaReceiver: BroadcastReceiver? = null
     private var usbReceiver: BroadcastReceiver? = null
@@ -158,9 +168,20 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     }
                 }
                 "seek" -> {
-                    val ms = call.argument<Int>("ms") ?: 0
+                    val ms = (call.argument<Int>("ms") ?: 0).coerceAtLeast(0).toLong()
+                    val fast = call.argument<Boolean>("fast") ?: false
                     try {
-                        mediaPlayer?.seekTo(ms.coerceAtLeast(0))
+                        val mp = mediaPlayer
+                        if (mp != null) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                mp.seekTo(
+                                    ms,
+                                    if (fast) MediaPlayer.SEEK_CLOSEST_SYNC else MediaPlayer.SEEK_CLOSEST
+                                )
+                            } else {
+                                mp.seekTo(ms.toInt())
+                            }
+                        }
                         result.success(null)
                     } catch (e: Exception) {
                         result.error("SEEK_ERR", e.message, null)
@@ -280,7 +301,8 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     launchSystemSavePicker(srcPath, suggestedName, mimeType, result)
                 }
                 "listMediaStoreFiles" -> {
-                    listMediaStoreFiles(result)
+                    val modifiedAfterSec = (call.argument<Number>("modifiedAfterSec"))?.toLong()
+                    listMediaStoreFiles(modifiedAfterSec, result)
                 }
                 "pickVisualImage" -> {
                     launchPickVisualImage(result)
@@ -293,9 +315,74 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     val maxDim = call.argument<Int>("maxDim") ?: 2560
                     decodeHeicToJpg(path, maxDim, result)
                 }
+                // Full Folder Access / Android/data & SAF virtual FS bridge
+                "getFullAccessStatus" -> {
+                    ioExecutor.execute { getFullAccessStatus(result) }
+                }
+                "listAndroidDataTargets" -> {
+                    val kind = call.argument<String>("kind") ?: "data"
+                    ioExecutor.execute { listAndroidDataTargets(kind, result) }
+                }
+                "requestSafTreeForPath" -> {
+                    val targetRelPath = call.argument<String>("targetRelPath") ?: ""
+                    launchRequestSafTreeForPath(targetRelPath, result)
+                }
+                "openSystemDocumentsUi" -> {
+                    val targetRelPath = call.argument<String>("targetRelPath") ?: "Android/data"
+                    openSystemDocumentsUi(targetRelPath, result)
+                }
+                "listPersistedSafTrees" -> {
+                    result.success(listPersistedSafTrees())
+                }
+                "releaseSafTree" -> {
+                    val treeUri = call.argument<String>("treeUri") ?: ""
+                    releaseSafTree(treeUri, result)
+                }
+                "listSafChildren" -> {
+                    val treeUri = call.argument<String>("treeUri") ?: ""
+                    val parentDocId = call.argument<String>("parentDocId")
+                    ioExecutor.execute { listSafChildren(treeUri, parentDocId, result) }
+                }
+                "materializeSafDocument" -> {
+                    val treeUri = call.argument<String>("treeUri") ?: ""
+                    val docId = call.argument<String>("docId") ?: ""
+                    val displayName = call.argument<String>("displayName") ?: "file"
+                    ioExecutor.execute { materializeSafDocument(treeUri, docId, displayName, result) }
+                }
+                "safCreateFolder" -> {
+                    val treeUri = call.argument<String>("treeUri") ?: ""
+                    val parentDocId = call.argument<String>("parentDocId")
+                    val name = call.argument<String>("name") ?: ""
+                    ioExecutor.execute { safCreateFolder(treeUri, parentDocId, name, result) }
+                }
+                "safDeleteDocument" -> {
+                    val treeUri = call.argument<String>("treeUri") ?: ""
+                    val docId = call.argument<String>("docId") ?: ""
+                    ioExecutor.execute { safDeleteDocument(treeUri, docId, result) }
+                }
+                "safRenameDocument" -> {
+                    val treeUri = call.argument<String>("treeUri") ?: ""
+                    val docId = call.argument<String>("docId") ?: ""
+                    val newName = call.argument<String>("newName") ?: ""
+                    ioExecutor.execute { safRenameDocument(treeUri, docId, newName, result) }
+                }
+                "safCopyToLocal" -> {
+                    val treeUri = call.argument<String>("treeUri") ?: ""
+                    val docId = call.argument<String>("docId") ?: ""
+                    val destPath = call.argument<String>("destPath") ?: ""
+                    ioExecutor.execute { safCopyToLocal(treeUri, docId, destPath, result) }
+                }
+                "safUploadFromLocal" -> {
+                    val treeUri = call.argument<String>("treeUri") ?: ""
+                    val parentDocId = call.argument<String>("parentDocId")
+                    val sourcePath = call.argument<String>("sourcePath") ?: ""
+                    val mime = call.argument<String>("mime")
+                    ioExecutor.execute { safUploadFromLocal(treeUri, parentDocId, sourcePath, mime, result) }
+                }
                 else -> result.notImplemented()
             }
         }
+
         val engine = PdfProEngine(this)
         pdfProEngine = engine
         val pch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.viewall/pdf_pro")
@@ -307,6 +394,17 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                 result.notImplemented()
             }
         }
+
+        val arcCh = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.viewall/archive")
+        archiveChannel = arcCh
+        val arcEng = ArchiveEngine(this, arcCh)
+        archiveEngine = arcEng
+        arcCh.setMethodCallHandler { call, result ->
+            if (!arcEng.handle(call, result)) {
+                result.notImplemented()
+            }
+        }
+
         registerVolumeReceivers()
     }
 
@@ -369,7 +467,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun listMediaStoreFiles(result: MethodChannel.Result) {
+    private fun listMediaStoreFiles(modifiedAfterSec: Long?, result: MethodChannel.Result) {
         scanExecutor.execute {
             val out = ArrayList<Map<String, Any>>()
             try {
@@ -379,8 +477,15 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     MediaStore.Files.FileColumns.SIZE,
                     MediaStore.Files.FileColumns.DATE_MODIFIED
                 )
-                val selection = "${MediaStore.Files.FileColumns.DATA} IS NOT NULL AND ${MediaStore.Files.FileColumns.SIZE} > 0"
-                contentResolver.query(uri, projection, selection, null, null)?.use { cursor ->
+                val selection = if (modifiedAfterSec != null && modifiedAfterSec > 0L) {
+                    "${MediaStore.Files.FileColumns.DATA} IS NOT NULL AND ${MediaStore.Files.FileColumns.SIZE} > 0 AND ${MediaStore.Files.FileColumns.DATE_MODIFIED} >= ?"
+                } else {
+                    "${MediaStore.Files.FileColumns.DATA} IS NOT NULL AND ${MediaStore.Files.FileColumns.SIZE} > 0"
+                }
+                val selArgs = if (modifiedAfterSec != null && modifiedAfterSec > 0L) {
+                    arrayOf(modifiedAfterSec.toString())
+                } else null
+                contentResolver.query(uri, projection, selection, selArgs, null)?.use { cursor ->
                     val dataIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
                     val sizeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
                     val modIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
@@ -470,6 +575,437 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
             return if (File(candidate).exists()) candidate else null
         } catch (_: Exception) {
             return null
+        }
+    }
+
+    // ───────────────────────── Full Access / Android/data & SAF Virtual FS ─────────────────────────
+
+    private fun canReadDirDirectly(path: String): Boolean {
+        return try {
+            val d = File(path)
+            if (!d.exists() || !d.isDirectory) return false
+            val list = d.list()
+            list != null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun getFullAccessStatus(result: MethodChannel.Result) {
+        val allFiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+        val base = Environment.getExternalStorageDirectory().absolutePath
+        val dataReadable = canReadDirDirectly("$base/Android/data")
+        val obbReadable = canReadDirDirectly("$base/Android/obb")
+        val treesCount = try { contentResolver.persistedUriPermissions.size } catch (_: Exception) { 0 }
+        mainHandler.post {
+            result.success(
+                mapOf(
+                    "sdkInt" to Build.VERSION.SDK_INT,
+                    "allFilesGranted" to allFiles,
+                    "directAndroidDataReadable" to dataReadable,
+                    "directAndroidObbReadable" to obbReadable,
+                    "persistedTreesCount" to treesCount
+                )
+            )
+        }
+    }
+
+    private fun listPersistedSafTrees(): List<Map<String, Any>> {
+        val out = ArrayList<Map<String, Any>>()
+        try {
+            for (perm in contentResolver.persistedUriPermissions) {
+                val uriStr = perm.uri.toString()
+                val docId = try { DocumentsContract.getTreeDocumentId(perm.uri) } catch (_: Exception) { "" }
+                out.add(
+                    mapOf(
+                        "treeUri" to uriStr,
+                        "docId" to docId,
+                        "canRead" to perm.isReadPermission,
+                        "canWrite" to perm.isWritePermission
+                    )
+                )
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
+    private fun releaseSafTree(treeUriStr: String, result: MethodChannel.Result) {
+        try {
+            val uri = Uri.parse(treeUriStr)
+            contentResolver.releasePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+            result.success(true)
+        } catch (_: Exception) {
+            result.success(false)
+        }
+    }
+
+    private fun drawableToBitmap(d: Drawable, size: Int = 64): Bitmap {
+        if (d is BitmapDrawable && d.bitmap != null) {
+            return Bitmap.createScaledBitmap(d.bitmap, size, size, true)
+        }
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        d.setBounds(0, 0, size, size)
+        d.draw(c)
+        return bmp
+    }
+
+    private fun listAndroidDataTargets(kindRaw: String, result: MethodChannel.Result) {
+        val kind = if (kindRaw == "obb") "obb" else "data"
+        val base = Environment.getExternalStorageDirectory().absolutePath
+        val iconCacheDir = File(cacheDir, "app_icons").apply { mkdirs() }
+        val persistedMap = HashMap<String, String>()
+        var rootTreeUri: String? = null
+        val rootDocIdTarget = "primary:Android/$kind"
+        try {
+            for (perm in contentResolver.persistedUriPermissions) {
+                if (!perm.isReadPermission) continue
+                val docId = try { DocumentsContract.getTreeDocumentId(perm.uri) } catch (_: Exception) { continue }
+                val normId = docId.trimEnd('/')
+                persistedMap[normId] = perm.uri.toString()
+                if (normId.equals(rootDocIdTarget, ignoreCase = true) || normId.equals("primary:Android", ignoreCase = true) || normId == "primary:") {
+                    rootTreeUri = perm.uri.toString()
+                }
+            }
+        } catch (_: Exception) {}
+
+        val apps = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getInstalledApplications(0)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val out = ArrayList<Map<String, Any>>()
+        val directRootReadable = canReadDirDirectly("$base/Android/$kind")
+
+        for (ai in apps) {
+            val pkg = ai.packageName
+            val relPath = "Android/$kind/$pkg"
+            val absPath = "$base/$relPath"
+            val isSys = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+            val folderExists = File(absPath).exists()
+            val mediaExists = File("$base/Android/media/$pkg").exists()
+            val directReadable = folderExists && canReadDirDirectly(absPath)
+            val specificTree = persistedMap["primary:$relPath"] ?: rootTreeUri
+            val isGranted = directReadable || !specificTree.isNullOrBlank()
+
+            // Show user apps, granted apps, apps with media/data dirs, or well-known messaging/file apps
+            if (isSys && !folderExists && !mediaExists && specificTree.isNullOrBlank() &&
+                !pkg.contains("whatsapp") && !pkg.contains("telegram") && !pkg.contains("facebook") &&
+                !pkg.contains("instagram") && !pkg.contains("chrome") && !pkg.contains("sec.android")
+            ) {
+                continue
+            }
+
+            val label = try {
+                packageManager.getApplicationLabel(ai).toString().ifBlank { pkg }
+            } catch (_: Exception) {
+                pkg
+            }
+
+            val iconFile = File(iconCacheDir, "${pkg.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.png")
+            val iconPath = if (iconFile.exists() && iconFile.length() > 0L) {
+                iconFile.absolutePath
+            } else {
+                try {
+                    val bmp = drawableToBitmap(packageManager.getApplicationIcon(ai), 64)
+                    FileOutputStream(iconFile).use { fos ->
+                        bmp.compress(Bitmap.CompressFormat.PNG, 88, fos)
+                    }
+                    bmp.recycle()
+                    iconFile.absolutePath
+                } catch (_: Exception) {
+                    ""
+                }
+            }
+
+            out.add(
+                mapOf(
+                    "packageName" to pkg,
+                    "label" to label,
+                    "iconPath" to iconPath,
+                    "targetRelPath" to relPath,
+                    "absPath" to absPath,
+                    "folderExists" to folderExists,
+                    "directReadable" to directReadable,
+                    "safTreeUri" to (specificTree ?: ""),
+                    "isGranted" to isGranted,
+                    "isSystemApp" to isSys,
+                    "rootTreeReadable" to (directRootReadable || !rootTreeUri.isNullOrBlank())
+                )
+            )
+        }
+
+        out.sortWith(
+            compareByDescending<Map<String, Any>> { it["isGranted"] == true }
+                .thenByDescending { it["isSystemApp"] == false }
+                .thenBy { ((it["label"] as? String) ?: "").lowercase(Locale.ROOT) }
+        )
+
+        mainHandler.post { result.success(out) }
+    }
+
+    private fun launchRequestSafTreeForPath(targetRelPath: String, result: MethodChannel.Result) {
+        if (pendingSafTreeGrantResult != null) {
+            result.error("BUSY", "SAF permission picker already open", null)
+            return
+        }
+        try {
+            val clean = targetRelPath.trim('/').replace('\\', '/')
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && clean.isNotEmpty()) {
+                    val initUri = DocumentsContract.buildDocumentUri(
+                        "com.android.externalstorage.documents",
+                        "primary:$clean"
+                    )
+                    putExtra(DocumentsContract.EXTRA_INITIAL_URI, initUri)
+                }
+            }
+            pendingSafTreeGrantResult = result
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, reqGrantSafTree)
+        } catch (e: Exception) {
+            pendingSafTreeGrantResult = null
+            result.error("SAF_GRANT_ERR", e.message, null)
+        }
+    }
+
+    private fun openSystemDocumentsUi(targetRelPath: String, result: MethodChannel.Result) {
+        val clean = targetRelPath.trim('/').ifEmpty { "Android/data" }
+        val docUri = DocumentsContract.buildDocumentUri(
+            "com.android.externalstorage.documents",
+            "primary:$clean"
+        )
+        for (pkg in listOf("com.google.android.documentsui", "com.android.documentsui")) {
+            try {
+                val i = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(docUri, "vnd.android.document/directory")
+                    setPackage(pkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(i)
+                result.success(true)
+                return
+            } catch (_: Exception) {}
+        }
+        try {
+            val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    putExtra(DocumentsContract.EXTRA_INITIAL_URI, docUri)
+                }
+            }
+            startActivity(i)
+            result.success(true)
+        } catch (e: Exception) {
+            result.error("DOCS_UI_ERR", e.message, null)
+        }
+    }
+
+    private fun listSafChildren(treeUriStr: String, parentDocIdRaw: String?, result: MethodChannel.Result) {
+        try {
+            val treeUri = Uri.parse(treeUriStr)
+            val parentDocId = if (!parentDocIdRaw.isNullOrBlank()) parentDocIdRaw else DocumentsContract.getTreeDocumentId(treeUri)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+            val proj = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED
+            )
+            val out = ArrayList<Map<String, Any>>()
+            contentResolver.query(childrenUri, proj, null, null, null)?.use { c ->
+                val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                val modIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                while (c.moveToNext()) {
+                    val docId = if (idIdx >= 0) c.getString(idIdx) ?: continue else continue
+                    val name = if (nameIdx >= 0) c.getString(nameIdx) ?: docId else docId
+                    val mime = if (mimeIdx >= 0) c.getString(mimeIdx) ?: "" else ""
+                    val sz = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else 0L
+                    val mod = if (modIdx >= 0 && !c.isNull(modIdx)) c.getLong(modIdx) else 0L
+                    out.add(
+                        mapOf(
+                            "docId" to docId,
+                            "name" to name,
+                            "mime" to mime,
+                            "isDir" to (mime == DocumentsContract.Document.MIME_TYPE_DIR),
+                            "size" to sz,
+                            "modifiedMs" to mod
+                        )
+                    )
+                }
+            }
+            mainHandler.post { result.success(out) }
+        } catch (e: Exception) {
+            mainHandler.post { result.error("SAF_LIST_ERR", e.message, null) }
+        }
+    }
+
+    private fun sha1Short(s: String): String {
+        return MessageDigest.getInstance("SHA-1").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }.take(14)
+    }
+
+    private fun materializeSafDocument(
+        treeUriStr: String,
+        docId: String,
+        displayName: String,
+        result: MethodChannel.Result
+    ) {
+        try {
+            val treeUri = Uri.parse(treeUriStr)
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            val safeName = displayName.replace(Regex("[/\\\\:*?\"<>|]"), "_").ifBlank { "file" }
+            val dir = File(cacheDir, "saf_live/${sha1Short("$treeUriStr|$docId")}").apply { mkdirs() }
+            val outFile = File(dir, safeName)
+
+            var remoteMod = 0L
+            var remoteSize = -1L
+            try {
+                contentResolver.query(
+                    docUri,
+                    arrayOf(DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED),
+                    null,
+                    null,
+                    null
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        if (!c.isNull(0)) remoteSize = c.getLong(0)
+                        if (!c.isNull(1)) remoteMod = c.getLong(1)
+                    }
+                }
+            } catch (_: Exception) {}
+
+            if (outFile.exists() && outFile.length() > 0L &&
+                (remoteSize < 0L || outFile.length() == remoteSize) &&
+                (remoteMod <= 0L || outFile.lastModified() >= remoteMod)
+            ) {
+                mainHandler.post { result.success(outFile.absolutePath) }
+                return
+            }
+
+            contentResolver.openInputStream(docUri)?.use { inp ->
+                FileOutputStream(outFile).use { fos ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        val r = inp.read(buf)
+                        if (r <= 0) break
+                        fos.write(buf, 0, r)
+                    }
+                    fos.flush()
+                }
+            } ?: throw IllegalStateException("Cannot open SAF input stream")
+            mainHandler.post { result.success(outFile.absolutePath) }
+        } catch (e: Exception) {
+            mainHandler.post { result.error("SAF_MAT_ERR", e.message, null) }
+        }
+    }
+
+    private fun safCreateFolder(treeUriStr: String, parentDocIdRaw: String?, name: String, result: MethodChannel.Result) {
+        try {
+            val treeUri = Uri.parse(treeUriStr)
+            val parentDocId = if (!parentDocIdRaw.isNullOrBlank()) parentDocIdRaw else DocumentsContract.getTreeDocumentId(treeUri)
+            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+            val created = DocumentsContract.createDocument(contentResolver, parentUri, DocumentsContract.Document.MIME_TYPE_DIR, name)
+            mainHandler.post { result.success(created != null) }
+        } catch (e: Exception) {
+            mainHandler.post { result.error("SAF_MKDIR_ERR", e.message, null) }
+        }
+    }
+
+    private fun safDeleteDocument(treeUriStr: String, docId: String, result: MethodChannel.Result) {
+        try {
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(Uri.parse(treeUriStr), docId)
+            val ok = DocumentsContract.deleteDocument(contentResolver, docUri)
+            mainHandler.post { result.success(ok) }
+        } catch (e: Exception) {
+            mainHandler.post { result.error("SAF_DEL_ERR", e.message, null) }
+        }
+    }
+
+    private fun safRenameDocument(treeUriStr: String, docId: String, newName: String, result: MethodChannel.Result) {
+        try {
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(Uri.parse(treeUriStr), docId)
+            val renamed = DocumentsContract.renameDocument(contentResolver, docUri, newName)
+            mainHandler.post { result.success(renamed != null) }
+        } catch (e: Exception) {
+            mainHandler.post { result.error("SAF_REN_ERR", e.message, null) }
+        }
+    }
+
+    private fun safCopyToLocal(treeUriStr: String, docId: String, destPath: String, result: MethodChannel.Result) {
+        try {
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(Uri.parse(treeUriStr), docId)
+            val dest = File(destPath)
+            dest.parentFile?.mkdirs()
+            contentResolver.openInputStream(docUri)?.use { inp ->
+                FileOutputStream(dest).use { fos ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        val r = inp.read(buf)
+                        if (r <= 0) break
+                        fos.write(buf, 0, r)
+                    }
+                    fos.flush()
+                }
+            } ?: throw IllegalStateException("Cannot read SAF source")
+            mainHandler.post { result.success(dest.absolutePath) }
+        } catch (e: Exception) {
+            mainHandler.post { result.error("SAF_COPY_LOCAL_ERR", e.message, null) }
+        }
+    }
+
+    private fun safUploadFromLocal(
+        treeUriStr: String,
+        parentDocIdRaw: String?,
+        sourcePath: String,
+        mimeRaw: String?,
+        result: MethodChannel.Result
+    ) {
+        try {
+            val src = File(sourcePath)
+            if (!src.exists()) throw IllegalStateException("Local file missing")
+            val treeUri = Uri.parse(treeUriStr)
+            val parentDocId = if (!parentDocIdRaw.isNullOrBlank()) parentDocIdRaw else DocumentsContract.getTreeDocumentId(treeUri)
+            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+            val mime = mimeRaw?.takeIf { it.isNotBlank() } ?: mimeForExtension(src.extension).ifBlank { "application/octet-stream" }
+            val created = DocumentsContract.createDocument(contentResolver, parentUri, mime, src.name)
+                ?: throw IllegalStateException("Could not create document in SAF folder")
+            contentResolver.openOutputStream(created)?.use { out ->
+                src.inputStream().use { inp ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        val r = inp.read(buf)
+                        if (r <= 0) break
+                        out.write(buf, 0, r)
+                    }
+                    out.flush()
+                }
+            } ?: throw IllegalStateException("Cannot write to SAF document")
+            mainHandler.post { result.success(true) }
+        } catch (e: Exception) {
+            mainHandler.post { result.error("SAF_UPLOAD_ERR", e.message, null) }
         }
     }
 
@@ -596,6 +1132,27 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                         )
                     } catch (_: Exception) {}
                     res.success(resolveTreeDirPath(uri))
+                } else {
+                    res.success(null)
+                }
+            }
+        } else if (requestCode == reqGrantSafTree) {
+            val res = pendingSafTreeGrantResult
+            pendingSafTreeGrantResult = null
+            val uri = data?.data
+            if (res != null) {
+                if (resultCode == Activity.RESULT_OK && uri != null) {
+                    try {
+                        val takeFlags = (data.flags) and (
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            )
+                        contentResolver.takePersistableUriPermission(
+                            uri,
+                            if (takeFlags != 0) takeFlags else Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    } catch (_: Exception) {}
+                    val docId = try { DocumentsContract.getTreeDocumentId(uri) } catch (_: Exception) { "" }
+                    res.success(mapOf("treeUri" to uri.toString(), "docId" to docId))
                 } else {
                     res.success(null)
                 }
@@ -759,20 +1316,24 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     // ───────────────────────── Native Video/Audio MediaPlayer ─────────────────────────
 
     private fun releaseMedia() {
-        try {
-            mediaPlayer?.stop()
-        } catch (_: Exception) {}
-        try {
-            mediaPlayer?.reset()
-            mediaPlayer?.release()
-        } catch (_: Exception) {}
+        val oldMp = mediaPlayer
         mediaPlayer = null
-        try {
-            surfaceProducer?.setCallback(null)
-            surfaceProducer?.release()
-        } catch (_: Exception) {}
+        val oldProd = surfaceProducer
         surfaceProducer = null
         currentIsVideo = false
+        if (oldProd != null) {
+            try {
+                oldProd.setCallback(null)
+                oldProd.release()
+            } catch (_: Exception) {}
+        }
+        if (oldMp != null) {
+            mediaExecutor.execute {
+                try { oldMp.stop() } catch (_: Exception) {}
+                try { oldMp.reset() } catch (_: Exception) {}
+                try { oldMp.release() } catch (_: Exception) {}
+            }
+        }
     }
 
     private fun openMedia(
@@ -787,89 +1348,101 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
             return
         }
         val replied = AtomicBoolean(false)
-        try {
-            val mp = MediaPlayer()
-            mediaPlayer = mp
-            currentIsVideo = isVideo
-            mp.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(if (isVideo) AudioAttributes.CONTENT_TYPE_MOVIE else AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            if (isVideo) {
-                val prod = flutterEngine.renderer.createSurfaceProducer()
-                surfaceProducer = prod
-                prod.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
-                    override fun onSurfaceAvailable() {
-                        try {
-                            mediaPlayer?.setSurface(prod.surface)
-                        } catch (_: Exception) {}
-                    }
+        val prod: TextureRegistry.SurfaceProducer? = if (isVideo) {
+            try {
+                flutterEngine.renderer.createSurfaceProducer()
+            } catch (e: Exception) {
+                result.error("SURFACE_ERR", e.message, null)
+                return
+            }
+        } else null
+        surfaceProducer = prod
+        currentIsVideo = isVideo
+        val surface = prod?.surface
+        if (prod != null) {
+            prod.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
+                override fun onSurfaceAvailable() {
+                    try {
+                        mediaPlayer?.setSurface(prod.surface)
+                    } catch (_: Exception) {}
+                }
 
-                    override fun onSurfaceCleanup() {
-                        try {
-                            mediaPlayer?.setSurface(null)
-                        } catch (_: Exception) {}
-                    }
-                })
-                mp.setSurface(prod.surface)
-                mp.setOnVideoSizeChangedListener { _, w, h ->
-                    if (w > 0 && h > 0) {
-                        try {
-                            surfaceProducer?.setSize(w, h)
-                        } catch (_: Exception) {}
-                        mainHandler.post {
-                            mediaChannel?.invokeMethod("onSize", mapOf("width" to w, "height" to h))
+                override fun onSurfaceCleanup() {
+                    try {
+                        mediaPlayer?.setSurface(null)
+                    } catch (_: Exception) {}
+                }
+            })
+        }
+
+        mediaExecutor.execute {
+            try {
+                val mp = MediaPlayer()
+                mediaPlayer = mp
+                mp.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(if (isVideo) AudioAttributes.CONTENT_TYPE_MOVIE else AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                if (isVideo && surface != null) {
+                    mp.setSurface(surface)
+                    mp.setOnVideoSizeChangedListener { _, w, h ->
+                        if (w > 0 && h > 0) {
+                            mainHandler.post {
+                                try {
+                                    if (surfaceProducer === prod) prod?.setSize(w, h)
+                                } catch (_: Exception) {}
+                                mediaChannel?.invokeMethod("onSize", mapOf("width" to w, "height" to h))
+                            }
                         }
                     }
                 }
-            }
-            mp.setOnPreparedListener { player ->
-                val w = if (isVideo) player.videoWidth else 0
-                val h = if (isVideo) player.videoHeight else 0
-                if (isVideo && w > 0 && h > 0) {
-                    try {
-                        surfaceProducer?.setSize(w, h)
-                    } catch (_: Exception) {}
-                }
-                try {
-                    player.start()
-                } catch (_: Exception) {}
-                if (replied.compareAndSet(false, true)) {
-                    mainHandler.post {
-                        result.success(
-                            mapOf(
-                                "textureId" to (surfaceProducer?.id() ?: -1L),
-                                "durationMs" to player.duration,
-                                "width" to w,
-                                "height" to h
+                mp.setOnPreparedListener { player ->
+                    if (mediaPlayer !== player) return@setOnPreparedListener
+                    val w = if (isVideo) player.videoWidth else 0
+                    val h = if (isVideo) player.videoHeight else 0
+                    try { player.start() } catch (_: Exception) {}
+                    if (replied.compareAndSet(false, true)) {
+                        mainHandler.post {
+                            if (isVideo && w > 0 && h > 0 && surfaceProducer === prod) {
+                                try { prod?.setSize(w, h) } catch (_: Exception) {}
+                            }
+                            result.success(
+                                mapOf(
+                                    "textureId" to (prod?.id() ?: -1L),
+                                    "durationMs" to player.duration,
+                                    "width" to w,
+                                    "height" to h
+                                )
                             )
-                        )
+                        }
                     }
                 }
-            }
-            mp.setOnCompletionListener {
-                mainHandler.post { mediaChannel?.invokeMethod("onComplete", null) }
-            }
-            mp.setOnErrorListener { _, what, extra ->
-                if (replied.compareAndSet(false, true)) {
-                    mainHandler.post {
-                        result.error("MEDIA_ERR", "MediaPlayer error ($what, $extra)", null)
+                mp.setOnCompletionListener {
+                    mainHandler.post { mediaChannel?.invokeMethod("onComplete", null) }
+                }
+                mp.setOnErrorListener { _, what, extra ->
+                    if (replied.compareAndSet(false, true)) {
+                        mainHandler.post {
+                            result.error("MEDIA_ERR", "MediaPlayer error ($what, $extra)", null)
+                        }
+                    } else {
+                        mainHandler.post {
+                            mediaChannel?.invokeMethod("onError", "MediaPlayer error ($what, $extra)")
+                        }
                     }
-                } else {
-                    mainHandler.post {
-                        mediaChannel?.invokeMethod("onError", "MediaPlayer error ($what, $extra)")
+                    true
+                }
+                mp.setDataSource(path)
+                mp.prepareAsync()
+            } catch (e: Exception) {
+                mainHandler.post {
+                    releaseMedia()
+                    if (replied.compareAndSet(false, true)) {
+                        result.error("OPEN_ERR", e.message, null)
                     }
                 }
-                true
-            }
-            mp.setDataSource(path)
-            mp.prepareAsync()
-        } catch (e: Exception) {
-            releaseMedia()
-            if (replied.compareAndSet(false, true)) {
-                result.error("OPEN_ERR", e.message, null)
             }
         }
     }
@@ -1631,8 +2204,12 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
         releaseMedia()
         thumbExecutor.shutdownNow()
         scanExecutor.shutdownNow()
+        ioExecutor.shutdownNow()
+        mediaExecutor.shutdownNow()
         pdfProEngine?.shutdown()
         pdfProEngine = null
+        archiveEngine?.shutdown()
+        archiveEngine = null
         speakSeq++
         pendingSpeak = null
         tts?.stop()

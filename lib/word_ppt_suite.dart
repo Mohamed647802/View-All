@@ -83,6 +83,10 @@ class _WordSuiteScreenState extends State<WordSuiteScreen> {
   StylusMode _sPenMode = StylusMode.navigate;
   int _pageTheme = 0;
   double _zoom = 1.0;
+  bool _overviewGridMode = false;
+  final Map<int, Offset> _pinchPtrs = {};
+  double _pinchStartDist = 0.0;
+  double _pinchStartZoom = 1.0;
   int _selectedIdx = 0;
   String _query = '';
   int _matchCursor = 0;
@@ -755,7 +759,7 @@ class _WordSuiteScreenState extends State<WordSuiteScreen> {
                   decoration: ri == 0 ? BoxDecoration(color: (_hexCol(b.tableHeaderHex) ?? Colors.blue).withValues(alpha: 0.22)) : null,
                   children: [
                     for (final cell in b.tableRows[ri])
-                      Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7), child: Text(cell, style: TextStyle(color: fg, fontSize: 13 * _zoom, fontWeight: ri == 0 ? FontWeight.w800 : FontWeight.w600))),
+                      Padding(padding: EdgeInsets.symmetric(horizontal: (10 * _zoom).clamp(2.5, 16.0).toDouble(), vertical: (7 * _zoom).clamp(2.0, 12.0).toDouble()), child: Text(cell, style: TextStyle(color: fg, fontSize: (13 * _zoom).clamp(3.5, 32.0).toDouble(), fontWeight: ri == 0 ? FontWeight.w800 : FontWeight.w600))),
                   ],
                 ),
             ],
@@ -771,7 +775,7 @@ class _WordSuiteScreenState extends State<WordSuiteScreen> {
         textAlign: align,
         style: TextStyle(
           fontFamily: b.fontFamily,
-          fontSize: (b.fontSize * _zoom).clamp(10, 54),
+          fontSize: (b.fontSize * _zoom).clamp(3.5, 54.0).toDouble(),
           fontWeight: (b.bold || b.isHeading) ? FontWeight.w800 : FontWeight.w600,
           fontStyle: b.italic ? FontStyle.italic : FontStyle.normal,
           decoration: TextDecoration.combine([if (b.underline) TextDecoration.underline, if (b.strike) TextDecoration.lineThrough]),
@@ -804,7 +808,7 @@ class _WordSuiteScreenState extends State<WordSuiteScreen> {
           textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
           style: TextStyle(
             fontFamily: b.fontFamily,
-            fontSize: (b.fontSize * _zoom).clamp(10, 54),
+            fontSize: (b.fontSize * _zoom).clamp(3.5, 54.0).toDouble(),
             fontWeight: (b.bold || b.isHeading) ? FontWeight.w800 : FontWeight.w600,
             fontStyle: b.italic ? FontStyle.italic : FontStyle.normal,
             decoration: TextDecoration.combine([if (b.underline) TextDecoration.underline, if (b.strike) TextDecoration.lineThrough]),
@@ -845,6 +849,11 @@ class _WordSuiteScreenState extends State<WordSuiteScreen> {
           if (_editing && _undo.isNotEmpty) IconButton(icon: const Icon(Icons.undo_rounded), onPressed: _doUndo),
           if (_editing && _redo.isNotEmpty) IconButton(icon: const Icon(Icons.redo_rounded), onPressed: _doRedo),
           IconButton(tooltip: _editing ? tr('وضع القراءة', 'Read mode') : tr('تعديل (شريط Word)', 'Edit ribbon'), icon: Icon(_editing ? Icons.visibility_rounded : Icons.edit_rounded), onPressed: () => setState(() => _editing = !_editing)),
+          IconButton(
+            tooltip: _overviewGridMode ? tr('العودة للقراءة', 'Back to reading') : tr('عرض الصفحات المصغرة', 'Overview pages grid'),
+            icon: Icon(_overviewGridMode ? Icons.article_rounded : Icons.grid_view_rounded),
+            onPressed: () => setState(() => _overviewGridMode = !_overviewGridMode),
+          ),
           IconButton(tooltip: tr('الفهرس', 'Outline'), icon: const Icon(Icons.toc_rounded), onPressed: _showOutlineSheet),
           IconButton(tooltip: t('search'), icon: const Icon(Icons.search), onPressed: () => setState(() => _searching = !_searching)),
           IconButton(tooltip: tr('حفظ باسم في...', 'Save as...'), icon: const Icon(Icons.save_as_rounded), onPressed: () => _save(saveAs: true)),
@@ -932,58 +941,191 @@ class _WordSuiteScreenState extends State<WordSuiteScreen> {
                           ]),
                       ]),
                     ),
-                  if (_editing) _buildWordRibbon(context),
+                  if (_editing && !_overviewGridMode) _buildWordRibbon(context),
                   Expanded(
-                    child: StylusSmartWorkspace(
-                      filePath: _savedPath ?? 'new_word',
-                      sectionKey: 'word_doc',
-                      barVisible: _sPenActive,
-                      mode: _sPenMode,
-                      onModeChanged: (m) => setState(() => _sPenMode = m),
-                      onCloseBar: () => setState(() => _sPenActive = false),
-                      child: AppScrollbar(
-                        builder: (_, ctrl) {
-                          final listView = ListView.builder(
-                            controller: ctrl,
-                            padding: EdgeInsets.all(_printLayout ? 28 : 16),
-                            itemCount: _blocks.length + (_headerText.isNotEmpty ? 1 : 0) + (_footerText.isNotEmpty ? 1 : 0),
-                            itemBuilder: (_, idx) {
-                              if (_headerText.isNotEmpty && idx == 0) {
-                                return Padding(padding: const EdgeInsets.only(bottom: 14), child: Text(_headerText, textAlign: TextAlign.center, style: TextStyle(fontSize: 11.5, color: fg.withValues(alpha: 0.55))));
+                    child: _overviewGridMode
+                        ? _buildWordOverviewGrid(context, bg, fg)
+                        : Listener(
+                            onPointerDown: (e) {
+                              _pinchPtrs[e.pointer] = e.position;
+                              if (_pinchPtrs.length == 2) {
+                                final pts = _pinchPtrs.values.toList();
+                                _pinchStartDist = (pts[0] - pts[1]).distance;
+                                _pinchStartZoom = _zoom;
                               }
-                              final bIdx = idx - (_headerText.isNotEmpty ? 1 : 0);
-                              if (bIdx >= _blocks.length) {
-                                return Padding(padding: const EdgeInsets.only(top: 18), child: Text(_footerText, textAlign: TextAlign.center, style: TextStyle(fontSize: 11.5, color: fg.withValues(alpha: 0.55))));
-                              }
-                              return _renderBlock(bIdx, fg, selectTextMode, hitSet.contains(bIdx));
                             },
-                          );
-                          if (!_printLayout) return ColoredBox(color: bg, child: listView);
-                          return Center(
-                            child: Container(
-                              constraints: BoxConstraints(maxWidth: _landscape ? 920 : 680),
-                              margin: const EdgeInsets.symmetric(vertical: 10, horizontal: 10),
-                              decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(4), boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.2), blurRadius: 12)]),
-                              child: listView,
+                            onPointerMove: (e) {
+                              if (!_pinchPtrs.containsKey(e.pointer)) return;
+                              _pinchPtrs[e.pointer] = e.position;
+                              if (_pinchPtrs.length == 2 && _pinchStartDist > 12) {
+                                final pts = _pinchPtrs.values.toList();
+                                final dist = (pts[0] - pts[1]).distance;
+                                final next = (_pinchStartZoom * (dist / _pinchStartDist)).clamp(0.25, 2.50).toDouble();
+                                if ((next - _zoom).abs() >= 0.01) setState(() => _zoom = next);
+                              }
+                            },
+                            onPointerUp: (e) {
+                              _pinchPtrs.remove(e.pointer);
+                              if (_pinchPtrs.length < 2) _pinchStartDist = 0.0;
+                            },
+                            onPointerCancel: (e) {
+                              _pinchPtrs.remove(e.pointer);
+                              if (_pinchPtrs.length < 2) _pinchStartDist = 0.0;
+                            },
+                            child: StylusSmartWorkspace(
+                              filePath: _savedPath ?? 'new_word',
+                              sectionKey: 'word_doc',
+                              barVisible: _sPenActive,
+                              mode: _sPenMode,
+                              onModeChanged: (m) => setState(() => _sPenMode = m),
+                              onCloseBar: () => setState(() => _sPenActive = false),
+                              child: AppScrollbar(
+                                builder: (_, ctrl) {
+                                  final listView = ListView.builder(
+                                    controller: ctrl,
+                                    padding: EdgeInsets.all(((_printLayout ? 28.0 : 16.0) * _zoom).clamp(6.0, 42.0).toDouble()),
+                                    itemCount: _blocks.length + (_headerText.isNotEmpty ? 1 : 0) + (_footerText.isNotEmpty ? 1 : 0),
+                                    itemBuilder: (_, idx) {
+                                      if (_headerText.isNotEmpty && idx == 0) {
+                                        return Padding(padding: EdgeInsets.only(bottom: (14 * _zoom).clamp(4.0, 22.0).toDouble()), child: Text(_headerText, textAlign: TextAlign.center, style: TextStyle(fontSize: (11.5 * _zoom).clamp(4.0, 20.0).toDouble(), color: fg.withValues(alpha: 0.55))));
+                                      }
+                                      final bIdx = idx - (_headerText.isNotEmpty ? 1 : 0);
+                                      if (bIdx >= _blocks.length) {
+                                        return Padding(padding: EdgeInsets.only(top: (18 * _zoom).clamp(4.0, 28.0).toDouble()), child: Text(_footerText, textAlign: TextAlign.center, style: TextStyle(fontSize: (11.5 * _zoom).clamp(4.0, 20.0).toDouble(), color: fg.withValues(alpha: 0.55))));
+                                      }
+                                      return _renderBlock(bIdx, fg, selectTextMode, hitSet.contains(bIdx));
+                                    },
+                                  );
+                                  if (!_printLayout) return ColoredBox(color: bg, child: listView);
+                                  final baseW = _landscape ? 920.0 : 680.0;
+                                  return Center(
+                                    child: Container(
+                                      constraints: BoxConstraints(maxWidth: (baseW * _zoom).clamp(170.0, 1800.0).toDouble()),
+                                      margin: const EdgeInsets.symmetric(vertical: 10, horizontal: 10),
+                                      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(4), boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.2), blurRadius: 12)]),
+                                      child: listView,
+                                    ),
+                                  );
+                                },
+                              ),
                             ),
-                          );
-                        },
-                      ),
-                    ),
+                          ),
                   ),
                   Container(
-                    height: 30,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    height: 36,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
                     color: Theme.of(context).colorScheme.surfaceContainerLow,
                     child: Row(children: [
                       Text('${_blocks.length} ${tr('عنصر', 'blocks')}', style: const TextStyle(fontSize: 11)),
                       const Spacer(),
-                      IconButton(padding: EdgeInsets.zero, icon: const Icon(Icons.zoom_out, size: 16), onPressed: () => setState(() => _zoom = (_zoom - 0.1).clamp(0.7, 2.0))),
+                      InkWell(
+                        onTap: () => setState(() => _zoom = _zoom <= 0.45 ? 1.0 : 0.35),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          child: Text(_zoom <= 0.45 ? '100%' : tr('نظرة عامة', 'Overview'), style: TextStyle(fontSize: 10.5, color: Theme.of(context).colorScheme.primary)),
+                        ),
+                      ),
+                      IconButton(padding: EdgeInsets.zero, constraints: const BoxConstraints(minWidth: 28, minHeight: 28), icon: const Icon(Icons.zoom_out, size: 16), onPressed: () => setState(() => _zoom = (_zoom - 0.1).clamp(0.25, 2.50).toDouble())),
+                      SizedBox(
+                        width: 84,
+                        child: Slider(min: 0.25, max: 2.50, value: _zoom.clamp(0.25, 2.50).toDouble(), onChanged: (v) => setState(() => _zoom = v)),
+                      ),
                       Text('${(_zoom * 100).round()}%', style: const TextStyle(fontSize: 11)),
-                      IconButton(padding: EdgeInsets.zero, icon: const Icon(Icons.zoom_in, size: 16), onPressed: () => setState(() => _zoom = (_zoom + 0.1).clamp(0.7, 2.0))),
+                      IconButton(padding: EdgeInsets.zero, constraints: const BoxConstraints(minWidth: 28, minHeight: 28), icon: const Icon(Icons.zoom_in, size: 16), onPressed: () => setState(() => _zoom = (_zoom + 0.1).clamp(0.25, 2.50).toDouble())),
                     ]),
                   ),
                 ]),
+    );
+  }
+
+  Widget _buildWordOverviewGrid(BuildContext context, Color bg, Color fg) {
+    final cs = Theme.of(context).colorScheme;
+    final pages = <List<(int idx, RichDocBlock b)>>[];
+    var cur = <(int idx, RichDocBlock b)>[];
+    for (var i = 0; i < _blocks.length; i++) {
+      final b = _blocks[i];
+      if (b.kind == 'pageBreak') {
+        if (cur.isNotEmpty) {
+          pages.add(cur);
+          cur = [];
+        }
+        continue;
+      }
+      cur.add((i, b));
+      if (cur.length >= 8) {
+        pages.add(cur);
+        cur = [];
+      }
+    }
+    if (cur.isNotEmpty) pages.add(cur);
+    if (pages.isEmpty) return Center(child: Text(tr('المستند فارغ', 'Document is empty')));
+
+    final w = MediaQuery.sizeOf(context).width;
+    final cols = w >= 900 ? 4 : (w >= 580 ? 3 : 2);
+    return GridView.builder(
+      padding: const EdgeInsets.all(12),
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: cols,
+        crossAxisSpacing: 10,
+        mainAxisSpacing: 10,
+        childAspectRatio: _landscape ? 1.32 : 0.72,
+      ),
+      itemCount: pages.length,
+      itemBuilder: (_, pi) {
+        final chunk = pages[pi];
+        final firstIdx = chunk.first.$1;
+        return InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: () {
+            setState(() {
+              _overviewGridMode = false;
+              _selectedIdx = firstIdx;
+            });
+            WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBlock(firstIdx));
+          },
+          child: Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: bg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: cs.outlineVariant),
+              boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.08), blurRadius: 5)],
+            ),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final entry in chunk.take(6))
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 3),
+                        child: Text(
+                          entry.$2.kind == 'table'
+                              ? '▦ ${tr('جدول', 'Table')} (${entry.$2.tableRows.length})'
+                              : (entry.$2.kind == 'image' ? '🖼 ${tr('صورة', 'Image')}' : entry.$2.text),
+                          maxLines: entry.$2.isHeading ? 1 : 2,
+                          overflow: TextOverflow.ellipsis,
+                          textDirection: (entry.$2.rtl ?? officeHasArabic(entry.$2.text)) ? TextDirection.rtl : TextDirection.ltr,
+                          style: TextStyle(
+                            color: fg,
+                            fontSize: entry.$2.isHeading ? 8.5 : 6.8,
+                            fontWeight: entry.$2.isHeading ? FontWeight.w800 : FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 4),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                decoration: BoxDecoration(color: cs.primaryContainer.withValues(alpha: 0.7), borderRadius: BorderRadius.circular(6)),
+                child: Text('${tr('صفحة', 'Page')} ${pi + 1}', textAlign: TextAlign.center, style: TextStyle(fontSize: 10, color: cs.primary)),
+              ),
+            ]),
+          ),
+        );
+      },
     );
   }
 }
@@ -1024,6 +1166,8 @@ class _PowerPointSuiteScreenState extends State<PowerPointSuiteScreen> {
   bool _editing = false;
   bool _dirty = false;
   bool _isLegacy = false;
+  bool _slideGridOverview = false;
+  double _slideZoom = 1.0;
   String? _savedPath;
   String? _error;
   final _notesCtrl = TextEditingController();
@@ -1351,6 +1495,11 @@ class _PowerPointSuiteScreenState extends State<PowerPointSuiteScreen> {
                 ? null
                 : () => Navigator.push(context, MaterialPageRoute(builder: (_) => PresentationPlayerScreen(title: _savedPath != null ? p.basename(_savedPath!) : tr('عرض', 'Slides'), slides: _slides, initialIndex: _activeIdx))),
           ),
+          IconButton(
+            tooltip: _slideGridOverview ? tr('العودة للشريحة', 'Back to slide') : tr('عرض كل الشرائح (شبكة)', 'Slide sorter overview'),
+            icon: Icon(_slideGridOverview ? Icons.slideshow_rounded : Icons.grid_view_rounded),
+            onPressed: () => setState(() => _slideGridOverview = !_slideGridOverview),
+          ),
           IconButton(tooltip: _editing ? tr('وضع العرض', 'View mode') : tr('تعديل الشرائح', 'Edit slides'), icon: Icon(_editing ? Icons.visibility_rounded : Icons.edit_rounded), onPressed: () => setState(() => _editing = !_editing)),
           IconButton(tooltip: tr('حفظ باسم في...', 'Save as...'), icon: const Icon(Icons.save_as_rounded), onPressed: () => _save(saveAs: true)),
           if (_editing) IconButton(tooltip: tr('حفظ', 'Save'), icon: const Icon(Icons.save_rounded, color: Color(0xFFD24726)), onPressed: () => _save(saveAs: false)),
@@ -1372,7 +1521,7 @@ class _PowerPointSuiteScreenState extends State<PowerPointSuiteScreen> {
               ? Center(child: Padding(padding: const EdgeInsets.all(20), child: Text('$_error', textAlign: TextAlign.center)))
               : Column(children: [
                   if (_savedPath != null) IncomingExternalFileBanner(filePath: _savedPath!, onSaved: (np) => setState(() => _savedPath = np)),
-                  if (_editing)
+                  if (_editing && !_slideGridOverview)
                     SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
@@ -1442,26 +1591,65 @@ class _PowerPointSuiteScreenState extends State<PowerPointSuiteScreen> {
                       ]),
                     ),
                   Expanded(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.all(14),
-                      child: Column(children: [
-                        _renderSlideCanvas(_slide, interactive: _editing),
-                        if (_editing)
-                          Padding(padding: const EdgeInsets.only(top: 10), child: Text(tr('اضغط على أي عنصر في الشريحة لتعديله أو تغييره', 'Tap any element on the slide to edit'), style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant))),
-                        const SizedBox(height: 12),
-                        TextField(
-                          controller: _notesCtrl,
-                          readOnly: !_editing,
-                          maxLines: 3,
-                          decoration: InputDecoration(labelText: tr('ملاحظات المتحدث (Speaker Notes)', 'Speaker Notes'), border: const OutlineInputBorder()),
-                          onChanged: (v) {
-                            _slide.speakerNotes = v;
-                            _dirty = true;
-                          },
+                    child: _slideGridOverview
+                        ? _buildSlideSorterGrid(context)
+                        : SingleChildScrollView(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(children: [
+                              LayoutBuilder(builder: (_, bc) {
+                                final w = math.max(120.0, bc.maxWidth * _slideZoom);
+                                final canvas = SizedBox(width: w, child: _renderSlideCanvas(_slide, interactive: _editing));
+                                if (_slideZoom <= 1.0) return Center(child: canvas);
+                                return SingleChildScrollView(scrollDirection: Axis.horizontal, child: canvas);
+                              }),
+                              if (_editing)
+                                Padding(padding: const EdgeInsets.only(top: 10), child: Text(tr('اضغط على أي عنصر في الشريحة لتعديله أو تغييره', 'Tap any element on the slide to edit'), style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant))),
+                              const SizedBox(height: 12),
+                              TextField(
+                                controller: _notesCtrl,
+                                readOnly: !_editing,
+                                maxLines: 3,
+                                decoration: InputDecoration(labelText: tr('ملاحظات المتحدث (Speaker Notes)', 'Speaker Notes'), border: const OutlineInputBorder()),
+                                onChanged: (v) {
+                                  _slide.speakerNotes = v;
+                                  _dirty = true;
+                                },
+                              ),
+                            ]),
+                          ),
+                  ),
+                  if (!_slideGridOverview)
+                    Container(
+                      height: 34,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      color: cs.surfaceContainerLow,
+                      child: Row(children: [
+                        Text('${_activeIdx + 1}/${_slides.length}', style: const TextStyle(fontSize: 11)),
+                        const Spacer(),
+                        IconButton(
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                          icon: const Icon(Icons.zoom_out, size: 16),
+                          onPressed: () => setState(() => _slideZoom = (_slideZoom - 0.15).clamp(0.30, 2.00).toDouble()),
+                        ),
+                        SizedBox(
+                          width: 90,
+                          child: Slider(
+                            min: 0.30,
+                            max: 2.00,
+                            value: _slideZoom.clamp(0.30, 2.00).toDouble(),
+                            onChanged: (v) => setState(() => _slideZoom = v),
+                          ),
+                        ),
+                        Text('${(_slideZoom * 100).round()}%', style: const TextStyle(fontSize: 11)),
+                        IconButton(
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                          icon: const Icon(Icons.zoom_in, size: 16),
+                          onPressed: () => setState(() => _slideZoom = (_slideZoom + 0.15).clamp(0.30, 2.00).toDouble()),
                         ),
                       ]),
                     ),
-                  ),
                   Container(
                     height: 92,
                     color: cs.surfaceContainerHighest,
@@ -1480,7 +1668,10 @@ class _PowerPointSuiteScreenState extends State<PowerPointSuiteScreen> {
                         final sel = i == _activeIdx;
                         return InkWell(
                           onTap: () {
-                            setState(() => _activeIdx = i);
+                            setState(() {
+                              _activeIdx = i;
+                              _slideGridOverview = false;
+                            });
                             _syncNotes();
                           },
                           child: Container(
@@ -1500,6 +1691,54 @@ class _PowerPointSuiteScreenState extends State<PowerPointSuiteScreen> {
                     ),
                   ),
                 ]),
+    );
+  }
+
+  Widget _buildSlideSorterGrid(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final w = MediaQuery.sizeOf(context).width;
+    final cols = w >= 920 ? 4 : (w >= 600 ? 3 : 2);
+    return GridView.builder(
+      padding: const EdgeInsets.all(12),
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: cols,
+        crossAxisSpacing: 10,
+        mainAxisSpacing: 10,
+        childAspectRatio: 16 / 10.5,
+      ),
+      itemCount: _slides.length,
+      itemBuilder: (_, i) {
+        final sel = i == _activeIdx;
+        return InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: () {
+            setState(() {
+              _activeIdx = i;
+              _slideGridOverview = false;
+            });
+            _syncNotes();
+          },
+          child: Container(
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: sel ? const Color(0xFFD24726) : cs.outlineVariant, width: sel ? 2.4 : 1),
+            ),
+            child: Stack(children: [
+              Positioned.fill(child: _renderSlideCanvas(_slides[i])),
+              Positioned(
+                bottom: 4,
+                right: 4,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(color: sel ? const Color(0xFFD24726) : Colors.black54, borderRadius: BorderRadius.circular(6)),
+                  child: Text('${i + 1}', style: const TextStyle(color: Colors.white, fontSize: 10.5)),
+                ),
+              ),
+            ]),
+          ),
+        );
+      },
     );
   }
 }

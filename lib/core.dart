@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:ui' show PointerDeviceKind;
 import 'package:path_provider/path_provider.dart';
 import 'package:flutter/foundation.dart';
@@ -7,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'pdf_tabs_session.dart';
 
 enum FType { pdf, image, video, audio, office, code, archive, book, apk, other }
 
@@ -31,6 +33,8 @@ const _extToType = <String, FType>{
   'toml': FType.code, 'ini': FType.code, 'sql': FType.code,
   'zip': FType.archive, 'rar': FType.archive, '7z': FType.archive,
   'tar': FType.archive, 'gz': FType.archive, 'tgz': FType.archive,
+  'bz2': FType.archive, 'tbz2': FType.archive, 'xz': FType.archive,
+  'txz': FType.archive, 'cbr': FType.archive, 'cbz': FType.archive,
   'epub': FType.book,
   'apk': FType.apk,
 };
@@ -78,32 +82,88 @@ class FInfo {
   FInfo(this.path, this.size, this.modified);
 }
 
-List<FInfo>? _cachedIndexRef;
-Map<String, FInfo>? _cachedIndexByPath;
-Map<FType, int>? _cachedIndexCounts;
+class IndexedCatalog {
+  final Map<String, FInfo> byPath;
+  final Map<FType, List<FInfo>> byType;
+  final Map<FType, int> counts;
+  final Map<String, List<FInfo>> byParent;
+  final Map<String, List<String>> subdirsByParent;
 
-Map<String, FInfo> indexMapByPath() {
-  final cur = index.value;
-  if (cur == null) return const {};
-  if (!identical(cur, _cachedIndexRef) || _cachedIndexByPath == null) {
-    _cachedIndexRef = cur;
-    _cachedIndexByPath = {for (final f in cur) f.path: f};
-    _cachedIndexCounts = null;
-  }
-  return _cachedIndexByPath!;
+  const IndexedCatalog({
+    required this.byPath,
+    required this.byType,
+    required this.counts,
+    required this.byParent,
+    required this.subdirsByParent,
+  });
+
+  static final empty = IndexedCatalog(
+    byPath: const {},
+    byType: {for (final ft in FType.values) ft: const []},
+    counts: {for (final ft in FType.values) ft: 0},
+    byParent: const {},
+    subdirsByParent: const {},
+  );
 }
 
+List<FInfo>? _cachedIndexRef;
+IndexedCatalog? _cachedCatalog;
+
+IndexedCatalog currentCatalog() {
+  final cur = index.value;
+  if (cur == null || cur.isEmpty) return IndexedCatalog.empty;
+  if (!identical(cur, _cachedIndexRef) || _cachedCatalog == null) {
+    final byPath = <String, FInfo>{};
+    final byType = <FType, List<FInfo>>{for (final ft in FType.values) ft: <FInfo>[]};
+    final byParent = <String, List<FInfo>>{};
+    final subdirSets = <String, Set<String>>{};
+
+    for (final f in cur) {
+      byPath[f.path] = f;
+      byType[f.type]!.add(f);
+      final dir = p.dirname(f.path);
+      (byParent[dir] ??= <FInfo>[]).add(f);
+      // Track immediate child directory names up the tree so folder views render in 0ms
+      var child = dir;
+      for (var depth = 0; depth < 8; depth++) {
+        final parent = p.dirname(child);
+        if (parent == child || parent.length < 4) break;
+        final set = (subdirSets[parent] ??= <String>{});
+        if (!set.add(child)) break;
+        child = parent;
+      }
+    }
+
+    final counts = <FType, int>{
+      for (final ft in FType.values) ft: byType[ft]!.length,
+    };
+    final subdirsByParent = <String, List<String>>{
+      for (final e in subdirSets.entries)
+        e.key: (e.value.toList()
+          ..sort((a, b) => p.basename(a).toLowerCase().compareTo(p.basename(b).toLowerCase()))),
+    };
+
+    _cachedIndexRef = cur;
+    _cachedCatalog = IndexedCatalog(
+      byPath: byPath,
+      byType: byType,
+      counts: counts,
+      byParent: byParent,
+      subdirsByParent: subdirsByParent,
+    );
+  }
+  return _cachedCatalog!;
+}
+
+Map<String, FInfo> indexMapByPath() => currentCatalog().byPath;
+
 Map<FType, int> indexCountsByType(List<FInfo> files) {
-  if (identical(files, _cachedIndexRef) && _cachedIndexCounts != null) {
-    return _cachedIndexCounts!;
+  if (identical(files, index.value)) {
+    return currentCatalog().counts;
   }
   final counts = <FType, int>{for (final ft in FType.values) ft: 0};
   for (final f in files) {
     counts[f.type] = (counts[f.type] ?? 0) + 1;
-  }
-  if (identical(files, index.value)) {
-    _cachedIndexRef = files;
-    _cachedIndexCounts = counts;
   }
   return counts;
 }
@@ -255,17 +315,21 @@ bool isHeicPath(String path) {
 
 final _heicDisplayCache = <String, String>{};
 
+int _lastMediaSyncSec = 0;
+Timer? _cacheSaveDebounce;
+
 /// Resolves a HEIC/HEIF image to a cached decoded JPEG via native Android ImageDecoder.
-/// Returns [path] unchanged for standard formats.
-Future<String> resolveHeicDisplayPath(String path, {int maxDim = 2560}) async {
-  if (!isHeicPath(path)) return path;
-  final key = '$path::$maxDim';
+/// Returns [path] unchanged for standard formats or when HEIC auto-decode is disabled.
+Future<String> resolveHeicDisplayPath(String path, {int? maxDim}) async {
+  if (!isHeicPath(path) || !AppState.heicAutoDecode.value) return path;
+  final dim = (maxDim ?? AppState.heicMaxDim.value).clamp(640, 4096).toInt();
+  final key = '$path::$dim';
   final cached = _heicDisplayCache[key];
   if (cached != null && File(cached).existsSync()) return cached;
   try {
     final decoded = await _filesChCore.invokeMethod<String>('decodeHeicToJpg', {
       'path': path,
-      'maxDim': maxDim,
+      'maxDim': dim,
     });
     if (decoded != null && decoded.isNotEmpty && File(decoded).existsSync()) {
       _heicDisplayCache[key] = decoded;
@@ -278,6 +342,15 @@ Future<String> resolveHeicDisplayPath(String path, {int maxDim = 2560}) async {
 Future<File> _indexCacheFile() async {
   final sup = await getApplicationSupportDirectory();
   return File(p.join(sup.path, 'va_index_cache_v1.tsv'));
+}
+
+Future<void> clearIndexDiskCache() async {
+  try {
+    final f = await _indexCacheFile();
+    if (await f.exists()) await f.delete();
+  } catch (_) {}
+  _heicDisplayCache.clear();
+  _lastMediaSyncSec = 0;
 }
 
 List<FInfo> _parseIndexCacheIsolate(String raw) {
@@ -296,6 +369,13 @@ List<FInfo> _parseIndexCacheIsolate(String raw) {
     out.add(FInfo(fp, sz, DateTime.fromMillisecondsSinceEpoch(ms)));
   }
   return out;
+}
+
+void _scheduleSaveIndexCache(List<FInfo> files) {
+  _cacheSaveDebounce?.cancel();
+  _cacheSaveDebounce = Timer(const Duration(milliseconds: 500), () {
+    unawaited(_saveIndexCache(files));
+  });
 }
 
 Future<void> _saveIndexCache(List<FInfo> files) async {
@@ -322,6 +402,7 @@ Future<void> _saveIndexCache(List<FInfo> files) async {
 /// Immediately hydrates `index` from the last verified disk cache (< 50 ms)
 /// so the UI renders instantly on launch before the accurate background scan finishes.
 Future<bool> loadIndexFromCacheFirst() async {
+  if (!AppState.fastStartupCache.value) return false;
   if (index.value != null) return true;
   try {
     final f = await _indexCacheFile();
@@ -358,7 +439,195 @@ void removePathsFromIndex(Iterable<String> removedPaths) {
   }).toList();
   if (next.length != cur.length) {
     index.value = next;
-    _saveIndexCache(next);
+    _scheduleSaveIndexCache(next);
+  }
+}
+
+/// Instantly renames a file or directory prefix inside the in-memory index (0 ms UI latency).
+void renamePathInIndex(String oldPath, String newPath) {
+  final cur = index.value;
+  if (cur == null || cur.isEmpty) return;
+  final normOld = oldPath.replaceAll(RegExp(r'/+$'), '');
+  final normNew = newPath.replaceAll(RegExp(r'/+$'), '');
+  if (normOld.isEmpty || normNew.isEmpty || normOld == normNew) return;
+  var changed = false;
+  final next = <FInfo>[];
+  for (final f in cur) {
+    if (f.path == normOld) {
+      changed = true;
+      next.add(FInfo(normNew, f.size, f.modified));
+    } else if (f.path.startsWith('$normOld/')) {
+      changed = true;
+      next.add(FInfo('$normNew${f.path.substring(normOld.length)}', f.size, f.modified));
+    } else {
+      next.add(f);
+    }
+  }
+  if (changed) {
+    index.value = next;
+    _scheduleSaveIndexCache(next);
+  }
+}
+
+List<FInfo> _scanSingleDirFilesIsolate(Map<String, dynamic> args) {
+  final dirPath = args['dir'] as String;
+  final includeHidden = args['includeHidden'] == true;
+  final out = <FInfo>[];
+  try {
+    final dir = Directory(dirPath);
+    if (!dir.existsSync()) return out;
+    for (final e in dir.listSync(followLinks: false)) {
+      if (e is! File) continue;
+      final n = p.basename(e.path);
+      if (!includeHidden && n.startsWith('.')) continue;
+      if (n.endsWith('.tmp') || n.contains('.va_bak_') || n.endsWith('.journal') || n.contains('.va_tmp')) continue;
+      try {
+        final s = e.statSync();
+        out.add(FInfo(e.path, s.size, s.modified));
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return out;
+}
+
+List<FInfo> _collectPathsIsolate(Map<String, dynamic> args) {
+  final paths = (args['paths'] as List).cast<String>();
+  final includeHidden = args['includeHidden'] == true;
+  final out = <FInfo>[];
+  final seen = <String>{};
+  void walk(Directory d) {
+    try {
+      for (final e in d.listSync(followLinks: false)) {
+        final n = p.basename(e.path);
+        if (!includeHidden && n.startsWith('.')) continue;
+        if (n.endsWith('.tmp') || n.contains('.va_bak_') || n.endsWith('.journal') || n.contains('.va_tmp')) continue;
+        if (e is Directory) {
+          if (_skipNoisyDirs.contains(n.toLowerCase())) continue;
+          walk(e);
+        } else if (e is File && seen.add(e.path)) {
+          try {
+            final s = e.statSync();
+            out.add(FInfo(e.path, s.size, s.modified));
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+  for (final raw in paths) {
+    final norm = raw.replaceAll(RegExp(r'/+$'), '');
+    if (norm.isEmpty) continue;
+    final t = FileSystemEntity.typeSync(norm, followLinks: false);
+    if (t == FileSystemEntityType.directory) {
+      walk(Directory(norm));
+    } else if (t == FileSystemEntityType.file && seen.add(norm)) {
+      try {
+        final s = File(norm).statSync();
+        out.add(FInfo(norm, s.size, s.modified));
+      } catch (_) {}
+    }
+  }
+  return out;
+}
+
+/// Scans only a single directory off-thread and patches `index` immediately (<20 ms).
+Future<void> refreshDirectoryInIndex(String dirPath) async {
+  final norm = dirPath.replaceAll(RegExp(r'/+$'), '');
+  if (norm.isEmpty) return;
+  final fresh = await compute(_scanSingleDirFilesIsolate, {
+    'dir': norm,
+    'includeHidden': AppState.showHiddenFiles.value,
+  });
+  final cur = index.value;
+  if (cur == null) return;
+  final byPath = <String, FInfo>{};
+  for (final f in cur) {
+    if (p.dirname(f.path) == norm) continue;
+    byPath[f.path] = f;
+  }
+  for (final f in fresh) {
+    byPath[f.path] = f;
+  }
+  final next = byPath.values.toList();
+  index.value = next;
+  _scheduleSaveIndexCache(next);
+}
+
+/// Merges newly created/extracted files or folders into `index` immediately (<25 ms).
+Future<void> upsertPathsInIndex(Iterable<String> paths) async {
+  final list = paths.where((e) => e.trim().isNotEmpty).toList();
+  if (list.isEmpty) return;
+  final fresh = await compute(_collectPathsIsolate, {
+    'paths': list,
+    'includeHidden': AppState.showHiddenFiles.value,
+  });
+  if (fresh.isEmpty) return;
+  final cur = index.value ?? const <FInfo>[];
+  final byPath = <String, FInfo>{for (final f in cur) f.path: f};
+  for (final f in fresh) {
+    byPath[f.path] = f;
+  }
+  final next = byPath.values.toList();
+  index.value = next;
+  _scheduleSaveIndexCache(next);
+}
+
+Future<void>? _activeDeltaLoad;
+
+/// Ultra-fast incremental refresh: queries only MediaStore files modified since last sync
+/// plus the currently open directory, typically finishing in <150 ms.
+Future<void> quickDeltaRefresh({String? activeDir}) async {
+  if (_activeDeltaLoad != null) return _activeDeltaLoad!;
+  if (index.value == null || _lastMediaSyncSec <= 0) {
+    return loadIndex(silent: true);
+  }
+  final job = () async {
+    indexRefreshing.value = true;
+    try {
+      final sinceSec = (_lastMediaSyncSec - 10).clamp(0, 9999999999).toInt();
+      final mediaFuture = _filesChCore
+          .invokeMethod<List<dynamic>>('listMediaStoreFiles', {'modifiedAfterSec': sinceSec})
+          .catchError((_) => null);
+      final dirFuture = (activeDir != null && activeDir.isNotEmpty)
+          ? refreshDirectoryInIndex(activeDir)
+          : Future<void>.value();
+
+      final raw = await mediaFuture;
+      await dirFuture;
+      if (raw != null && raw.isNotEmpty) {
+        final cur = index.value ?? const <FInfo>[];
+        final byPath = <String, FInfo>{for (final f in cur) f.path: f};
+        var changed = false;
+        for (final item in raw) {
+          if (item is Map) {
+            final fp = (item['path'] as String?) ?? '';
+            if (fp.isEmpty) continue;
+            final low = fp.toLowerCase();
+            if (low.contains('/.recentlydeleted/') || low.contains('/.viewalltrash/')) continue;
+            final sz = (item['size'] as num?)?.toInt() ?? 0;
+            final ms = (item['modifiedMs'] as num?)?.toInt() ?? 0;
+            final prev = byPath[fp];
+            if (prev == null || prev.size != sz || prev.modified.millisecondsSinceEpoch != ms) {
+              byPath[fp] = FInfo(fp, sz, DateTime.fromMillisecondsSinceEpoch(ms));
+              changed = true;
+            }
+          }
+        }
+        if (changed) {
+          final next = byPath.values.toList();
+          index.value = next;
+          _scheduleSaveIndexCache(next);
+        }
+      }
+      _lastMediaSyncSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    } finally {
+      indexRefreshing.value = false;
+    }
+  }();
+  _activeDeltaLoad = job;
+  try {
+    await job;
+  } finally {
+    _activeDeltaLoad = null;
   }
 }
 
@@ -381,7 +650,7 @@ Future<void> loadIndex({bool silent = false}) async {
 }
 
 Future<void> _runLoadIndex({required bool silent}) async {
-  if (index.value == null) {
+  if (index.value == null && AppState.fastStartupCache.value) {
     await loadIndexFromCacheFirst();
   }
   if (!silent && index.value == null) index.value = null;
@@ -394,7 +663,13 @@ Future<void> _runLoadIndex({required bool silent}) async {
     ];
     if (roots.isEmpty) roots.add(root);
 
-    final scanFuture = compute(scanAllVolumes, roots);
+    final scanStartedSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final scanFuture = scanAllVolumesParallel(
+      roots: roots,
+      includeHidden: AppState.showHiddenFiles.value,
+      includeAndroidData: AppState.includeAndroidDataInScan.value,
+      workers: AppState.parallelScanWorkers.value,
+    );
     final mediaStoreFuture = _filesChCore
         .invokeMethod<List<dynamic>>('listMediaStoreFiles')
         .catchError((_) => null);
@@ -417,8 +692,9 @@ Future<void> _runLoadIndex({required bool silent}) async {
         }
       }
     }
+    _lastMediaSyncSec = scanStartedSec;
     index.value = merged;
-    unawaited(_saveIndexCache(merged));
+    _scheduleSaveIndexCache(merged);
   } finally {
     indexRefreshing.value = false;
   }
@@ -451,58 +727,150 @@ const _skipNoisyDirs = <String>{
   '.viewalltrash',
 };
 
-List<FInfo> scanAllVolumes(List<String> roots) {
+List<FInfo> _scanSubtreesIsolate(Map<String, dynamic> cfg) {
+  final targets = (cfg['targets'] as List).cast<String>();
+  final includeHidden = cfg['includeHidden'] == true;
+  final includeAndroidData = cfg['includeAndroidData'] != false;
   final out = <FInfo>[];
   final seen = <String>{};
-  final uniqueRoots = <String>[];
-  for (final r in roots) {
-    final norm = r.replaceAll(RegExp(r'/+$'), '');
-    if (norm.isNotEmpty && !uniqueRoots.contains(norm)) uniqueRoots.add(norm);
-  }
-  for (final normRoot in uniqueRoots) {
+  final visitedDirs = <String>{};
+
+  void walk(Directory d, String normRoot) {
+    if (!visitedDirs.add(d.path)) return;
     final androidDir = '$normRoot/Android';
     final androidMedia = '$androidDir/media';
     final androidData = '$androidDir/data';
     final androidObb = '$androidDir/obb';
-    final visitedDirs = <String>{};
-    void walk(Directory d) {
-      if (!visitedDirs.add(d.path)) return;
-      try {
-        for (final e in d.listSync(followLinks: false)) {
-          final n = p.basename(e.path);
-          final lowerN = n.toLowerCase();
-          if (n.startsWith('.') ||
-              n.endsWith('.tmp') ||
-              n.contains('.va_bak_') ||
-              n.endsWith('.journal') ||
-              n.contains('.va_tmp')) {
-            continue;
-          }
-          if (e is Directory) {
-            if (_skipNoisyDirs.contains(lowerN)) continue;
-            final ep = e.path;
+    try {
+      for (final e in d.listSync(followLinks: false)) {
+        final n = p.basename(e.path);
+        final lowerN = n.toLowerCase();
+        if (!includeHidden && n.startsWith('.')) continue;
+        if (n.endsWith('.tmp') ||
+            n.contains('.va_bak_') ||
+            n.endsWith('.journal') ||
+            n.contains('.va_tmp')) {
+          continue;
+        }
+        if (e is Directory) {
+          if (_skipNoisyDirs.contains(lowerN)) continue;
+          final ep = e.path;
+          if (!includeAndroidData) {
             if (ep == androidData || ep == androidObb) continue;
             if (ep.startsWith('$androidDir/') &&
                 ep != androidMedia &&
                 !ep.startsWith('$androidMedia/')) {
               continue;
             }
-            walk(e);
-          } else if (e is File) {
-            if (seen.add(e.path)) {
-              try {
-                final s = e.statSync();
-                out.add(FInfo(e.path, s.size, s.modified));
-              } catch (_) {}
-            }
+          }
+          walk(e, normRoot);
+        } else if (e is File) {
+          if (seen.add(e.path)) {
+            try {
+              final s = e.statSync();
+              out.add(FInfo(e.path, s.size, s.modified));
+            } catch (_) {}
           }
         }
-      } catch (_) {}
-    }
+      }
+    } catch (_) {}
+  }
 
-    walk(Directory(normRoot));
+  for (final raw in targets) {
+    final idx = raw.indexOf('||');
+    final normRoot = idx > 0 ? raw.substring(0, idx) : raw;
+    final dirPath = idx > 0 ? raw.substring(idx + 2) : raw;
+    walk(Directory(dirPath), normRoot);
   }
   return out;
+}
+
+/// Parallel multi-isolate scanner across top-level folders of every mounted volume.
+Future<List<FInfo>> scanAllVolumesParallel({
+  required List<String> roots,
+  bool includeHidden = false,
+  bool includeAndroidData = true,
+  int workers = 4,
+}) async {
+  final uniqueRoots = <String>[];
+  for (final r in roots) {
+    final norm = r.replaceAll(RegExp(r'/+$'), '');
+    if (norm.isNotEmpty && !uniqueRoots.contains(norm)) uniqueRoots.add(norm);
+  }
+  final workerCount = workers.clamp(1, 6).toInt();
+  if (workerCount <= 1) {
+    return compute(scanAllVolumes, uniqueRoots);
+  }
+
+  final directFiles = <FInfo>[];
+  final subtrees = <String>[];
+  for (final normRoot in uniqueRoots) {
+    final androidDir = '$normRoot/Android';
+    final androidMedia = '$androidDir/media';
+    final androidData = '$androidDir/data';
+    final androidObb = '$androidDir/obb';
+    try {
+      for (final e in Directory(normRoot).listSync(followLinks: false)) {
+        final n = p.basename(e.path);
+        if (!includeHidden && n.startsWith('.')) continue;
+        if (n.endsWith('.tmp') || n.contains('.va_bak_') || n.endsWith('.journal') || n.contains('.va_tmp')) continue;
+        if (e is File) {
+          try {
+            final s = e.statSync();
+            directFiles.add(FInfo(e.path, s.size, s.modified));
+          } catch (_) {}
+        } else if (e is Directory) {
+          if (_skipNoisyDirs.contains(n.toLowerCase())) continue;
+          if (e.path == androidDir) {
+            if (Directory(androidMedia).existsSync()) subtrees.add('$normRoot||$androidMedia');
+            if (includeAndroidData) {
+              if (Directory(androidData).existsSync()) subtrees.add('$normRoot||$androidData');
+              if (Directory(androidObb).existsSync()) subtrees.add('$normRoot||$androidObb');
+            }
+            continue;
+          }
+          subtrees.add('$normRoot||${e.path}');
+        }
+      }
+    } catch (_) {
+      subtrees.add('$normRoot||$normRoot');
+    }
+  }
+
+  if (subtrees.isEmpty) return directFiles;
+  final bucketCount = workerCount.clamp(1, subtrees.length).toInt();
+  final buckets = List<List<String>>.generate(bucketCount, (_) => <String>[]);
+  for (var i = 0; i < subtrees.length; i++) {
+    buckets[i % bucketCount].add(subtrees[i]);
+  }
+
+  final results = await Future.wait([
+    for (final bucket in buckets)
+      Isolate.run(() => _scanSubtreesIsolate({
+            'targets': bucket,
+            'includeHidden': includeHidden,
+            'includeAndroidData': includeAndroidData,
+          })),
+  ]);
+
+  final seen = <String>{for (final f in directFiles) f.path};
+  final merged = <FInfo>[...directFiles];
+  for (final chunk in results) {
+    for (final f in chunk) {
+      if (seen.add(f.path)) merged.add(f);
+    }
+  }
+  return merged;
+}
+
+List<FInfo> scanAllVolumes(List<String> roots) {
+  return _scanSubtreesIsolate({
+    'targets': [
+      for (final r in roots) r.replaceAll(RegExp(r'/+$'), ''),
+    ].where((e) => e.isNotEmpty).toSet().toList(),
+    'includeHidden': false,
+    'includeAndroidData': true,
+  });
 }
 
 // ───────────────────────── Responsive / Tablet Helpers ─────────────────────────
@@ -642,6 +1010,39 @@ class AppState {
   static final videoControlsLtr = ValueNotifier<bool>(true);
   static final useTrashOnDelete = ValueNotifier<bool>(true);
   static final trashRetentionDays = ValueNotifier<int>(30);
+  // Navigation & Scrollbar (v2.3)
+  static final scrollbarEnabled = ValueNotifier<bool>(true);
+  static final scrollbarSide = ValueNotifier<int>(0); // 0=auto, 1=right, 2=left
+  static final scrollbarThumbScale = ValueNotifier<double>(1.25);
+  static final scrollbarShowBubble = ValueNotifier<bool>(true);
+  static final appNavPosition = ValueNotifier<int>(0); // 0=auto, 1=bottom, 2=right, 3=left
+  static final quickJumpSide = ValueNotifier<int>(0); // 0=same as scrollbar, 1=right, 2=left
+  static final selectionPreviewEnabled = ValueNotifier<bool>(true);
+  static final pinScrollOnSelect = ValueNotifier<bool>(true);
+  // Performance, Indexing & Full Folder Access (v2.3)
+  static final includeAndroidDataInScan = ValueNotifier<bool>(true);
+  static final fastStartupCache = ValueNotifier<bool>(true);
+  static final autoRefreshOnResume = ValueNotifier<bool>(true);
+  static final instantIncrementalRefresh = ValueNotifier<bool>(true);
+  static final parallelScanWorkers = ValueNotifier<int>(4);
+  static final thumbConcurrency = ValueNotifier<int>(4);
+  static final asyncFolderCounts = ValueNotifier<bool>(true);
+  // PDF Multi-Tabs (v2.3)
+  static final pdfMultiTabsEnabled = ValueNotifier<bool>(true);
+  static final pdfRememberOpenTabs = ValueNotifier<bool>(true);
+  static final pdfAlwaysShowTabBar = ValueNotifier<bool>(true);
+  static final pdfShowOpenTabsBanner = ValueNotifier<bool>(true);
+  static final pdfKeepAliveTabs = ValueNotifier<int>(3);
+  // Video, HEIC, Office Zoom & Archives (v2.3)
+  static final videoDoubleTapSeek = ValueNotifier<bool>(true);
+  static final videoFastHardwareSeek = ValueNotifier<bool>(true);
+  static final heicAutoDecode = ValueNotifier<bool>(true);
+  static final heicMaxDim = ValueNotifier<int>(2560);
+  static final excelAllowOverviewZoom = ValueNotifier<bool>(true);
+  static final excelAutoFitOnOpen = ValueNotifier<bool>(false);
+  static final archiveDefaultExtractMode = ValueNotifier<int>(0); // 0=new folder, 1=ask, 2=here
+  static final archiveOpenFolderAfterExtract = ValueNotifier<bool>(true);
+  static final archiveAvoidDoubleFolder = ValueNotifier<bool>(true);
   static const defaultEditToolsOrder = <String>[
     'pan', 'select', 'text', 'pen', 'highlight', 'underline', 'strikeout', 'redact',
     'note', 'add_img', 'add_page', 'whiteout', 'eraser', 'shape', 'sign', 'stamp',
@@ -744,13 +1145,160 @@ class AppState {
     videoSeekSeconds.value = (prefs.getInt('videoSeekSeconds') ?? 10).clamp(1, 120);
     videoControlsLtr.value = prefs.getBool('videoControlsLtr') ?? true;
     useTrashOnDelete.value = prefs.getBool('useTrashOnDelete') ?? true;
-    trashRetentionDays.value = (prefs.getInt('trashRetentionDays') ?? 30).clamp(0, 365);
+    trashRetentionDays.value = (prefs.getInt('trashRetentionDays') ?? 30).clamp(0, 365).toInt();
+    // Navigation & Scrollbar (v2.3)
+    scrollbarEnabled.value = prefs.getBool('scrollbarEnabled') ?? true;
+    scrollbarSide.value = (prefs.getInt('scrollbarSide') ?? 0).clamp(0, 2).toInt();
+    scrollbarThumbScale.value = (prefs.getDouble('scrollbarThumbScale') ?? 1.25).clamp(0.85, 1.75).toDouble();
+    scrollbarShowBubble.value = prefs.getBool('scrollbarShowBubble') ?? true;
+    appNavPosition.value = (prefs.getInt('appNavPosition') ?? 0).clamp(0, 3).toInt();
+    quickJumpSide.value = (prefs.getInt('quickJumpSide') ?? 0).clamp(0, 2).toInt();
+    selectionPreviewEnabled.value = prefs.getBool('selectionPreviewEnabled') ?? true;
+    pinScrollOnSelect.value = prefs.getBool('pinScrollOnSelect') ?? true;
+    // Performance, Indexing & Full Folder Access (v2.3)
+    includeAndroidDataInScan.value = prefs.getBool('includeAndroidDataInScan') ?? true;
+    fastStartupCache.value = prefs.getBool('fastStartupCache') ?? true;
+    autoRefreshOnResume.value = prefs.getBool('autoRefreshOnResume') ?? true;
+    instantIncrementalRefresh.value = prefs.getBool('instantIncrementalRefresh') ?? true;
+    parallelScanWorkers.value = (prefs.getInt('parallelScanWorkers') ?? 4).clamp(1, 6).toInt();
+    thumbConcurrency.value = (prefs.getInt('thumbConcurrency') ?? 4).clamp(2, 8).toInt();
+    asyncFolderCounts.value = prefs.getBool('asyncFolderCounts') ?? true;
+    // PDF Multi-Tabs (v2.3)
+    pdfMultiTabsEnabled.value = prefs.getBool('pdfMultiTabsEnabled') ?? true;
+    pdfRememberOpenTabs.value = prefs.getBool('pdfRememberOpenTabs') ?? true;
+    pdfAlwaysShowTabBar.value = prefs.getBool('pdfAlwaysShowTabBar') ?? true;
+    pdfShowOpenTabsBanner.value = prefs.getBool('pdfShowOpenTabsBanner') ?? true;
+    pdfKeepAliveTabs.value = (prefs.getInt('pdfKeepAliveTabs') ?? 3).clamp(1, 5).toInt();
+    // Video, HEIC, Office Zoom & Archives (v2.3)
+    videoDoubleTapSeek.value = prefs.getBool('videoDoubleTapSeek') ?? true;
+    videoFastHardwareSeek.value = prefs.getBool('videoFastHardwareSeek') ?? true;
+    heicAutoDecode.value = prefs.getBool('heicAutoDecode') ?? true;
+    heicMaxDim.value = (prefs.getInt('heicMaxDim') ?? 2560).clamp(640, 4096).toInt();
+    excelAllowOverviewZoom.value = prefs.getBool('excelAllowOverviewZoom') ?? true;
+    excelAutoFitOnOpen.value = prefs.getBool('excelAutoFitOnOpen') ?? false;
+    archiveDefaultExtractMode.value = (prefs.getInt('archiveDefaultExtractMode') ?? 0).clamp(0, 2).toInt();
+    archiveOpenFolderAfterExtract.value = prefs.getBool('archiveOpenFolderAfterExtract') ?? true;
+    archiveAvoidDoubleFolder.value = prefs.getBool('archiveAvoidDoubleFolder') ?? true;
+
     editToolsOrder.value = _normalizeOrder(prefs.getStringList('editToolsOrder'), defaultEditToolsOrder);
     pdfMenuOrder.value = _normalizeOrder(prefs.getStringList('pdfMenuOrder'), defaultPdfMenuOrder);
     pdfHubOrder.value = _normalizeOrder(prefs.getStringList('pdfHubOrder'), defaultPdfHubOrder);
     hiddenEditTools.value = (prefs.getStringList('hiddenEditTools') ?? const []).toSet();
     hiddenPdfMenuTools.value = (prefs.getStringList('hiddenPdfMenuTools') ?? const []).toSet();
     hiddenPdfHubTools.value = (prefs.getStringList('hiddenPdfHubTools') ?? const []).toSet();
+
+    PdfTabsSession.init();
+  }
+
+  // Navigation & Scrollbar mutators (v2.3)
+  static void setScrollbarEnabled(bool v) { scrollbarEnabled.value = v; prefs.setBool('scrollbarEnabled', v); }
+  static void setScrollbarSide(int v) { final c = v.clamp(0, 2).toInt(); scrollbarSide.value = c; prefs.setInt('scrollbarSide', c); }
+  static void setScrollbarThumbScale(double v) { final c = v.clamp(0.85, 1.75).toDouble(); scrollbarThumbScale.value = c; prefs.setDouble('scrollbarThumbScale', c); }
+  static void setScrollbarShowBubble(bool v) { scrollbarShowBubble.value = v; prefs.setBool('scrollbarShowBubble', v); }
+  static void setAppNavPosition(int v) { final c = v.clamp(0, 3).toInt(); appNavPosition.value = c; prefs.setInt('appNavPosition', c); }
+  static void setQuickJumpSide(int v) { final c = v.clamp(0, 2).toInt(); quickJumpSide.value = c; prefs.setInt('quickJumpSide', c); }
+  static void setSelectionPreviewEnabled(bool v) { selectionPreviewEnabled.value = v; prefs.setBool('selectionPreviewEnabled', v); }
+  static void setPinScrollOnSelect(bool v) { pinScrollOnSelect.value = v; prefs.setBool('pinScrollOnSelect', v); }
+
+  // Performance & Full Folder Access mutators (v2.3)
+  static void setIncludeAndroidDataInScan(bool v) { includeAndroidDataInScan.value = v; prefs.setBool('includeAndroidDataInScan', v); }
+  static void setFastStartupCache(bool v) { fastStartupCache.value = v; prefs.setBool('fastStartupCache', v); }
+  static void setAutoRefreshOnResume(bool v) { autoRefreshOnResume.value = v; prefs.setBool('autoRefreshOnResume', v); }
+  static void setInstantIncrementalRefresh(bool v) { instantIncrementalRefresh.value = v; prefs.setBool('instantIncrementalRefresh', v); }
+  static void setParallelScanWorkers(int v) { final c = v.clamp(1, 6).toInt(); parallelScanWorkers.value = c; prefs.setInt('parallelScanWorkers', c); }
+  static void setThumbConcurrency(int v) { final c = v.clamp(2, 8).toInt(); thumbConcurrency.value = c; prefs.setInt('thumbConcurrency', c); }
+  static void setAsyncFolderCounts(bool v) { asyncFolderCounts.value = v; prefs.setBool('asyncFolderCounts', v); }
+
+  // PDF Multi-Tabs mutators (v2.3)
+  static void setPdfMultiTabsEnabled(bool v) { pdfMultiTabsEnabled.value = v; prefs.setBool('pdfMultiTabsEnabled', v); }
+  static void setPdfRememberOpenTabs(bool v) { pdfRememberOpenTabs.value = v; prefs.setBool('pdfRememberOpenTabs', v); PdfTabsSession.syncRememberPreference(v); }
+  static void setPdfAlwaysShowTabBar(bool v) { pdfAlwaysShowTabBar.value = v; prefs.setBool('pdfAlwaysShowTabBar', v); }
+  static void setPdfShowOpenTabsBanner(bool v) { pdfShowOpenTabsBanner.value = v; prefs.setBool('pdfShowOpenTabsBanner', v); }
+  static void setPdfKeepAliveTabs(int v) { final c = v.clamp(1, 5).toInt(); pdfKeepAliveTabs.value = c; prefs.setInt('pdfKeepAliveTabs', c); }
+
+  // Video, HEIC, Office Zoom & Archives mutators (v2.3)
+  static void setVideoDoubleTapSeek(bool v) { videoDoubleTapSeek.value = v; prefs.setBool('videoDoubleTapSeek', v); }
+  static void setVideoFastHardwareSeek(bool v) { videoFastHardwareSeek.value = v; prefs.setBool('videoFastHardwareSeek', v); }
+  static void setHeicAutoDecode(bool v) { heicAutoDecode.value = v; prefs.setBool('heicAutoDecode', v); }
+  static void setHeicMaxDim(int v) { final c = v.clamp(640, 4096).toInt(); heicMaxDim.value = c; prefs.setInt('heicMaxDim', c); _heicDisplayCache.clear(); }
+  static void setExcelAllowOverviewZoom(bool v) { excelAllowOverviewZoom.value = v; prefs.setBool('excelAllowOverviewZoom', v); }
+  static void setExcelAutoFitOnOpen(bool v) { excelAutoFitOnOpen.value = v; prefs.setBool('excelAutoFitOnOpen', v); }
+  static void setArchiveDefaultExtractMode(int v) { final c = v.clamp(0, 2).toInt(); archiveDefaultExtractMode.value = c; prefs.setInt('archiveDefaultExtractMode', c); }
+  static void setArchiveOpenFolderAfterExtract(bool v) { archiveOpenFolderAfterExtract.value = v; prefs.setBool('archiveOpenFolderAfterExtract', v); }
+  static void setArchiveAvoidDoubleFolder(bool v) { archiveAvoidDoubleFolder.value = v; prefs.setBool('archiveAvoidDoubleFolder', v); }
+
+  /// Resets all preferences back to factory defaults while preserving user data
+  /// (favorites, recents, open PDF tabs, and pinned save folders).
+  static void resetAllSettingsToDefaults() {
+    setTheme(ThemeMode.system);
+    setConfirmCommands(false);
+    setScrollbarAlways(false);
+    setFilesGridView(false);
+    setShowHiddenFiles(false);
+    resetFontScale();
+    resetThumbSize();
+    setHideThumbYellowBorder(true);
+    setCleanFolderIcon(false);
+    resetFolderColor();
+    setDefaultStylusMode(StylusMode.navigate);
+    setStylusPalmRejection(true);
+    setStylusPressure(true);
+    setStylusSideButtonEraser(true);
+    setStylusHoverCursor(true);
+    setCategoryByFolder(true);
+    setPdfBarDock(BarDock.top);
+    setEditBarDock(BarDock.bottom);
+    setTapPdfFullscreen(true);
+    resetCreateFab();
+    setPdfSaveMode(PdfSaveMode.ask);
+    setAutoSavePdf(true);
+    setVectorPdfSave(true);
+    setPdfViewLayout(PdfViewLayout.verticalContinuous);
+    setPdfReadingTheme(PdfReadingTheme.normal);
+    setPdfLockHorizontal(false);
+    setPdfTwoPageCover(true);
+    setAlwaysAskSaveDir(false);
+    setOfficeOpenInEdit(false);
+    setWordPrintLayout(false);
+    setExcelDirectionMode(0);
+    setAutoSaveOffice(true);
+    setPreserveScrollOnBack(true);
+    setShowQuickJumpButtons(true);
+    setVideoNextAfterDelete(true);
+    setVideoSeekSeconds(10);
+    setVideoControlsLtr(true);
+    setUseTrashOnDelete(true);
+    setTrashRetentionDays(30);
+    setScrollbarEnabled(true);
+    setScrollbarSide(0);
+    setScrollbarThumbScale(1.25);
+    setScrollbarShowBubble(true);
+    setAppNavPosition(0);
+    setQuickJumpSide(0);
+    setSelectionPreviewEnabled(true);
+    setPinScrollOnSelect(true);
+    setIncludeAndroidDataInScan(true);
+    setFastStartupCache(true);
+    setAutoRefreshOnResume(true);
+    setInstantIncrementalRefresh(true);
+    setParallelScanWorkers(4);
+    setThumbConcurrency(4);
+    setAsyncFolderCounts(true);
+    setPdfMultiTabsEnabled(true);
+    setPdfRememberOpenTabs(true);
+    setPdfAlwaysShowTabBar(true);
+    setPdfShowOpenTabsBanner(true);
+    setPdfKeepAliveTabs(3);
+    setVideoDoubleTapSeek(true);
+    setVideoFastHardwareSeek(true);
+    setHeicAutoDecode(true);
+    setHeicMaxDim(2560);
+    setExcelAllowOverviewZoom(true);
+    setExcelAutoFitOnOpen(false);
+    setArchiveDefaultExtractMode(0);
+    setArchiveOpenFolderAfterExtract(true);
+    setArchiveAvoidDoubleFolder(true);
+    resetAllToolOrders();
   }
 
   static void setTheme(ThemeMode m) {
@@ -1314,7 +1862,7 @@ String typeLabelOf(String path) {
       '${tr('فيديو', 'Video')} (${ext.toUpperCase()})',
     'mp3' || 'wav' || 'aac' || 'm4a' || 'ogg' || 'flac' =>
       '${tr('ملف صوتي', 'Audio')} (${ext.toUpperCase()})',
-    'zip' || 'rar' || '7z' || 'tar' || 'gz' =>
+    'zip' || 'rar' || '7z' || 'tar' || 'gz' || 'tgz' || 'bz2' || 'tbz2' || 'xz' || 'txz' || 'cbr' || 'cbz' =>
       '${tr('أرشيف مضغوط', 'Archive')} (${ext.toUpperCase()})',
     'epub' => tr('كتاب إلكتروني EPUB', 'EPUB Book'),
     'apk' => tr('تطبيق أندرويد APK', 'Android Package (APK)'),
@@ -1362,24 +1910,38 @@ class ScrollPositionRegistry {
   static void clearAll() => _offsets.clear();
 }
 
-class _JumpOverlayState {
-  final bool showOverlay;
+class _ScrollOverlayState {
+  final bool showBar;
+  final bool showJump;
   final bool showTop;
   final bool showBottom;
-  const _JumpOverlayState(this.showOverlay, this.showTop, this.showBottom);
+  final bool dragging;
+  final double ratio; // 0..1
+  final double viewportFraction; // 0..1
 
-  @override
-  bool operator ==(Object other) =>
-      other is _JumpOverlayState &&
-      other.showOverlay == showOverlay &&
-      other.showTop == showTop &&
-      other.showBottom == showBottom;
+  const _ScrollOverlayState({
+    required this.showBar,
+    required this.showJump,
+    required this.showTop,
+    required this.showBottom,
+    required this.dragging,
+    required this.ratio,
+    required this.viewportFraction,
+  });
 
-  @override
-  int get hashCode => Object.hash(showOverlay, showTop, showBottom);
+  static const hidden = _ScrollOverlayState(
+    showBar: false,
+    showJump: false,
+    showTop: false,
+    showBottom: false,
+    dragging: false,
+    ratio: 0,
+    viewportFraction: 1,
+  );
 }
 
-/// Zero-rebuild interactive scrollbar with scroll-position restoration + floating Top/Bottom jump buttons.
+/// Zero-rebuild easy-grab right/left fast-scroll handle with live percentage bubble,
+/// scroll-position restoration, and configurable floating Top/Bottom jump buttons.
 /// Never calls setState() during scroll so inner ListView/GridView runs at locked 60/120 FPS.
 class AppScrollbar extends StatefulWidget {
   final Widget Function(BuildContext context, ScrollController controller) builder;
@@ -1399,10 +1961,9 @@ class AppScrollbar extends StatefulWidget {
 
 class _AppScrollbarState extends State<AppScrollbar> {
   final _ctrl = ScrollController();
-  final _jumpState = ValueNotifier<_JumpOverlayState>(
-    const _JumpOverlayState(false, false, false),
-  );
+  final _overlayState = ValueNotifier<_ScrollOverlayState>(_ScrollOverlayState.hidden);
   bool _scrollingRecently = false;
+  bool _dragging = false;
   bool _restoring = false;
   Timer? _hideTimer;
 
@@ -1410,8 +1971,13 @@ class _AppScrollbarState extends State<AppScrollbar> {
   void initState() {
     super.initState();
     _ctrl.addListener(_onScroll);
-    AppState.scrollbarAlways.addListener(_syncJumpState);
-    AppState.showQuickJumpButtons.addListener(_syncJumpState);
+    AppState.scrollbarEnabled.addListener(_syncState);
+    AppState.scrollbarAlways.addListener(_syncState);
+    AppState.scrollbarSide.addListener(_syncState);
+    AppState.scrollbarThumbScale.addListener(_syncState);
+    AppState.scrollbarShowBubble.addListener(_syncState);
+    AppState.showQuickJumpButtons.addListener(_syncState);
+    AppState.quickJumpSide.addListener(_syncState);
     _scheduleRestoreForKey(widget.storageKey);
   }
 
@@ -1423,30 +1989,38 @@ class _AppScrollbarState extends State<AppScrollbar> {
     }
   }
 
-  void _syncJumpState() {
+  void _syncState() {
     if (!mounted || !_ctrl.hasClients) return;
-    final jumpEnabled = widget.showJumpButtons && AppState.showQuickJumpButtons.value;
-    if (!jumpEnabled) {
-      _jumpState.value = const _JumpOverlayState(false, false, false);
-      return;
-    }
     final pos = _ctrl.position;
     final maxE = pos.maxScrollExtent;
-    final off = pos.pixels;
-    final canScroll = maxE > 260;
+    final off = pos.pixels.clamp(0.0, maxE < 0 ? 0.0 : maxE).toDouble();
+    final vp = pos.viewportDimension;
+    final canScroll = maxE > 80;
     if (!canScroll) {
-      _jumpState.value = const _JumpOverlayState(false, false, false);
+      _overlayState.value = _ScrollOverlayState.hidden;
       return;
     }
-    final showOverlay = AppState.scrollbarAlways.value || _scrollingRecently;
-    final showTop = off > 160;
-    final showBottom = off < maxE - 160;
-    _jumpState.value = _JumpOverlayState(showOverlay, showTop, showBottom);
+    final showVisible = _dragging || AppState.scrollbarAlways.value || _scrollingRecently;
+    final showBar = AppState.scrollbarEnabled.value && showVisible;
+    final showJump = widget.showJumpButtons && AppState.showQuickJumpButtons.value && maxE > 260 && showVisible;
+    final ratio = maxE > 0 ? (off / maxE).clamp(0.0, 1.0).toDouble() : 0.0;
+    final total = maxE + vp;
+    final frac = total > 0 ? (vp / total).clamp(0.08, 1.0).toDouble() : 1.0;
+
+    _overlayState.value = _ScrollOverlayState(
+      showBar: showBar,
+      showJump: showJump,
+      showTop: off > 160,
+      showBottom: off < maxE - 160,
+      dragging: _dragging,
+      ratio: ratio,
+      viewportFraction: frac,
+    );
   }
 
   void _scheduleRestoreForKey(String? key) {
     if (key == null || key.isEmpty) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _syncJumpState());
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncState());
       return;
     }
     final saved = AppState.preserveScrollOnBack.value
@@ -1456,13 +2030,23 @@ class _AppScrollbarState extends State<AppScrollbar> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       if (_ctrl.hasClients) {
-        final target = saved.clamp(0.0, _ctrl.position.maxScrollExtent);
+        final target = saved.clamp(0.0, _ctrl.position.maxScrollExtent).toDouble();
         if ((_ctrl.offset - target).abs() > 0.5) {
           _ctrl.jumpTo(target);
         }
       }
       _restoring = false;
-      _syncJumpState();
+      _syncState();
+    });
+  }
+
+  void _scheduleAutoHide() {
+    _hideTimer?.cancel();
+    _hideTimer = Timer(const Duration(milliseconds: 2100), () {
+      if (!_dragging) {
+        _scrollingRecently = false;
+        _syncState();
+      }
     });
   }
 
@@ -1472,24 +2056,26 @@ class _AppScrollbarState extends State<AppScrollbar> {
     if (!_restoring && widget.storageKey != null) {
       ScrollPositionRegistry.save(widget.storageKey!, pos.pixels);
     }
-    if (widget.showJumpButtons && AppState.showQuickJumpButtons.value && pos.maxScrollExtent > 260) {
-      if (!_scrollingRecently) {
-        _scrollingRecently = true;
-      }
-      _hideTimer?.cancel();
-      _hideTimer = Timer(const Duration(milliseconds: 1800), () {
-        _scrollingRecently = false;
-        _syncJumpState();
-      });
-      _syncJumpState();
+    if (pos.maxScrollExtent > 80) {
+      _scrollingRecently = true;
+      if (!_dragging) _scheduleAutoHide();
+      _syncState();
     }
+  }
+
+  void _jumpToFraction(double localY, double trackH, double thumbH) {
+    if (!_ctrl.hasClients) return;
+    final usable = (trackH - thumbH).clamp(1.0, trackH).toDouble();
+    final frac = ((localY - thumbH / 2) / usable).clamp(0.0, 1.0).toDouble();
+    final maxE = _ctrl.position.maxScrollExtent;
+    _ctrl.jumpTo(frac * maxE);
   }
 
   void _jumpTop() {
     if (!_ctrl.hasClients) return;
     _ctrl.animateTo(
       0.0,
-      duration: const Duration(milliseconds: 280),
+      duration: const Duration(milliseconds: 260),
       curve: Curves.easeOutCubic,
     );
   }
@@ -1498,7 +2084,7 @@ class _AppScrollbarState extends State<AppScrollbar> {
     if (!_ctrl.hasClients) return;
     _ctrl.animateTo(
       _ctrl.position.maxScrollExtent,
-      duration: const Duration(milliseconds: 300),
+      duration: const Duration(milliseconds: 280),
       curve: Curves.easeOutCubic,
     );
   }
@@ -1506,12 +2092,31 @@ class _AppScrollbarState extends State<AppScrollbar> {
   @override
   void dispose() {
     _hideTimer?.cancel();
-    AppState.scrollbarAlways.removeListener(_syncJumpState);
-    AppState.showQuickJumpButtons.removeListener(_syncJumpState);
+    AppState.scrollbarEnabled.removeListener(_syncState);
+    AppState.scrollbarAlways.removeListener(_syncState);
+    AppState.scrollbarSide.removeListener(_syncState);
+    AppState.scrollbarThumbScale.removeListener(_syncState);
+    AppState.scrollbarShowBubble.removeListener(_syncState);
+    AppState.showQuickJumpButtons.removeListener(_syncState);
+    AppState.quickJumpSide.removeListener(_syncState);
     _ctrl.removeListener(_onScroll);
     _ctrl.dispose();
-    _jumpState.dispose();
+    _overlayState.dispose();
     super.dispose();
+  }
+
+  bool _resolveBarOnRight(BuildContext context) {
+    final pref = AppState.scrollbarSide.value;
+    if (pref == 1) return true;
+    if (pref == 2) return false;
+    return Directionality.of(context) == TextDirection.ltr;
+  }
+
+  bool _resolveJumpOnRight(BuildContext context, bool barOnRight) {
+    final pref = AppState.quickJumpSide.value;
+    if (pref == 1) return true;
+    if (pref == 2) return false;
+    return barOnRight;
   }
 
   @override
@@ -1522,15 +2127,15 @@ class _AppScrollbarState extends State<AppScrollbar> {
     Widget jumpBtn(IconData icon, String tip, VoidCallback onTap) => Tooltip(
           message: tip,
           child: Material(
-            color: cs.surfaceContainerHighest.withValues(alpha: 0.92),
+            color: cs.surfaceContainerHighest.withValues(alpha: 0.94),
             elevation: 3,
             shape: const CircleBorder(),
             child: InkWell(
               customBorder: const CircleBorder(),
               onTap: onTap,
               child: Container(
-                width: 36,
-                height: 36,
+                width: 38,
+                height: 38,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   border: Border.all(color: cs.primary.withValues(alpha: 0.45), width: 1.2),
@@ -1542,31 +2147,198 @@ class _AppScrollbarState extends State<AppScrollbar> {
         );
 
     return Stack(children: [
-      ValueListenableBuilder<bool>(
-        valueListenable: AppState.scrollbarAlways,
-        child: content,
-        builder: (_, always, child) => Scrollbar(
-          controller: _ctrl,
-          interactive: true,
-          thickness: 9,
-          radius: const Radius.circular(10),
-          thumbVisibility: always,
-          trackVisibility: always,
-          child: child!,
-        ),
+      content,
+      // Easy-grab custom right/left fast-scroll track & pill handle
+      ListenableBuilder(
+        listenable: Listenable.merge([
+          _overlayState,
+          AppState.scrollbarEnabled,
+          AppState.scrollbarSide,
+          AppState.scrollbarThumbScale,
+          AppState.scrollbarShowBubble,
+          AppState.scrollbarAlways,
+        ]),
+        builder: (ctx, _) {
+          if (!AppState.scrollbarEnabled.value) return const SizedBox.shrink();
+          final st = _overlayState.value;
+          final barOnRight = _resolveBarOnRight(ctx);
+          final scale = AppState.scrollbarThumbScale.value.clamp(0.85, 1.75).toDouble();
+          final hitWidth = (38.0 * scale).clamp(32.0, 62.0).toDouble();
+          final visualW = ((st.dragging ? 18.0 : 12.5) * scale).clamp(10.0, 28.0).toDouble();
+          final alwaysOn = AppState.scrollbarAlways.value;
+          final showHandle = alwaysOn || st.showBar || st.dragging;
+
+          return Positioned(
+            top: 8,
+            bottom: 12,
+            right: barOnRight ? 4 : null,
+            left: barOnRight ? null : 4,
+            width: hitWidth,
+            child: LayoutBuilder(builder: (_, box) {
+              final trackH = box.maxHeight;
+              if (trackH < 80) return const SizedBox.shrink();
+              final minThumb = (56.0 * scale.clamp(0.9, 1.3).toDouble()).clamp(50.0, trackH * 0.45).toDouble();
+              final thumbH = (trackH * st.viewportFraction).clamp(minThumb, trackH * 0.85).toDouble();
+              final usable = (trackH - thumbH).clamp(1.0, trackH).toDouble();
+              final thumbTop = st.ratio * usable;
+              final pct = (st.ratio * 100).round().clamp(0, 100);
+
+              return GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTapDown: (d) {
+                  if (!_ctrl.hasClients || _ctrl.position.maxScrollExtent <= 80) return;
+                  HapticFeedback.selectionClick();
+                  _dragging = true;
+                  _scrollingRecently = true;
+                  _hideTimer?.cancel();
+                  _jumpToFraction(d.localPosition.dy, trackH, thumbH);
+                  _syncState();
+                },
+                onTapUp: (_) {
+                  _dragging = false;
+                  _scheduleAutoHide();
+                  _syncState();
+                },
+                onVerticalDragStart: (d) {
+                  if (!_ctrl.hasClients || _ctrl.position.maxScrollExtent <= 80) return;
+                  HapticFeedback.selectionClick();
+                  _dragging = true;
+                  _scrollingRecently = true;
+                  _hideTimer?.cancel();
+                  _jumpToFraction(d.localPosition.dy, trackH, thumbH);
+                  _syncState();
+                },
+                onVerticalDragUpdate: (d) {
+                  if (!_dragging) return;
+                  _jumpToFraction(d.localPosition.dy, trackH, thumbH);
+                },
+                onVerticalDragEnd: (_) {
+                  _dragging = false;
+                  _scheduleAutoHide();
+                  _syncState();
+                },
+                onVerticalDragCancel: () {
+                  _dragging = false;
+                  _scheduleAutoHide();
+                  _syncState();
+                },
+                child: IgnorePointer(
+                  ignoring: !showHandle && !_dragging,
+                  child: AnimatedOpacity(
+                    opacity: showHandle ? 1.0 : 0.0,
+                    duration: const Duration(milliseconds: 160),
+                    child: Stack(clipBehavior: Clip.none, children: [
+                      // Subtle rail track
+                      Positioned(
+                        top: 0,
+                        bottom: 0,
+                        right: barOnRight ? 3 : null,
+                        left: barOnRight ? null : 3,
+                        child: Center(
+                          child: Container(
+                            width: st.dragging ? 6 : 4,
+                            height: trackH,
+                            decoration: BoxDecoration(
+                              color: cs.outlineVariant.withValues(alpha: st.dragging ? 0.55 : 0.30),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                        ),
+                      ),
+                      // Big easy-grab pill handle
+                      Positioned(
+                        top: thumbTop,
+                        right: barOnRight ? 1 : null,
+                        left: barOnRight ? null : 1,
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 100),
+                          width: visualW,
+                          height: thumbH,
+                          decoration: BoxDecoration(
+                            color: st.dragging
+                                ? cs.primary
+                                : cs.primary.withValues(alpha: alwaysOn ? 0.80 : 0.72),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.75),
+                              width: st.dragging ? 1.5 : 1.0,
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: st.dragging ? 0.28 : 0.16),
+                                blurRadius: st.dragging ? 8 : 4,
+                                offset: const Offset(0, 2),
+                              ),
+                            ],
+                          ),
+                          child: Center(
+                            child: Icon(
+                              Icons.drag_handle_rounded,
+                              size: (visualW * 0.85).clamp(11.0, 18.0).toDouble(),
+                              color: Colors.white.withValues(alpha: 0.92),
+                            ),
+                          ),
+                        ),
+                      ),
+                      // Live percentage bubble while dragging
+                      if (st.dragging && AppState.scrollbarShowBubble.value)
+                        Positioned(
+                          top: (thumbTop + thumbH / 2 - 19).clamp(0.0, trackH - 38).toDouble(),
+                          right: barOnRight ? hitWidth + 6 : null,
+                          left: barOnRight ? null : hitWidth + 6,
+                          child: IgnorePointer(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                              decoration: BoxDecoration(
+                                color: cs.primary,
+                                borderRadius: BorderRadius.circular(20),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.25),
+                                    blurRadius: 8,
+                                    offset: const Offset(0, 2),
+                                  ),
+                                ],
+                              ),
+                              child: Text(
+                                '$pct%',
+                                style: TextStyle(
+                                  color: cs.onPrimary,
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ]),
+                  ),
+                ),
+              );
+            }),
+          );
+        },
       ),
       if (widget.showJumpButtons)
-        ValueListenableBuilder<_JumpOverlayState>(
-          valueListenable: _jumpState,
-          builder: (_, st, _) {
+        ListenableBuilder(
+          listenable: Listenable.merge([_overlayState, AppState.scrollbarSide, AppState.quickJumpSide, AppState.scrollbarThumbScale]),
+          builder: (ctx, _) {
+            final st = _overlayState.value;
             if (!st.showTop && !st.showBottom) return const SizedBox.shrink();
-            return PositionedDirectional(
-              end: 14,
+            final barOnRight = _resolveBarOnRight(ctx);
+            final jumpOnRight = _resolveJumpOnRight(ctx, barOnRight);
+            final sameSide = AppState.scrollbarEnabled.value && (jumpOnRight == barOnRight);
+            final edgeOffset = sameSide
+                ? (26.0 * AppState.scrollbarThumbScale.value.clamp(0.9, 1.5).toDouble() + 14.0)
+                : 14.0;
+            return Positioned(
+              right: jumpOnRight ? edgeOffset : null,
+              left: jumpOnRight ? null : edgeOffset,
               bottom: 94,
               child: IgnorePointer(
-                ignoring: !st.showOverlay,
+                ignoring: !st.showJump,
                 child: AnimatedOpacity(
-                  opacity: st.showOverlay ? 1.0 : 0.0,
+                  opacity: st.showJump ? 1.0 : 0.0,
                   duration: const Duration(milliseconds: 180),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,

@@ -9,11 +9,11 @@ import 'package:flutter/services.dart';
 import 'package:html/parser.dart' as html_parser;
 import 'package:path/path.dart' as p;
 import 'package:xml/xml.dart';
+import 'archive_suite.dart';
 import 'core.dart';
 import 'doc_to_pdf.dart';
 import 'excel_suite.dart';
 import 'file_manager.dart';
-import 'file_thumbs.dart';
 import 'office_parsers.dart';
 import 'office_studio.dart';
 import 'pdf_tools.dart';
@@ -43,6 +43,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   late int _curIdx;
   int _textureId = -1;
   int _posMs = 0;
+  final _posNotifier = ValueNotifier<int>(0);
   int _durMs = 0;
   double _aspect = 16 / 9;
   double _speed = 1.0;
@@ -83,7 +84,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   void _triggerQuickSeek(bool forward) {
     final step = AppState.videoSeekSeconds.value;
     final deltaSec = forward ? step : -step;
-    _seekTo(_posMs + deltaSec * 1000);
+    _seekTo(_posMs + deltaSec * 1000, fast: true);
     _seekFeedbackTimer?.cancel();
     setState(() {
       if ((forward && _seekFeedbackSec > 0) || (!forward && _seekFeedbackSec < 0)) {
@@ -227,11 +228,14 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       final pos = (res['positionMs'] as num?)?.toInt() ?? 0;
       final dur = (res['durationMs'] as num?)?.toInt() ?? _durMs;
       final pl = res['playing'] == true;
-      setState(() {
-        _posMs = pos.clamp(0, math.max(1, dur));
-        _durMs = math.max(0, dur);
-        _playing = pl;
-      });
+      final newDur = math.max(0, dur);
+      final clampedPos = pos.clamp(0, math.max(1, newDur)).toInt();
+      _posMs = clampedPos;
+      final needFull = pl != _playing || newDur != _durMs;
+      _durMs = newDur;
+      _playing = pl;
+      _posNotifier.value = clampedPos;
+      if (needFull) setState(() {});
     } catch (_) {}
   }
 
@@ -241,17 +245,21 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       setState(() => _playing = false);
     } else {
       if (_durMs > 0 && _posMs >= _durMs - 200) {
-        await _ch.invokeMethod('seek', {'ms': 0});
+        await _ch.invokeMethod('seek', {'ms': 0, 'fast': false});
       }
       await _ch.invokeMethod('play');
       setState(() => _playing = true);
     }
   }
 
-  Future<void> _seekTo(int ms) async {
+  Future<void> _seekTo(int ms, {bool fast = false}) async {
     final target = ms.clamp(0, math.max(0, _durMs)).toInt();
-    setState(() => _posMs = target);
-    await _ch.invokeMethod('seek', {'ms': target});
+    _posMs = target;
+    _posNotifier.value = target;
+    await _ch.invokeMethod('seek', {
+      'ms': target,
+      'fast': fast && AppState.videoFastHardwareSeek.value,
+    });
   }
 
   Future<void> _cycleSpeed() async {
@@ -364,6 +372,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   void dispose() {
     _poller?.cancel();
     _seekFeedbackTimer?.cancel();
+    _posNotifier.dispose();
     _ch.setMethodCallHandler(null);
     _ch.invokeMethod('dispose').catchError((_) {});
     if (_landscape) {
@@ -406,17 +415,21 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             child: SafeArea(
               top: false,
               child: Column(mainAxisSize: MainAxisSize.min, children: [
-                Row(children: [
-                  Text(_fmtMs(_posMs), style: const TextStyle(color: Colors.white, fontSize: 12)),
-                  Expanded(
-                    child: Slider(
-                      value: _posMs.clamp(0, math.max(1, _durMs)).toDouble(),
-                      max: maxDur,
-                      onChanged: (v) => _seekTo(v.round()),
+                ValueListenableBuilder<int>(
+                  valueListenable: _posNotifier,
+                  builder: (_, posMs, _) => Row(children: [
+                    Text(_fmtMs(posMs), style: const TextStyle(color: Colors.white, fontSize: 12)),
+                    Expanded(
+                      child: Slider(
+                        value: posMs.clamp(0, math.max(1, _durMs)).toDouble(),
+                        max: maxDur,
+                        onChanged: (v) => _seekTo(v.round(), fast: true),
+                        onChangeEnd: (v) => _seekTo(v.round(), fast: false),
+                      ),
                     ),
-                  ),
-                  Text(_fmtMs(_durMs), style: const TextStyle(color: Colors.white, fontSize: 12)),
-                ]),
+                    Text(_fmtMs(_durMs), style: const TextStyle(color: Colors.white, fontSize: 12)),
+                  ]),
+                ),
                 Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
                   IconButton(
                     color: _loop ? Colors.lightBlueAccent : Colors.white70,
@@ -577,6 +590,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                             onTap: () => setState(() => _showOverlay = !_showOverlay),
                             onDoubleTapDown: (d) => _lastDoubleTapLocal = d.localPosition,
                             onDoubleTap: () {
+                              if (!AppState.videoDoubleTapSeek.value) return;
                               final pos = _lastDoubleTapLocal;
                               if (pos == null || bc.maxWidth <= 0) return;
                               final isRightHalf = pos.dx >= bc.maxWidth * 0.5;
@@ -907,7 +921,8 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
       sheet: sheet,
       rtl: sheet.rtl ?? false,
       searchQuery: _query,
-      zoom: (_fontSize / 14.0).clamp(0.75, 1.8),
+      zoom: (_fontSize / 14.0).clamp(AppState.excelAllowOverviewZoom.value ? 0.15 : 0.50, 2.50).toDouble(),
+      onZoomChanged: (z) => setState(() => _fontSize = (z * 14.0).clamp(2.1, 35.0).toDouble()),
     );
   }
 
@@ -1261,428 +1276,14 @@ class _CodeViewerScreenState extends State<CodeViewerScreen> {
   }
 }
 
-// ───────────────────────── Archive Viewer (ZIP / TAR / GZ) ─────────────────────────
+// ───────────────────────── Archive Viewer (delegates to native ProArchiveViewerScreen) ─────────────────────────
 
-class _ArcEntry {
-  final String name;
-  final int size;
-  final bool isFile;
-  _ArcEntry(this.name, this.size, this.isFile);
-}
-
-Future<List<_ArcEntry>> _readArchiveEntries(String path) async {
-  final low = path.toLowerCase();
-  final ext = p.extension(low);
-  if (ext == '.zip' || ext == '.epub' || ext == '.apk' || ext == '.docx' || ext == '.xlsx' || ext == '.pptx') {
-    final inp = InputFileStream(path);
-    try {
-      final arc = ZipDecoder().decodeStream(inp);
-      return [for (final f in arc.files) _ArcEntry(f.name, f.size, f.isFile)];
-    } finally {
-      await inp.close();
-    }
-  } else if (ext == '.tar') {
-    final inp = InputFileStream(path);
-    try {
-      final arc = TarDecoder().decodeStream(inp);
-      return [for (final f in arc.files) _ArcEntry(f.name, f.size, f.isFile)];
-    } finally {
-      await inp.close();
-    }
-  } else if (ext == '.gz' || ext == '.tgz') {
-    if (low.endsWith('.tar.gz') || ext == '.tgz') {
-      final tmp = File(p.join(Directory.systemTemp.path, 'va_arc_${DateTime.now().microsecondsSinceEpoch}.tar'));
-      final inp = InputFileStream(path);
-      final out = OutputFileStream(tmp.path);
-      try {
-        GZipDecoder().decodeStream(inp, out);
-      } finally {
-        await inp.close();
-        await out.close();
-      }
-      final tInp = InputFileStream(tmp.path);
-      try {
-        final arc = TarDecoder().decodeStream(tInp);
-        return [for (final f in arc.files) _ArcEntry(f.name, f.size, f.isFile)];
-      } finally {
-        await tInp.close();
-        await tmp.delete().catchError((_) => tmp);
-      }
-    }
-    return [_ArcEntry(p.basenameWithoutExtension(path), await File(path).length(), true)];
-  }
-  return [];
-}
-
-Future<String?> _extractSingleEntry(Map<String, String> args) async {
-  final path = args['path']!;
-  final entryName = args['entry']!;
-  final outDir = args['outDir']!;
-  final low = path.toLowerCase();
-  final ext = p.extension(low);
-
-  Future<String?> pickFromArchive(Archive arc) async {
-    for (final f in arc.files) {
-      if (f.name == entryName && f.isFile) {
-        final target = File(p.join(outDir, p.basename(f.name)));
-        await target.parent.create(recursive: true);
-        final out = OutputFileStream(target.path);
-        try {
-          f.writeContent(out);
-        } finally {
-          await out.close();
-        }
-        return target.path;
-      }
-    }
-    return null;
-  }
-
-  if (ext == '.zip' || ext == '.apk' || ext == '.epub' || ext == '.docx' || ext == '.xlsx' || ext == '.pptx') {
-    final inp = InputFileStream(path);
-    try {
-      return await pickFromArchive(ZipDecoder().decodeStream(inp));
-    } finally {
-      await inp.close();
-    }
-  } else if (ext == '.tar') {
-    final inp = InputFileStream(path);
-    try {
-      return await pickFromArchive(TarDecoder().decodeStream(inp));
-    } finally {
-      await inp.close();
-    }
-  } else if (ext == '.gz' || ext == '.tgz') {
-    final isTarGz = low.endsWith('.tar.gz') || ext == '.tgz';
-    final tmpPath = isTarGz
-        ? p.join(Directory.systemTemp.path, 'va_arc_${DateTime.now().microsecondsSinceEpoch}.tar')
-        : p.join(outDir, p.basenameWithoutExtension(path));
-    await File(tmpPath).parent.create(recursive: true);
-    final inp = InputFileStream(path);
-    final out = OutputFileStream(tmpPath);
-    try {
-      GZipDecoder().decodeStream(inp, out);
-    } finally {
-      await inp.close();
-      await out.close();
-    }
-    if (!isTarGz) return tmpPath;
-    final tInp = InputFileStream(tmpPath);
-    try {
-      return await pickFromArchive(TarDecoder().decodeStream(tInp));
-    } finally {
-      await tInp.close();
-      await File(tmpPath).delete().catchError((_) => File(tmpPath));
-    }
-  }
-  return null;
-}
-
-Future<int> _extractAllArchive(Map<String, String> args) async {
-  final path = args['path']!;
-  final outDir = args['outDir']!;
-  final low = path.toLowerCase();
-  final ext = p.extension(low);
-
-  Future<int> dump(Archive arc) async {
-    var count = 0;
-    for (final f in arc.files) {
-      final safeRel = f.name.replaceAll('..', '_');
-      final targetPath = p.join(outDir, safeRel);
-      if (f.isFile) {
-        final file = File(targetPath);
-        await file.parent.create(recursive: true);
-        final out = OutputFileStream(targetPath);
-        try {
-          f.writeContent(out);
-        } finally {
-          await out.close();
-        }
-        count++;
-      } else {
-        await Directory(targetPath).create(recursive: true);
-      }
-    }
-    return count;
-  }
-
-  if (ext == '.zip' || ext == '.apk' || ext == '.epub' || ext == '.docx' || ext == '.xlsx' || ext == '.pptx') {
-    final inp = InputFileStream(path);
-    try {
-      return await dump(ZipDecoder().decodeStream(inp));
-    } finally {
-      await inp.close();
-    }
-  } else if (ext == '.tar') {
-    final inp = InputFileStream(path);
-    try {
-      return await dump(TarDecoder().decodeStream(inp));
-    } finally {
-      await inp.close();
-    }
-  } else if (ext == '.gz' || ext == '.tgz') {
-    final isTarGz = low.endsWith('.tar.gz') || ext == '.tgz';
-    final tmpPath = isTarGz
-        ? p.join(Directory.systemTemp.path, 'va_arc_${DateTime.now().microsecondsSinceEpoch}.tar')
-        : p.join(outDir, p.basenameWithoutExtension(path));
-    await File(tmpPath).parent.create(recursive: true);
-    final inp = InputFileStream(path);
-    final out = OutputFileStream(tmpPath);
-    try {
-      GZipDecoder().decodeStream(inp, out);
-    } finally {
-      await inp.close();
-      await out.close();
-    }
-    if (!isTarGz) return 1;
-    final tInp = InputFileStream(tmpPath);
-    try {
-      return await dump(TarDecoder().decodeStream(tInp));
-    } finally {
-      await tInp.close();
-      await File(tmpPath).delete().catchError((_) => File(tmpPath));
-    }
-  }
-  return 0;
-}
-
-class ArchiveViewerScreen extends StatefulWidget {
+class ArchiveViewerScreen extends StatelessWidget {
   final FInfo file;
   const ArchiveViewerScreen(this.file, {super.key});
-  @override
-  State<ArchiveViewerScreen> createState() => _ArchiveViewerScreenState();
-}
-
-class _ArchiveViewerScreenState extends State<ArchiveViewerScreen> {
-  late FInfo _curFile = widget.file;
-  List<_ArcEntry> _entries = [];
-  bool _loading = true;
-  bool _unsupported = false;
-  bool _searching = false;
-  String _query = '';
-  final _searchCtrl = TextEditingController();
-  String? _error;
-
-  String get _ext => p.extension(_curFile.path).toLowerCase();
 
   @override
-  void initState() {
-    super.initState();
-    if (_ext == '.rar' || _ext == '.7z') {
-      _loading = false;
-      _unsupported = true;
-    } else {
-      _load();
-    }
-  }
-
-  @override
-  void dispose() {
-    _searchCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _load() async {
-    try {
-      final list = await compute(_readArchiveEntries, _curFile.path);
-      if (!mounted) return;
-      setState(() {
-        _entries = list;
-        _loading = false;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _error = '$e';
-        _loading = false;
-      });
-    }
-  }
-
-  Future<void> _extractAll() async {
-    final mode = await showDialog<String>(
-      context: context,
-      builder: (dc) => AlertDialog(
-        title: Text(tr('فك ضغط الأرشيف', 'Extract archive')),
-        content: Text(tr('هل تريد اختيار مجلد معين للاستخراج أم الاستخراج السريع داخل View All/Extracted؟',
-            'Choose a destination folder or extract quickly to View All/Extracted?')),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dc), child: Text(t('cancel'))),
-          OutlinedButton(onPressed: () => Navigator.pop(dc, 'quick'), child: Text(tr('سريع', 'Quick'))),
-          FilledButton(onPressed: () => Navigator.pop(dc, 'pick'), child: Text(tr('اختيار مجلد...', 'Choose folder...'))),
-        ],
-      ),
-    );
-    if (mode == null || !mounted) return;
-    String outRoot;
-    if (mode == 'pick') {
-      final picked = await pickDestinationFolderDialog(context);
-      if (picked == null || !mounted) return;
-      outRoot = p.join(picked, p.basenameWithoutExtension(_curFile.path));
-    } else {
-      outRoot = p.join(await outDirPath(), 'Extracted', p.basenameWithoutExtension(_curFile.path));
-    }
-    await Directory(outRoot).create(recursive: true);
-    if (!mounted) return;
-    final count = await busy<int>(context, (st) async {
-      st(tr('جاري فك الضغط...', 'Extracting...'));
-      return compute(_extractAllArchive, {'path': _curFile.path, 'outDir': outRoot});
-    });
-    if (count != null && mounted) {
-      loadIndex();
-      notifyCmd(context, tr('تم استخراج $count ملف في ${p.basename(outRoot)}', 'Extracted $count files'), icon: Icons.folder_open);
-    }
-  }
-
-  Future<void> _openEntry(_ArcEntry e) async {
-    if (!e.isFile) return;
-    final tmpDir = p.join(Directory.systemTemp.path, 'va_arc_${DateTime.now().microsecondsSinceEpoch}');
-    final extracted = await busy<String?>(context, (st) async {
-      st(e.name);
-      return compute(_extractSingleEntry, {'path': _curFile.path, 'entry': e.name, 'outDir': tmpDir});
-    });
-    if (extracted != null && mounted) {
-      openFile(context, infoOf(extracted), forceViewOnly: true);
-    }
-  }
-
-  Future<void> _extractSingleTo(_ArcEntry e) async {
-    if (!e.isFile) return;
-    final tmpDir = p.join(Directory.systemTemp.path, 'va_arc_${DateTime.now().microsecondsSinceEpoch}');
-    final extracted = await busy<String?>(context, (st) async {
-      st(e.name);
-      return compute(_extractSingleEntry, {'path': _curFile.path, 'entry': e.name, 'outDir': tmpDir});
-    });
-    if (extracted != null && mounted) {
-      await saveFileAnywhereDialog(context, sourcePath: extracted, suggestedName: p.basename(e.name));
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final q = _query.trim().toLowerCase();
-    final filtered = q.isEmpty ? _entries : _entries.where((e) => e.name.toLowerCase().contains(q)).toList();
-    final totalUnpacked = _entries.where((e) => e.isFile).fold<int>(0, (a, e) => a + e.size);
-
-    return Scaffold(
-      appBar: AppBar(
-        title: _searching
-            ? TextField(
-                controller: _searchCtrl,
-                autofocus: true,
-                decoration: InputDecoration(hintText: t('search'), border: InputBorder.none),
-                onChanged: (v) => setState(() => _query = v),
-              )
-            : Text(_curFile.name, overflow: TextOverflow.ellipsis),
-        leading: _searching
-            ? IconButton(
-                icon: const Icon(Icons.arrow_back),
-                onPressed: () => setState(() {
-                  _searching = false;
-                  _query = '';
-                  _searchCtrl.clear();
-                }),
-              )
-            : null,
-        actions: [
-          if (!_unsupported && _entries.isNotEmpty) ...[
-            IconButton(tooltip: t('search'), icon: const Icon(Icons.search), onPressed: () => setState(() => _searching = !_searching)),
-            FilledButton.tonalIcon(
-              icon: const Icon(Icons.unarchive, size: 17),
-              label: Text(tr('فك الكل', 'Extract')),
-              onPressed: _extractAll,
-            ),
-          ],
-          ViewerQuickSaveButton(
-            filePath: _curFile.path,
-            onSaved: (newPath) => setState(() => _curFile = infoOf(newPath)),
-          ),
-          ViewerEssentialsPopupMenu(
-            filePath: _curFile.path,
-            onSavedCopy: (newPath) => setState(() => _curFile = infoOf(newPath)),
-            onRenamed: (newPath) => setState(() => _curFile = infoOf(newPath)),
-          ),
-        ],
-      ),
-      body: Column(children: [
-        IncomingExternalFileBanner(
-          filePath: _curFile.path,
-          onSaved: (newPath) => setState(() => _curFile = infoOf(newPath)),
-        ),
-        if (!_loading && !_unsupported && _entries.isNotEmpty)
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            color: Theme.of(context).colorScheme.surfaceContainerLow,
-            child: Text(
-              '${_entries.where((e) => e.isFile).length} ${tr('ملف', 'files')} • ${tr('الحجم المفكوك', 'Unpacked')}: ${fmtSize(totalUnpacked)}',
-              style: const TextStyle(fontSize: 12, color: Colors.grey),
-            ),
-          ),
-        Expanded(
-          child: _loading
-              ? const Center(child: CircularProgressIndicator())
-              : _unsupported
-                  ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(24),
-                        child: Column(mainAxisSize: MainAxisSize.min, children: [
-                          const Icon(Icons.folder_zip, size: 64, color: Colors.brown),
-                          const SizedBox(height: 12),
-                          Text(
-                            tr('ملفات $_ext غير مدعومة للفك الداخلي المباشر بعد.\nيمكنك حفظها في أي مكان أو فتحها ببرنامج خارجي.',
-                                '$_ext archives are not extracted natively yet.\nSave anywhere or open with an external app.'),
-                            textAlign: TextAlign.center,
-                          ),
-                          const SizedBox(height: 14),
-                          Wrap(spacing: 8, alignment: WrapAlignment.center, children: [
-                            FilledButton.icon(
-                              icon: const Icon(Icons.save_alt_rounded),
-                              label: Text(tr('حفظ في...', 'Save to...')),
-                              onPressed: () => saveFileAnywhereDialog(context, sourcePath: _curFile.path),
-                            ),
-                            OutlinedButton.icon(
-                              icon: const Icon(Icons.apps_rounded),
-                              label: Text(tr('فتح بتطبيق آخر', 'Open with...')),
-                              onPressed: () => openWithExternal(context, _curFile.path),
-                            ),
-                          ]),
-                        ]),
-                      ),
-                    )
-                  : _error != null
-                      ? Center(child: Text(_error!))
-                      : filtered.isEmpty
-                          ? Center(child: Text(t('empty')))
-                          : AppScrollbar(
-                              builder: (_, sc) => ListView.builder(
-                                controller: sc,
-                                itemCount: filtered.length,
-                                itemBuilder: (_, i) {
-                                  final e = filtered[i];
-                                  final ft = e.isFile ? typeOf(e.name) : FType.other;
-                                  return ListTile(
-                                    leading: e.isFile
-                                        ? Icon(iconOf(ft), color: colorOf(ft))
-                                        : const FolderThumbnail(size: 36, radius: 8),
-                                    title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                                    subtitle: e.isFile ? Text(fmtSize(e.size)) : null,
-                                    trailing: e.isFile
-                                        ? IconButton(
-                                            tooltip: tr('استخراج إلى...', 'Extract to...'),
-                                            icon: const Icon(Icons.save_alt_rounded, size: 20),
-                                            onPressed: () => _extractSingleTo(e),
-                                          )
-                                        : null,
-                                    onTap: e.isFile ? () => _openEntry(e) : null,
-                                  );
-                                },
-                              ),
-                            ),
-        ),
-      ]),
-    );
-  }
+  Widget build(BuildContext context) => ProArchiveViewerScreen(file);
 }
 
 // ───────────────────────── Office Viewer (DOCX / XLSX / PPTX + Legacy) ─────────────────────────

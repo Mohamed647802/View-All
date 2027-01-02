@@ -34,6 +34,7 @@ class VirtualSpreadsheetViewport extends StatefulWidget {
   final void Function(int col)? onColHeaderTap;
   final void Function(int row)? onRowHeaderTap;
   final ScrollController? verticalController;
+  final ValueChanged<double>? onZoomChanged;
 
   const VirtualSpreadsheetViewport({
     required this.sheet,
@@ -51,6 +52,7 @@ class VirtualSpreadsheetViewport extends StatefulWidget {
     this.onColHeaderTap,
     this.onRowHeaderTap,
     this.verticalController,
+    this.onZoomChanged,
     super.key,
   });
 
@@ -64,6 +66,9 @@ class _VirtualSpreadsheetViewportState extends State<VirtualSpreadsheetViewport>
   final _hBody = ScrollController();
   late final ScrollController _ownV = ScrollController();
   bool _syncingH = false;
+  final Map<int, Offset> _activePointers = {};
+  double _pinchStartDist = 0.0;
+  double _pinchStartZoom = 1.0;
 
   ScrollController get _vCtrl => widget.verticalController ?? _ownV;
 
@@ -87,6 +92,34 @@ class _VirtualSpreadsheetViewportState extends State<VirtualSpreadsheetViewport>
     _syncingH = false;
   }
 
+  void _onPtrDown(PointerDownEvent e) {
+    _activePointers[e.pointer] = e.position;
+    if (_activePointers.length == 2) {
+      final pts = _activePointers.values.toList();
+      _pinchStartDist = (pts[0] - pts[1]).distance;
+      _pinchStartZoom = widget.zoom;
+    }
+  }
+
+  void _onPtrMove(PointerMoveEvent e) {
+    if (!_activePointers.containsKey(e.pointer)) return;
+    _activePointers[e.pointer] = e.position;
+    if (_activePointers.length == 2 && _pinchStartDist > 12 && widget.onZoomChanged != null) {
+      final pts = _activePointers.values.toList();
+      final dist = (pts[0] - pts[1]).distance;
+      final minZ = AppState.excelAllowOverviewZoom.value ? 0.15 : 0.50;
+      final next = (_pinchStartZoom * (dist / _pinchStartDist)).clamp(minZ, 2.50).toDouble();
+      if ((next - widget.zoom).abs() >= 0.01) {
+        widget.onZoomChanged!(next);
+      }
+    }
+  }
+
+  void _onPtrUpOrCancel(PointerEvent e) {
+    _activePointers.remove(e.pointer);
+    if (_activePointers.length < 2) _pinchStartDist = 0.0;
+  }
+
   @override
   void dispose() {
     _hHeader.dispose();
@@ -96,7 +129,7 @@ class _VirtualSpreadsheetViewportState extends State<VirtualSpreadsheetViewport>
     super.dispose();
   }
 
-  double _colW(int ci) => ((widget.sheet.colWidths[ci] ?? 108.0) * widget.zoom).clamp(58.0, 320.0);
+  double _colW(int ci) => ((widget.sheet.colWidths[ci] ?? 108.0) * widget.zoom).clamp(14.0, 420.0).toDouble();
 
   Color? _parseHex(String hex) {
     final clean = hex.replaceAll('#', '').trim();
@@ -110,9 +143,10 @@ class _VirtualSpreadsheetViewportState extends State<VirtualSpreadsheetViewport>
     final cs = Theme.of(context).colorScheme;
     final sh = widget.sheet;
     final cols = sh.maxCols;
-    final rowH = (38.0 * widget.zoom).clamp(28.0, 56.0);
-    final headerH = (30.0 * widget.zoom).clamp(24.0, 42.0);
-    final gutterW = (46.0 * widget.zoom).clamp(36.0, 66.0);
+    final rowH = (38.0 * widget.zoom).clamp(8.0, 84.0).toDouble();
+    final headerH = (30.0 * widget.zoom).clamp(12.0, 52.0).toDouble();
+    final gutterW = (46.0 * widget.zoom).clamp(18.0, 76.0).toDouble();
+    final hPad = (6.0 * widget.zoom).clamp(1.0, 8.0).toDouble();
     final freezeCol = sh.freezeFirstCol && cols > 1;
     final startCol = freezeCol ? 1 : 0;
 
@@ -154,7 +188,7 @@ class _VirtualSpreadsheetViewportState extends State<VirtualSpreadsheetViewport>
         3 => Alignment.centerLeft,
         _ => (officeHasArabic(disp) ? Alignment.centerRight : Alignment.centerLeft),
       };
-      final fontSz = ((meta?.fontSize ?? (ri == 0 ? 13.0 : 12.2)) * widget.zoom).clamp(9.0, 26.0);
+      final fontSz = ((meta?.fontSize ?? (ri == 0 ? 13.0 : 12.2)) * widget.zoom).clamp(3.5, 34.0).toDouble();
 
       return GestureDetector(
         onTap: () => widget.onCellTap?.call(ri, ci),
@@ -163,27 +197,27 @@ class _VirtualSpreadsheetViewportState extends State<VirtualSpreadsheetViewport>
           width: w,
           height: rowH,
           alignment: align,
-          padding: const EdgeInsets.symmetric(horizontal: 7),
+          padding: EdgeInsets.symmetric(horizontal: hPad),
           decoration: BoxDecoration(
             color: bg,
             border: isActive
-                ? Border.all(color: cs.primary, width: 2.2)
+                ? Border.all(color: cs.primary, width: (2.2 * widget.zoom).clamp(1.0, 2.5).toDouble())
                 : Border(
-                    right: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.55), width: 0.7),
-                    bottom: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.55), width: 0.7),
+                    right: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.55), width: 0.5),
+                    bottom: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.55), width: 0.5),
                   ),
           ),
           child: Row(children: [
-            if (hasFormula)
+            if (hasFormula && widget.zoom >= 0.45)
               Padding(
                 padding: const EdgeInsets.only(right: 2),
-                child: Icon(Icons.functions, size: 11, color: cs.primary.withValues(alpha: 0.7)),
+                child: Icon(Icons.functions, size: (11 * widget.zoom).clamp(6.0, 14.0).toDouble(), color: cs.primary.withValues(alpha: 0.7)),
               ),
             Expanded(
               child: Text(
                 disp,
                 maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+                overflow: TextOverflow.clip,
                 textAlign: align == Alignment.center
                     ? TextAlign.center
                     : (align == Alignment.centerRight ? TextAlign.right : TextAlign.left),
@@ -219,14 +253,15 @@ class _VirtualSpreadsheetViewportState extends State<VirtualSpreadsheetViewport>
           decoration: BoxDecoration(
             color: isSel ? cs.primaryContainer : cs.surfaceContainerHighest,
             border: Border(
-              right: BorderSide(color: cs.outlineVariant, width: 0.9),
-              bottom: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.6), width: 0.7),
+              right: BorderSide(color: cs.outlineVariant, width: 0.8),
+              bottom: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.6), width: 0.5),
             ),
           ),
           child: Text(
             '${ri + 1}',
+            overflow: TextOverflow.clip,
             style: TextStyle(
-              fontSize: (11.0 * widget.zoom).clamp(8.5, 16.0),
+              fontSize: (11.0 * widget.zoom).clamp(4.0, 18.0).toDouble(),
               color: isSel ? cs.primary : cs.onSurfaceVariant,
             ),
           ),
@@ -245,26 +280,34 @@ class _VirtualSpreadsheetViewportState extends State<VirtualSpreadsheetViewport>
           decoration: BoxDecoration(
             color: isSel ? cs.primaryContainer : cs.surfaceContainerHighest,
             border: Border(
-              right: BorderSide(color: cs.outlineVariant, width: 0.8),
-              bottom: BorderSide(color: cs.outlineVariant, width: 1),
+              right: BorderSide(color: cs.outlineVariant, width: 0.6),
+              bottom: BorderSide(color: cs.outlineVariant, width: 0.9),
             ),
           ),
           child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-            Text(
-              officeColLetter(ci),
-              style: TextStyle(
-                fontSize: (11.5 * widget.zoom).clamp(9.0, 17.0),
-                color: isSel ? cs.primary : cs.onSurface,
-                fontWeight: FontWeight.w800,
+            Flexible(
+              child: Text(
+                officeColLetter(ci),
+                overflow: TextOverflow.clip,
+                style: TextStyle(
+                  fontSize: (11.5 * widget.zoom).clamp(4.5, 19.0).toDouble(),
+                  color: isSel ? cs.primary : cs.onSurface,
+                  fontWeight: FontWeight.w800,
+                ),
               ),
             ),
-            Icon(Icons.arrow_drop_down, size: 15, color: cs.onSurfaceVariant),
+            if (widget.zoom >= 0.55) Icon(Icons.arrow_drop_down, size: 15, color: cs.onSurfaceVariant),
           ]),
         ),
       );
     }
 
-    return Directionality(
+    return Listener(
+      onPointerDown: _onPtrDown,
+      onPointerMove: _onPtrMove,
+      onPointerUp: _onPtrUpOrCancel,
+      onPointerCancel: _onPtrUpOrCancel,
+      child: Directionality(
       textDirection: widget.rtl ? TextDirection.rtl : TextDirection.ltr,
       child: Column(children: [
         if (widget.showColumnLetters)
@@ -350,6 +393,7 @@ class _VirtualSpreadsheetViewportState extends State<VirtualSpreadsheetViewport>
           ]),
         ),
       ]),
+      ),
     );
   }
 }
@@ -549,6 +593,50 @@ class _ExcelSuiteScreenState extends State<ExcelSuiteScreen> {
     return _sheet.rtl ?? _sheet.rows.take(30).any((r) => r.any(officeHasArabic));
   }
 
+  double get _minZoom => AppState.excelAllowOverviewZoom.value ? 0.15 : 0.50;
+
+  void _fitAllColumns([double? availW]) {
+    if (_sheets.isEmpty || !mounted) return;
+    final w = availW ?? MediaQuery.sizeOf(context).width;
+    final cols = math.max(1, _sheet.maxCols);
+    var rawTotal = 46.0; // gutter
+    for (var ci = 0; ci < cols; ci++) {
+      rawTotal += (_sheet.colWidths[ci] ?? 108.0);
+    }
+    final target = ((w - 8.0) / math.max(1.0, rawTotal)).clamp(_minZoom, 1.50).toDouble();
+    setState(() => _zoom = target);
+  }
+
+  void _fitWholeSheet([double? availW, double? availH]) {
+    if (_sheets.isEmpty || !mounted) return;
+    final size = MediaQuery.sizeOf(context);
+    final w = availW ?? size.width;
+    final h = availH ?? (size.height - (_editing ? 280.0 : 190.0)).clamp(200.0, size.height).toDouble();
+    var lastRow = 0;
+    var lastCol = 0;
+    for (var r = 0; r < _sheet.rows.length; r++) {
+      final row = _sheet.rows[r];
+      for (var c = 0; c < row.length; c++) {
+        if (row[c].trim().isNotEmpty || _sheet.formulas.containsKey(cellKey(r, c))) {
+          if (r > lastRow) lastRow = r;
+          if (c > lastCol) lastCol = c;
+        }
+      }
+    }
+    final usedCols = math.max(1, math.min(_sheet.maxCols, lastCol + 1));
+    final usedRows = math.max(1, math.min(_sheet.rows.length, lastRow + 1));
+    var rawW = 46.0;
+    for (var ci = 0; ci < usedCols; ci++) {
+      rawW += (_sheet.colWidths[ci] ?? 108.0);
+    }
+    final rawH = 30.0 + (usedRows * 38.0);
+    final zW = (w - 8.0) / math.max(1.0, rawW);
+    final zH = (h - 8.0) / math.max(1.0, rawH);
+    final target = math.min(zW, zH).clamp(_minZoom, 1.50).toDouble();
+    setState(() => _zoom = target);
+    if (_vCtrl.hasClients) _vCtrl.jumpTo(0);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -559,6 +647,11 @@ class _ExcelSuiteScreenState extends State<ExcelSuiteScreen> {
       _sheets = [for (final s in widget.initialSheets!) s.copy()];
       _loading = false;
       _syncFxBar();
+      if (AppState.excelAutoFitOnOpen.value) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _fitAllColumns();
+        });
+      }
     } else if (widget.initialPath != null) {
       _loadFromDisk(widget.initialPath!);
     } else {
@@ -605,6 +698,11 @@ class _ExcelSuiteScreenState extends State<ExcelSuiteScreen> {
         _loading = false;
       });
       _syncFxBar();
+      if (AppState.excelAutoFitOnOpen.value) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _fitAllColumns();
+        });
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -882,7 +980,8 @@ class _ExcelSuiteScreenState extends State<ExcelSuiteScreen> {
     });
     _syncFxBar();
     if (_vCtrl.hasClients) {
-      _vCtrl.animateTo((r * 38.0 * _zoom).clamp(0.0, _vCtrl.position.maxScrollExtent), duration: const Duration(milliseconds: 200), curve: Curves.easeOut);
+      final rowH = (38.0 * _zoom).clamp(8.0, 84.0).toDouble();
+      _vCtrl.animateTo((r * rowH).clamp(0.0, _vCtrl.position.maxScrollExtent), duration: const Duration(milliseconds: 200), curve: Curves.easeOut);
     }
   }
 
@@ -1314,11 +1413,40 @@ class _ExcelSuiteScreenState extends State<ExcelSuiteScreen> {
                 ),
               ],
               const SizedBox(width: 8),
+              ActionChip(
+                avatar: const Icon(Icons.fit_screen_rounded, size: 15),
+                label: Text(tr('الجدول ككل', 'Whole sheet'), style: const TextStyle(fontSize: 11.5)),
+                onPressed: _fitWholeSheet,
+              ),
+              const SizedBox(width: 4),
+              ActionChip(
+                avatar: const Icon(Icons.swap_horiz_rounded, size: 15),
+                label: Text(tr('كل الأعمدة', 'Fit columns'), style: const TextStyle(fontSize: 11.5)),
+                onPressed: _fitAllColumns,
+              ),
+              const SizedBox(width: 6),
+              for (final preset in [0.25, 0.50, 0.75, 1.0, 1.50])
+                if (preset >= _minZoom)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: ChoiceChip(
+                      visualDensity: VisualDensity.compact,
+                      label: Text('${(preset * 100).round()}%', style: const TextStyle(fontSize: 10.5)),
+                      selected: (_zoom - preset).abs() < 0.03,
+                      onSelected: (_) => setState(() => _zoom = preset),
+                    ),
+                  ),
               const Icon(Icons.zoom_out, size: 16),
               SizedBox(
-                width: 110,
-                child: Slider(min: 0.65, max: 1.65, value: _zoom, onChanged: (v) => setState(() => _zoom = v)),
+                width: 120,
+                child: Slider(
+                  min: _minZoom,
+                  max: 2.50,
+                  value: _zoom.clamp(_minZoom, 2.50).toDouble(),
+                  onChanged: (v) => setState(() => _zoom = v),
+                ),
               ),
+              Text('${(_zoom * 100).round()}%', style: const TextStyle(fontSize: 11)),
               const Icon(Icons.zoom_in, size: 16),
             ],
           ]),
@@ -1359,6 +1487,18 @@ class _ExcelSuiteScreenState extends State<ExcelSuiteScreen> {
         actions: [
           if (_editing && _undo.isNotEmpty) IconButton(tooltip: tr('تراجع', 'Undo'), icon: const Icon(Icons.undo_rounded), onPressed: _doUndo),
           if (_editing && _redo.isNotEmpty) IconButton(tooltip: tr('إعادة', 'Redo'), icon: const Icon(Icons.redo_rounded), onPressed: _doRedo),
+          if (!_loading && _error == null)
+            IconButton(
+              tooltip: tr('تصغير لعرض كل الجدول', 'Fit whole sheet'),
+              icon: const Icon(Icons.fit_screen_rounded),
+              onPressed: _fitWholeSheet,
+            ),
+          if (!_loading && _error == null)
+            IconButton(
+              tooltip: tr('احتواء كل الأعمدة', 'Fit all columns'),
+              icon: const Icon(Icons.swap_horiz_rounded),
+              onPressed: _fitAllColumns,
+            ),
           IconButton(
             tooltip: _editing ? tr('وضع القراءة', 'View mode') : tr('تعديل (شريط Excel)', 'Edit ribbon'),
             icon: Icon(_editing ? Icons.visibility_rounded : Icons.edit_rounded),
@@ -1458,6 +1598,7 @@ class _ExcelSuiteScreenState extends State<ExcelSuiteScreen> {
                       searchQuery: _searchQuery,
                       rtl: _sheetRtl,
                       verticalController: _vCtrl,
+                      onZoomChanged: (z) => setState(() => _zoom = z),
                       onCellTap: (r, c) {
                         setState(() {
                           _activeRow = r;
@@ -1505,7 +1646,30 @@ class _ExcelSuiteScreenState extends State<ExcelSuiteScreen> {
                     width: double.infinity,
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
                     color: const Color(0xFF107C41).withValues(alpha: 0.1),
-                    child: Text(_selectionSummary(), textAlign: TextAlign.center, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, color: Color(0xFF0A5A2F))),
+                    child: Row(children: [
+                      Expanded(
+                        child: Text(_selectionSummary(), textAlign: TextAlign.start, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10.5, color: Color(0xFF0A5A2F))),
+                      ),
+                      const SizedBox(width: 6),
+                      InkWell(
+                        onTap: _fitAllColumns,
+                        child: Text('${(_zoom * 100).round()}% ▾', style: const TextStyle(fontSize: 10.5, color: Color(0xFF0A5A2F), fontWeight: FontWeight.w800)),
+                      ),
+                      IconButton(
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                        tooltip: tr('تصغير', 'Zoom out'),
+                        icon: const Icon(Icons.remove_circle_outline, size: 16, color: Color(0xFF0A5A2F)),
+                        onPressed: () => setState(() => _zoom = (_zoom - 0.15).clamp(_minZoom, 2.50).toDouble()),
+                      ),
+                      IconButton(
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                        tooltip: tr('تكبير', 'Zoom in'),
+                        icon: const Icon(Icons.add_circle_outline, size: 16, color: Color(0xFF0A5A2F)),
+                        onPressed: () => setState(() => _zoom = (_zoom + 0.15).clamp(_minZoom, 2.50).toDouble()),
+                      ),
+                    ]),
                   ),
                   Container(
                     height: 44,

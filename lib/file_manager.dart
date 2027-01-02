@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
 import 'package:share_plus/share_plus.dart';
+import 'archive_suite.dart';
 import 'core.dart';
 import 'doc_to_pdf.dart';
 import 'file_thumbs.dart';
@@ -34,9 +35,13 @@ class FileClipState {
 final fileClipboard = ValueNotifier<FileClipState?>(null);
 final fileManagerRev = ValueNotifier<int>(0);
 
-void bumpFileManager() {
+void bumpFileManager({String? targetDir, bool fullRescan = false}) {
   fileManagerRev.value++;
-  loadIndex(silent: true);
+  if (!fullRescan && AppState.instantIncrementalRefresh.value) {
+    quickDeltaRefresh(activeDir: targetDir ?? curDir.value);
+  } else {
+    loadIndex(silent: true);
+  }
 }
 
 Future<Map<String, int>?> fetchStorageInfo([String? path]) async {
@@ -361,7 +366,7 @@ Future<void> createNewFolderDialog(BuildContext context, String parentDir) async
       return;
     }
     await Directory(target).create(recursive: true);
-    bumpFileManager();
+    bumpFileManager(targetDir: parentDir);
     if (context.mounted) {
       notifyCmd(context, tr('تم إنشاء المجلد: $clean', 'Created folder: $clean'), icon: Icons.create_new_folder);
     }
@@ -382,7 +387,8 @@ Future<void> createNewTextFileDialog(BuildContext context, String parentDir) asy
   final target = await _uniqueEntityPath(parentDir, clean, false);
   try {
     await File(target).writeAsString('', flush: true);
-    bumpFileManager();
+    await upsertPathsInIndex([target]);
+    bumpFileManager(targetDir: parentDir);
     if (context.mounted) {
       notifyCmd(context, tr('تم إنشاء الملف: ${p.basename(target)}', 'Created file: ${p.basename(target)}'),
           icon: Icons.note_add);
@@ -438,7 +444,8 @@ Future<void> renameEntityDialog(BuildContext context, String oldPath) async {
       await File(oldPath).rename(newPath);
     }
     _updateTrackedPaths(oldPath, newPath);
-    bumpFileManager();
+    renamePathInIndex(oldPath, newPath);
+    bumpFileManager(targetDir: p.dirname(oldPath));
     if (context.mounted) {
       notifyCmd(context, tr('تمت إعادة التسمية إلى: $newName', 'Renamed to $newName'), icon: Icons.drive_file_rename_outline);
     }
@@ -461,7 +468,8 @@ Future<void> duplicateEntity(BuildContext context, String srcPath) async {
     return true;
   });
   if (ok == true && context.mounted) {
-    bumpFileManager();
+    await upsertPathsInIndex([dstPath]);
+    bumpFileManager(targetDir: p.dirname(srcPath));
     notifyCmd(context, tr('تم إنشاء نسخة: ${p.basename(dstPath)}', 'Duplicated: ${p.basename(dstPath)}'),
         icon: Icons.file_copy);
   }
@@ -730,7 +738,8 @@ Future<void> pasteClipboardInto(BuildContext context, String destDir) async {
   }
 
   fileClipboard.value = null;
-  bumpFileManager();
+  await refreshDirectoryInIndex(destDir);
+  bumpFileManager(targetDir: destDir);
   if (context.mounted) {
     notifyCmd(
       context,
@@ -1102,15 +1111,43 @@ Future<void> showFileOrFolderActionsSheet(
                       Navigator.push(context, MaterialPageRoute(builder: (_) => ImageConvertScreen(initialPaths: [path])));
                     },
                   ),
-                if (!isDir && const {'.zip', '.tar', '.gz', '.tgz'}.contains(ext))
+                if (!isDir && isSupportedArchivePath(path)) ...[
                   ListTile(
-                    leading: const Icon(Icons.unarchive, color: Colors.amber),
+                    leading: const Icon(Icons.create_new_folder_rounded, color: Colors.amber),
+                    title: Text(
+                      tr('فك الضغط إلى مجلد جديد ("${archiveStemName(path)}/")', 'Extract to new folder ("${archiveStemName(path)}/")'),
+                      style: const TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                    onTap: () {
+                      Navigator.pop(b);
+                      extractArchiveToNewFolder(context, path);
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.unarchive_outlined, color: Colors.orange),
                     title: Text(tr('فك الضغط هنا', 'Extract here')),
                     onTap: () {
                       Navigator.pop(b);
-                      extractArchiveHere(context, path);
+                      extractArchiveHereSmart(context, path);
                     },
                   ),
+                  ListTile(
+                    leading: const Icon(Icons.drive_file_move_outlined, color: Colors.blue),
+                    title: Text(tr('فك الضغط إلى مكان آخر...', 'Extract to...')),
+                    onTap: () {
+                      Navigator.pop(b);
+                      extractArchiveCustomDialog(context, path);
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.verified_outlined, color: Colors.green),
+                    title: Text(tr('فحص سلامة الأرشيف', 'Test archive integrity')),
+                    onTap: () {
+                      Navigator.pop(b);
+                      testArchiveIntegrityDialog(context, path);
+                    },
+                  ),
+                ],
                 if (!isDir)
                   ListTile(
                     leading: const Icon(Icons.apps_rounded, color: Colors.indigo),
@@ -1188,10 +1225,10 @@ Future<void> showFileOrFolderActionsSheet(
                 ),
                 ListTile(
                   leading: const Icon(Icons.folder_zip_outlined),
-                  title: Text(tr('ضغط إلى ملف ZIP', 'Compress to ZIP')),
+                  title: Text(tr('ضغط متقدم (ZIP / 7Z / TAR.GZ + كلمة مرور)', 'Compress (ZIP / 7Z / TAR.GZ)')),
                   onTap: () {
                     Navigator.pop(b);
-                    compressEntitiesToZip(context, [path]);
+                    showCreateArchiveDialog(context, [path]);
                   },
                 ),
                 if (showOpenLocation)
@@ -1707,10 +1744,10 @@ Future<void> showBatchActionsSheet(
                   ),
                 ListTile(
                   leading: const Icon(Icons.folder_zip_outlined, color: Colors.amber),
-                  title: Text(tr('ضغط العناصر في ملف ZIP', 'Compress to ZIP')),
+                  title: Text(tr('ضغط متقدم (ZIP / 7Z / TAR.GZ + كلمة مرور)', 'Compress (ZIP / 7Z / TAR.GZ)')),
                   onTap: () async {
                     Navigator.pop(b);
-                    await compressEntitiesToZip(context, paths, destDir: currentDir ?? p.dirname(paths.first));
+                    await showCreateArchiveDialog(context, paths, initialDir: currentDir ?? p.dirname(paths.first));
                     onClearSelection();
                   },
                 ),
@@ -1815,7 +1852,10 @@ class MultiSelectActionBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final filePaths = paths.where((x) => FileSystemEntity.typeSync(x) == FileSystemEntityType.file).toList();
+    final byPath = currentCatalog().byPath;
+    final filePaths = paths
+        .where((x) => byPath.containsKey(x) || (!x.endsWith('/') && p.extension(x).isNotEmpty))
+        .toList();
     final pdfCount = filePaths.where((x) => typeOf(x) == FType.pdf).length;
     final allImgs = filePaths.isNotEmpty && filePaths.length == paths.length && filePaths.every((x) => typeOf(x) == FType.image);
 
