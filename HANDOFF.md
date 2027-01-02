@@ -1,8 +1,8 @@
 # View All — وثيقة التسليم والمتابعة الشاملة (Project Handoff)
 
-> **آخر تحديث:** 2026-12-30
-> **الإصدار الحالي:** `v2.0.0+11` (`ViewAll-v2.0.apk`)
-> **الحالة:** اكتمل إصدار **`v2.0.0+11`** بالمزايا الثلاث الرئيسية المطلوبة: (1) **زر الإنشاء السريع المدمج (`+` صغير افتراضياً)** مع إمكانية تخصيص الحجم والنمط والشكل والمكان في الإعدادات مع معاينة مباشرة وزر استعادة، وإخفاء تلقائي أثناء التحديد المتعدد وهامش تمرير سفلي `80px` يمنع تغطية المحتوى، (2) **حزمة Office الكاملة بمستوى تطبيقات Word وExcel وPowerPoint** (`lib/office_parsers.dart`, `lib/excel_suite.dart`, `lib/word_ppt_suite.dart`) مع فتح وتحرير متدفق وسلس للملفات الكبيرة (`VirtualSpreadsheetViewport` + `ListView.builder` + صيغ حية `SUM/AVERAGE` + شرائح `16:9` وملاحظات متحدث وعرض تقديمي بليزر/حبر حي)، وتحسينات أداء وذاكرة عبر باقي العوارض (`CSV`/`Code`/`HTML`/`EPUB`/`Image`)، (3) **اكتشاف ذكي لملفات التطبيقات ومجلدات خاصة مخصّصة** (`lib/app_folders.dart` — واتساب، واتساب للأعمال، تيليجرام، فيسبوك/ماسنجر، إنستجرام، تيك توك، سناب شات، التحميلات، البلوتوث، الكاميرا، الماسح) مع إصلاح استبعاد `/Android/media`، وفحص `MediaStore` التكميلي، وربط مجلدات `SAF` مخصّصة من الإعدادات.
+> **آخر تحديث:** 2027-01-02
+> **الإصدار الحالي:** `v2.3.0+14` (`ViewAll-v2.3.apk`)
+> **الحالة:** اكتمل إصدار **`v2.3.0+14`** بجميع المتطلبات الجديدة: (1) **مركز الإعدادات المبوّب والبحث السريع (`lib/settings_hub.dart` — 6 تبويبات)** مع تحكم منفصل في كل ميزة من `v2.1` و`v2.2` و`v2.3`، (2) **الوصول الكامل لمجلدات `Android/data` و`Android/obb` عبر جميع الصلاحيات وSAF (`lib/saf_data_access.dart`)** مدمجاً مباشرة في متصفح الملفات والإعدادات، (3) **تبويبات PDF متعددة ودائمة (`lib/pdf_tabs_session.dart` + `PdfWorkspaceScreen`)** تحفظ كل ملفات PDF المفتوحة عند الخروج بالرجوع مع شريط استئناف سريع وإغلاق فردي وتثبيت وتقسيم شاشة وإعادة فتح المغلق، (4) **محرك الأرشيف الاحترافي الأصلي (`ArchiveEngine.kt` + `lib/archive_suite.dart`)** بضغطة واحدة لفك الضغط إلى مجلد جديد، ودعم `ZIP (AES-256)` و`7z` و`RAR4` (ورسالة واضحة لـ `RAR5`) و`TAR/GZ/BZ2/XZ` واختبار السلامة والإنشاء المتقدم، (5) **تسريع مشغّل الفيديو والبيانات والتصفح** (عزل مؤقت التقدم `_posNotifier` عن `Texture`، نقل `MediaPlayer` لخيط خلفي `mediaExecutor`، `SEEK_CLOSEST_SYNC`، تحميل المجلدات في Isolate غير حاجب، وفحص تفاضلي `quickDeltaRefresh` + `IndexedCatalog`)، (6) **شريط تمرير سهل السحب مع خيار يمين/يسار** واختيار مكان شريط التنقل الرئيسي (`أسفل` / `جانبي يمين` / `جانبي يسار`)، و(7) **تصغير كامل لملفات Office وخصوصاً Excel حتى `15%`** مع أزرار `الجدول ككل` و`كل الأعمدة` وPinch-to-Zoom وشبكة معاينة صفحات Word وفرز شرائح PowerPoint.
 
 ---
 
@@ -12,11 +12,11 @@
 | --- | --- |
 | **اسم التطبيق** | **View All** |
 | **Package ID / Namespace** | `com.viewall.view_all` |
-| **الإصدار الحالي (`pubspec.yaml`)** | `2.0.0+11` |
+| **الإصدار الحالي (`pubspec.yaml`)** | `2.3.0+14` |
 | **الاستخدام** | نسخة شخصية (بدون إعلانات / بدون خطط مدفوعة) |
-| **فكرة التطبيق** | عارض ومحرر ومدير ومنشئ ملفات شامل لجميع الأنواع (الهاتف + SD + USB + SAF + `/Android/media` لتطبيقات المراسلة)، مع حزمة PDF احترافية، حزمة Office كاملة (Word/Excel/PowerPoint)، دعم قلم S Pen وحفظ ذري متدفق |
+| **فكرة التطبيق** | عارض ومحرر ومدير ومنشئ ملفات شامل لجميع الأنواع (الهاتف + SD + USB + SAF + `Android/data` و`Android/obb` و`Android/media`)، مع حزمة PDF بتبويبات متعددة دائمة، حزمة Office كاملة، محرك أرشيف أصلي، دعم قلم S Pen وحفظ ذري متدفق |
 | **اللغة والاتجاه** | عربي (`RTL`) وإنجليزي (`LTR`) — قابل للتبديل الفوري من الإعدادات |
-| **الهوية البصرية** | Material 3 — اللون الأساسي أزرق (`Colors.blue`) — مظهر فاتح / داكن / النظام — خط **`Tajawal` Bold / ExtraBold** (مع تحجيم مرن `80%..145%`) — أيقونة **View All** (مجلد متعدد أنواع الملفات بدون عين) + لون مجلدات مخصّص + زر `+` إنشاء مدمج قابل للتخصيص |
+| **الهوية البصرية** | Material 3 — اللون الأساسي أزرق (`Colors.blue`) — مظهر فاتح / داكن / النظام — خط **`Tajawal` Bold / ExtraBold** (مع تحجيم مرن `80%..145%`) — أيقونة **View All** + لون مجلدات مخصّص + زر `+` إنشاء مدمج + مركز إعدادات مبوّب من 6 تبويبات مع بحث |
 | **مستودع GitHub** | https://github.com/Mohamed647802/View-All (خاص `Private` — الفرع الرئيسي `main` — المالك `Mohamed647802`) |
 | **مجلد إصدارات Google Drive** | [View All - Releases & Handoff](https://drive.google.com/drive/folders/11VmNKttzfXqFMvNYdJAYI27fnbmIXQ5x) (Folder ID: `11VmNKttzfXqFMvNYdJAYI27fnbmIXQ5x`) |
 | **معرّف ملف `HANDOFF.md` على Drive** | [`1tJ_C99orC8yCTeUm3zP6OIvf_XXrssyL`](https://docs.google.com/document/d/1tJ_C99orC8yCTeUm3zP6OIvf_XXrssyL/edit?usp=drivesdk&ouid=116513029641891143139&rtpof=true&sd=true) (يُحدَّث نفس الملف عبر `gdrive mutate update` بعد كل نسخة) |
@@ -36,7 +36,10 @@
 | `v1.7.0+8` | `ViewAll-v1.7.apk` | `b543c16` | `91.3 MB` (`91,286,190` B) | `1iNqiuikadTvgw7acSeumFXxmAtkKmiV-` | https://drive.google.com/file/d/1iNqiuikadTvgw7acSeumFXxmAtkKmiV-/view?usp=drivesdk | مرفوعة على Drive |
 | `v1.8.0+9` | `ViewAll-v1.8.apk` | `4c810fe` | `92.3 MB` (`92,303,090` B) | `1E0cmgiCblzmC8vgE7ftX_fJKnX88cjim` | https://drive.google.com/file/d/1E0cmgiCblzmC8vgE7ftX_fJKnX88cjim/view?usp=drivesdk | مرفوعة على Drive |
 | `v1.9.0+10` | `ViewAll-v1.9.apk` | `76030fd` | `132.3 MB` (`132,296,327` B) | `1Gn-dpw3gC79nDc2ZYTdNA376pbWg6xbM` | https://drive.google.com/file/d/1Gn-dpw3gC79nDc2ZYTdNA376pbWg6xbM/view?usp=drivesdk | مرفوعة على Drive |
-| `v2.0.0+11` (الحالية) | `ViewAll-v2.0.apk` | `d67c1f6` | `133.8 MB` (`133,840,291` B) | `11StNrYfnG8bLKcsI7UVKaA4lONQ3301J` | https://drive.google.com/file/d/11StNrYfnG8bLKcsI7UVKaA4lONQ3301J/view?usp=drivesdk | مرفوعة على Drive (الأحدث) |
+| `v2.0.0+11` | `ViewAll-v2.0.apk` | `d67c1f6` | `133.8 MB` (`133,840,291` B) | `11StNrYfnG8bLKcsI7UVKaA4lONQ3301J` | https://drive.google.com/file/d/11StNrYfnG8bLKcsI7UVKaA4lONQ3301J/view?usp=drivesdk | مرفوعة على Drive |
+| `v2.1.0+12` | `ViewAll-v2.1.apk` | `284facb` | `134.1 MB` (`134,087,503` B) | `1nOgwe5dUc5vkaax8HBkyAk-u6FfM3-Up` | https://drive.google.com/file/d/1nOgwe5dUc5vkaax8HBkyAk-u6FfM3-Up/view?usp=drivesdk | مرفوعة على Drive |
+| `v2.2.0+13` | `ViewAll-v2.2.apk` | `d378653` | `134.1 MB` (`134,103,887` B) | `1OpByUExO600eMhuJwMtAlsVPBzG7y7_7` | https://drive.google.com/file/d/1OpByUExO600eMhuJwMtAlsVPBzG7y7_7/view?usp=drivesdk | مرفوعة على Drive |
+| `v2.3.0+14` (الحالية) | `ViewAll-v2.3.apk` | `3fb4617` | `135.8 MB` (`135,794,969` B) | `1TCbQg-UnKYNRreTYFtsiiDK1Iche2pVq` | https://drive.google.com/file/d/1TCbQg-UnKYNRreTYFtsiiDK1Iche2pVq/view?usp=drivesdk | مرفوعة على Drive (الأحدث) |
 
 > **ملاحظة:** ملفات `.apk` مستبعدة من مستودع GitHub عبر `.gitignore` بسبب حجمها الكبير؛ تُحفظ جميع نسخها في مجلد Google Drive أعلاه، بينما يُحفظ الكود والخطوط ونماذج OCR والأيقونات ووثيقة `HANDOFF.md` على GitHub.
 
@@ -49,7 +52,8 @@
 - **Dart SDK:** `^3.14.0`
 - **Java:** OpenJDK `21` (`21.0.13.0.3`)
 - **Android SDK:** `/opt/android-sdk` — Platforms: `android-34`, `android-35`, `android-36` — CMake: `3.22.1`
-- **Android Gradle (`android/app/build.gradle.kts`):** `compileSdk`, `minSdk`, `targetSdk` مرتبطة بـ `flutter.*` — `JVM_17` — مرآة Google GCS Maven Central (`https://maven-central.storage-download.googleapis.com/maven2/`) في `android/build.gradle.kts` لتفادي قيود `429` — قواعد R8 في `android/app/proguard-rules.pro` (بما فيها `-dontwarn com.gemalto.jp2.JP2Decoder` و`JP2Encoder`).
+- **Android Gradle (`android/app/build.gradle.kts`):** `compileSdk` = `36` (`flutter.compileSdkVersion`), **`minSdk = maxOf(flutter.minSdkVersion, 26)`**, `targetSdk` مرتبطة بـ `flutter.*` — `JVM_17` — مرآة Google GCS Maven Central (`https://maven-central.storage-download.googleapis.com/maven2/`) — قواعد R8 في `android/app/proguard-rules.pro` (شاملة `zip4j`, `commons-compress`, `xz`, `brotli`, `junrar`, `slf4j`, `java.beans`, `JP2`).
+- **مكتبات الأرشيف الأصلية (Gradle `v2.3`):** `net.lingala.zip4j:zip4j:2.11.5`, `org.apache.commons:commons-compress:1.26.1`, `org.tukaani:xz:1.9`, `org.brotli:dec:0.1.2`, `com.github.junrar:junrar:7.5.5`.
 - **المسار المحلي للمشروع:** `/home/antigravity/view_all`
 
 ### الحزم في `pubspec.yaml`
@@ -61,7 +65,7 @@
 | `pdfrx` | `^3.8.2` | عرض PDF، أوضاع العرض/الورق، الروابط التفاعلية، التعديل فوق الصفحات، البحث، الفهرس، واستخراج النص |
 | `pdf` *(جديد v1.9)* | `^3.14.0` | توليد ملفات PDF متجهية عربية/إنجليزية (تحويل Office/Code/CSV/MD/HTML/EPUB، إنشاء PDF فارغ/مسطر/مربعات/منقّط، وملخص التعليقات) |
 | `flutter_tesseract_ocr` *(جديد v1.9)* | `^0.4.32` | التعرف الضوئي أوفلاين (`Tesseract 4` مع `psm: 3`) لاستخراج النص العربي/الإنجليزي وطبقة `HOCR` القابلة للبحث |
-| `shared_preferences` | `^2.5.6` | حفظ الإعدادات، المفضلة، آخر الملفات، آخر صفحة/فصل، العلامات المرجعية، المجلدات المثبّتة والحديثة، وترتيب الأدوات |
+| `shared_preferences` | `^2.5.6` | حفظ الإعدادات، المفضلة، آخر الملفات، تبويبات PDF المفتوحة، آخر صفحة/فصل، العلامات المرجعية، المجلدات المثبّتة والحديثة، وترتيب الأدوات |
 | `path_provider` | `^2.1.7` | مسارات التخزين |
 | `permission_handler` | `^12.0.1` | صلاحية الوصول لكل الملفات (**مثبّتة على `^12.0.1` لأن الإصدار `13.x` يتطلب `compileSdk 37`**) |
 | `share_plus` | `^13.3.1` | مشاركة الملفات (مفرد ومتعدد) |
@@ -70,10 +74,11 @@
 | `intl` | `^0.20.3` | دعم التنسيقات واللغة |
 | `photo_view` | `^0.15.0` | عرض الصور وتكبيرها بسلاسة |
 | `image` | `^4.14.0` | معالجة الصور وتحويل الصيغ وتعديلات التدوير/القلب/القص/الحجم وفلاتر الماسح الضوئي |
-| `archive` | `^4.8.0` | قراءة وفك ضغط وضغط `ZIP`, `TAR`, `GZ` وبناء/قراءة `DOCX`/`XLSX`/`PPTX`/`EPUB` |
+| `archive` | `^4.8.0` | بناء/قراءة `DOCX`/`XLSX`/`PPTX`/`EPUB` |
 | `xml` *(ترقية v1.9)* | `^7.0.1` | تحليل ملفات XML داخل `Office` و`EPUB` (مطلوب لـ `pdf ^3.14.0`) |
 | `html` | `^0.15.7` | استخراج نص فصول الكتب الإلكترونية `EPUB` و`HTML` وتحليل `HOCR` |
 | **`com.tom-roush:pdfbox-android`** *(أندرويد أصلي v1.9)* | `2.0.27.0` | المحرك المتجهي `PdfProEngine.kt`: طبقة `__viewall_layer_v2.json`، التسطيح، تشفير `AES-256`، `AcroForms`، Metadata، قص الهوامش، OCR، والطمس الأمني |
+| **`zip4j` + `commons-compress` + `xz` + `brotli` + `junrar`** *(أندرويد أصلي v2.3)* | انظر أعلاه | المحرك الأصلي للأرشيف `ArchiveEngine.kt` (`ZIP AES-256`, `7z`, `RAR4`, `TAR/GZ/BZ2/XZ`, اختبار السلامة، وإنشاء أرشيف متقدم) |
 | `flutter_lints` (dev) | `^6.0.0` | قواعد تحليل الكود |
 
 ### الأصول والخطوط (`assets/`)
@@ -82,27 +87,38 @@
 - **الأيقونات الأصلية (`android/app/src/main/res/`):** `mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/ic_launcher.png` + `ic_launcher_round.png` + `ic_launcher_foreground.png` + `mipmap-anydpi-v26/ic_launcher.xml` + `ic_launcher_round.xml` + `drawable/ic_launcher_background.xml`.
 - **الخطوط المضمّنة (`assets/fonts/`):** `Tajawal` (الواجهة + PDF عريض) + `Cairo` (PDF عادي), `Amiri`, `Almarai`, `Changa`, `ReemKufi`, `ArefRuqaa`, `IBMPlexSansArabic`.
 
-### القنوات الأصلية (`MainActivity.kt` & `PdfProEngine.kt`)
-- **`com.viewall/pdf_pro`** *(جديد v1.9)*: `loadEmbeddedLayer`, `saveVectorAnnotations`, `flattenPdf`, `encryptPdf`, `getMetadata`, `setMetadata`, `getFormFields`, `fillFormFields`, `cropPages`, `resetCrop`, `embedOcrSearchableLayer`, `applyTrueRedaction`, `printPdf` (`PrintManager`), `openExternalUri`, و`captureCameraPhoto` (عبر `FileProvider`).
+### القنوات الأصلية (`MainActivity.kt`, `PdfProEngine.kt`, `ArchiveEngine.kt`)
+- **`com.viewall/archive`** *(جديد v2.3 — `ArchiveEngine.kt`)*: `inspectArchive`, `extractArchive`, `extractSingleToTemp`, `testArchive`, `createArchive`, `cancelArchiveJob`, وبث التقدم `onProgress`.
+- **`com.viewall/pdf_pro`** *(v1.9)*: `loadEmbeddedLayer`, `saveVectorAnnotations`, `flattenPdf`, `encryptPdf`, `getMetadata`, `setMetadata`, `getFormFields`, `fillFormFields`, `cropPages`, `resetCrop`, `embedOcrSearchableLayer`, `applyTrueRedaction`, `printPdf` (`PrintManager`), `openExternalUri`, و`captureCameraPhoto`.
 - **`com.viewall/tts`**: القراءة الصوتية الأصلية.
-- **`com.viewall/intent`**: استقبال `ACTION_VIEW` و`ACTION_SEND` (**بما فيها `*/*` لأي نوع ملف مخصّص** مع الحفاظ على الامتداد الأصلي للملفات الواردة).
-- **`com.viewall/media`**: مشغّل فيديو/صوت أصلي + `volume` (كتم/تشغيل) *(جديد v1.9)* + `captureFrame` (التقاط صورة من أي لحظة بالفيديو) *(جديد v1.9)*.
+- **`com.viewall/intent`**: استقبال `ACTION_VIEW` و`ACTION_SEND` (بما فيها `*/*`).
+- **`com.viewall/media`**: مشغّل فيديو/صوت أصلي على خيط خلفي `mediaExecutor` مع دعم `fast` seek (`SEEK_CLOSEST_SYNC` / `SEEK_CLOSEST` على API 26+) + `volume` + `captureFrame`.
 - **`com.viewall/apk`**: فحص (`inspect`) وتثبيت (`install`) حزم APK عبر `FileProvider`.
-- **`com.viewall/files`**: `getThumbnail`, `openWith`, `mediaInfo`, `storageInfo`, `listVolumes`, `saveViaSystemPicker` (`ACTION_CREATE_DOCUMENT` / SAF), **`listMediaStoreFiles`** *(جديد v2.0)*، **`pickVisualImage`** *(جديد v2.0)*، **`pickSafFolderCopy`** *(جديد v2.0 — `ACTION_OPEN_DOCUMENT_TREE`)*، ومستقبل البث التلقائي `onVolumesChanged`.
+- **`com.viewall/files`**: `getThumbnail`, `openWith`, `mediaInfo`, `storageInfo`, `listVolumes`, `saveViaSystemPicker`, `listMediaStoreFiles` (مع دعم `modifiedAfterSec` للتحديث التفاضلي Delta), `pickVisualImage`, `pickSafFolderCopy`, **`decodeHeicToJpg`**, ومجموعة **`Android/data` & SAF** *(جديد v2.3)*: `getFullAccessStatus`, `listAndroidDataTargets`, `requestSafTreeForPath`, `openSystemDocumentsUi`, `listPersistedSafTrees`, `releaseSafTree`, `listSafChildren`, `materializeSafDocument`, `safCreateFolder`, `safDeleteDocument`, `safRenameDocument`, `safCopyToLocal`, `safUploadFromLocal`.
 
 ---
 
 ## 3. الهيكل المعماري وخريطة الملفات والتخزين المحلي
+
+#### خريطة الملفات الجديدة والمحدّثة في `v2.3.0+14`
+- **`android/app/src/main/kotlin/com/viewall/view_all/ArchiveEngine.kt`** *(جديد v2.3)*: محرك الأرشيف الأصلي (`com.viewall/archive`) مع دعم `ZIP (AES-256/ZipCrypto)`، `7z`، `RAR4` (مع خطأ منظّم `RAR5_OR_ENCRYPTED`)، `TAR`/`TGZ`/`TBZ2`/`TXZ`/`GZ`/`BZ2`/`XZ`، حماية Zip-Slip، سياسات التعارض، ومنع المجلد المزدوج.
+- **`lib/archive_suite.dart`** *(جديد v2.3)*: `ProArchiveViewerScreen` بمسارات breadcrumbs، بحث، فرز، تحديد متعدد، فك ضغط بضغطة واحدة إلى مجلد جديد، حوار فك ضغط مخصّص، اختبار سلامة الأرشيف، وحوار إنشاء أرشيف متقدم (`showCreateArchiveDialog`).
+- **`lib/pdf_tabs_session.dart`** *(جديد v2.3)*: مدير جلسات تبويبات PDF الدائم (`PdfTabsSession` — حفظ في `SharedPreferences` بمفاتيح `va_open_pdf_tabs_v1` / `va_active_pdf_tab_v1` / `va_closed_pdf_tabs_v1` مع التثبيت، إعادة الترتيب، وإعادة فتح المغلق).
+- **`lib/saf_data_access.dart`** *(جديد v2.3)*: `FullAccessStatus`, `PersistedSafTree`, `AndroidDataTarget`, `SafTreeBrowserScreen`, `AndroidDataHubView` (مضمّنة داخل تبويب الملفات عند فتح مجلد مقيّد)، و`AndroidDataExplorerScreen`.
+- **`lib/settings_hub.dart`** *(جديد v2.3)*: `TabbedSettingsView` — مركز إعدادات من **6 تبويبات** مع شريط بحث فوري عبر جميع الإعدادات وتحكم منفصل في كل ميزة من `v2.1` و`v2.2` و`v2.3`.
+- **`lib/viewers.dart`**: `PdfWorkspaceScreen` (LRU keep-alive `IndexedStack` + شريط تبويبات مع `✕` وتثبيت وتقسيم شاشة وإعادة فتح المغلق + حفظ كل التبويبات المفتوحة عند الخروج بالرجوع) و`OpenPdfTabsBanner`.
+- **`lib/core.dart`**: `IndexedCatalog` (`currentCatalog()` بـ O(1))، `quickDeltaRefresh` (`modifiedAfterSec`)، `scanAllVolumesParallel`، `clearIndexDiskCache`، مقبض `AppScrollbar` السهل مع اختيار الجهة (`يمين` / `يسار` / `تلقائي`) والحجم وفقاعة `%`، ومفاتيح `AppState` الجديدة مع `resetAllSettingsToDefaults()`.
+- **`lib/excel_suite.dart` & `lib/word_ppt_suite.dart`**: تصغير `Excel` حتى `15%` + `Fit Whole Sheet` / `Fit All Columns` + Pinch-to-Zoom + شرائح نسب، تصغير `Word` (`25%..250%`) + شبكة صفحات مصغّرة، وشبكة فرز وتكبير شرائح `PowerPoint` (`30%..200%`).
+- **`lib/other_viewers.dart`**: عزل مؤقت تقدم الفيديو `_posNotifier` لمنع إعادة بناء `Texture` كل 300ms + `fast` seek + تفويض `ArchiveViewerScreen` إلى `ProArchiveViewerScreen`.
+- **`lib/main.dart`**: استبدال `SettingsTab` بـ `TabbedSettingsView`، تحديث تفاضلي تلقائي عند العودة للتطبيق (`WidgetsBindingObserver`)، اختيار مكان شريط التنقل الرئيسي (`أسفل` / `جانبي يمين` / `جانبي يسار`)، `_listDirRawIsolate` غير الحاجب، اختصارات `Android/data` و`Android/obb` و`Android/media`، `OpenPdfTabsBanner`، وربط `selectionPreviewEnabled` و`pinScrollOnSelect` و`asyncFolderCounts`.
 
 ### خريطة الملفات الجديدة والمحدّثة في `v2.0.0+11`
 - **`lib/app_folders.dart`** *(جديد v2.0)*: تعريف `kPresetAppFolders` (11 مجلداً مصنّفاً تشمل واتساب، واتساب للأعمال، تيليجرام، فيسبوك/ماسنجر، إنستجرام، تيك توك، سناب شات، التحميلات، البلوتوث، الكاميرا، والماسح) + اكتشاف ديناميكي لـ `/Android/media/<pkg>`، أيقونات ومصغّرات `AppFolderThumbnail`، أسماء ودّية `friendlyFolderDisplay`، حوار ربط مجلدات SAF `addCustomAppFolderDialog`، وواجهات `HomeAppFoldersSection`، `FilesAppShortcutsStrip`، `CategoryAppFoldersStrip`، `AllAppFoldersScreen`، و`AppFolderViewerScreen`.
 - **`lib/office_parsers.dart`** *(جديد v2.0)*: محلّل Office متدفق غير حاجب (`parseRichOfficeFile({'path': ...})`) عبر `xml_events.dart` (يستخدم `.value` المتوافق مع `xml 7.x`) يدعم `XLSX`/`XLTX`/`ODS` (حتى `100k` صف)، `CSV`/`TSV` بكشف الفاصل تلقائياً، `DOCX`/`DOTX`/`ODT` مع استخراج الصور، `RTF` عربي (`\uN` + Windows-1256)، و`PPTX`/`POTX`/`ODP` مع الصور وملاحظات المتحدث + محرك صيغ `ExcelFormulaEngine` + بنّاءات حفظ غير متزامنة `buildRichXlsxBytes` / `buildRichDocxBytes` / `buildRichPptxBytes` (`0` استدعاءات `readAsBytesSync(`).
 - **`lib/excel_suite.dart`** *(جديد v2.0)*: `VirtualSpreadsheetViewport` (تمرير فائق السرعة بـ `itemExtent` ثابت ومزامنة أفقية وتجميد العناوين والصف/العمود الأول) + `ExcelSuiteScreen` (قوالب بصيغ حية `SUM`/`AVERAGE`، شريط تبويبات `Home`/`Formulas`/`Data & View`، مربع الاسم و`fx`، تصفية تلقائية، فرز، أوراق متعددة، Undo/Redo، شريط إحصائيات، حفظ تلقائي، وتصدير PDF).
 - **`lib/word_ppt_suite.dart`** *(جديد v2.0)*: `WordSuiteScreen` (محرر Word كسول بـ `ListView.builder`، خطوط وتنسيقات B/I/U/S وألوان وتظليل وأنماط عناوين ومحاذاة وجداول وصور أصلية وفواصل صفحات وتخطيط طباعة A4 ورأس/تذييل ومخطط مستند وبحث واستبدال وإحصائيات و4 سمات ورق وS Pen وTTS) + `PowerPointSuiteScreen` و`PresentationPlayerScreen` (لوحة `16:9`، شريط مصغّرات، 6 سمات، ملاحظات متحدث، مؤشر ليزر وحبر حي ومؤقت وتقديم تلقائي).
-- **`android/app/src/main/AndroidManifest.xml` & `MainActivity.kt`**: إضافة أنواع `dotx`/`xltx`/`potx`/`odt`/`ods`/`odp`/`tsv` لمرشحات `ACTION_VIEW`/`ACTION_SEND`/`octet-stream` و`knownExtensions`/`extensionForMime`/`mimeForExtension`، مع تنفيذ `listMediaStoreFiles`، `launchPickVisualImage` (`reqPickImage = 9044`)، و`launchPickSafTree` + `resolveTreeDirPath` (`reqPickSafTree = 9045`).
-- **`lib/core.dart`**: إضافة امتدادات Office/OpenDocument الجديدة، إصلاح `scanAllVolumes` لاجتياز `/Android/media` فقط (مع تخطي `Android/data` و`Android/obb` ومجلدات الكاش والمصغّرات)، دمج `extraScanDirs` و`listMediaStoreFiles` داخل `loadIndex`، وإضافة `CreateFabStyle`/`CreateFabShape`/`CreateFabPosition` وحقول ومفاتيح Office وCreate FAB.
-- **`lib/viewers.dart` & `lib/office_studio.dart` & `lib/other_viewers.dart`**: توجيه `FType.office` و`showCreateNewHubSheet` و`openTableEditorFromFile` نحو الحزمة الجديدة (`ExcelSuiteScreen`/`WordSuiteScreen`/`PowerPointSuiteScreen`)، إضافة زر `HD` واستخدام `ResizeImage.resizeIfNeeded(2560)` في `ImageScreen`، تخزين مؤقت لـ `CodeViewerScreen` + عرض `CSV` بـ `VirtualSpreadsheetViewport` + معاينة HTML كسولة + شريط قفز `%` للملفات الضخمة، محوّل `parseOfficeFilePublic` فوق `parseRichOfficeFile`، وعرض فقرات `EPUB` بـ `ListView.builder`.
-- **`lib/main.dart`**: ويدجت `AppCreateFab` المدمج الافتراضي (`smallPlus`، يختفي تلقائياً أثناء التحديد المتعدد أو عند اختيار `hidden`) مع هامش سفلي `80px` في كل القوائم والشبكات، ودمج أقسام مجلدات التطبيقات وأسمائها الودّية، وإضافة 3 أقسام إعدادات جديدة (`زر الإنشاء السريع (+)` بمعاينة مباشرة وزر استعادة، `إعدادات ملفات Office`، و`مجلدات التطبيقات`).
+- **`android/app/src/main/AndroidManifest.xml` & `MainActivity.kt`**: إضافة `QUERY_ALL_PACKAGES` *(v2.3)*، وأنواع `dotx`/`xltx`/`potx`/`odt`/`ods`/`odp`/`tsv` لمرشحات `ACTION_VIEW`/`ACTION_SEND`/`octet-stream`، مع تنفيذ `listMediaStoreFiles` (بما فيها `modifiedAfterSec`)، `launchPickVisualImage`، `launchPickSafTree`، ومجموعة SAF/`Android/data` الكاملة (`reqGrantSafTree = 9046`)، و`mediaExecutor`/`ioExecutor`.
+- **`lib/trash_manager.dart`** *(جديد v2.1)*: سلة المحذوفات المؤقتة (`RecentlyDeletedScreen`) مع الاستعادة والحذف النهائي ومدة الاحتفاظ.
 
 ### خريطة الملفات الأساسية السابقة (`v1.9.0+10` وما قبلها)
 - **`android/app/src/main/kotlin/com/viewall/view_all/PdfProEngine.kt`**: المحرك الأصلي لـ `PDFBox-Android` (ذاكرة مدعومة بالقرص `setupTempFileOnly`) لتشغيل الحفظ المتجهي (`__viewall_layer_v2.json`), التسطيح, تشفير `AES-256`, `AcroForms`, Metadata, قص الهوامش, طبقة البحث `OCR`, الطمس الأمني الحقيقي, والطباعة المباشرة عبر `PrintManager`.
@@ -119,6 +135,7 @@
 | `scrollbarAlways` | `bool` | `false` مع الحركة (افتراضي) / `true` دائم الظهور |
 | `filesGridView` / `showHiddenFiles` | `bool` | عرض قائمة/شبكة / إظهار الملفات المخفية |
 | `fontScale` / `thumbSize` | `double` | معامل الخط (`0.80..1.45`) / حجم المصغّرة (`44..104 px`) |
+| `hideThumbYellowBorder` / `cleanFolderIcon` | `bool` | إخفاء الإطار الأصفر / أيقونة مجلد بسيطة |
 | `categoryByFolder` | `bool` | `true` تجميع الأقسام حسب المجلدات (افتراضي) / `false` مسطّح |
 | `pdfBarDock` / `editBarDock` | `int` | موضع الشريطين (`0` فوق، `1` تحت، `2` يمين، `3` يسار) |
 | `tapPdfFullscreen` | `bool` | إخفاء/إظهار أشرطة PDF بضغطة عادية (افتراضي `true`) |
@@ -130,14 +147,23 @@
 | `pdfLockHorizontal` / `pdfTwoPageCover` | `bool` | قفل التمرير الأفقي / غلاف منفرد في وضع الصفحتين |
 | `alwaysAskSaveDir` / `pinnedSaveDirs` / `recentSaveDirs` | `bool` / `List<String>` | إعدادات ومجلدات الحفظ الشامل |
 | `epubCh:<path>` / `epubBm:<path>` | `int` / `List<String>` | آخر فصل مقروء والعلامات المرجعية للكتب `EPUB` |
-| `createFabStyle` *(جديد v2.0)* | `int` | نمط/حجم زر الإنشاء (`0=smallPlus` افتراضي، `1=miniPill`، `2=regularPlus`، `3=extendedPill`، `4=hidden`) |
-| `createFabShape` *(جديد v2.0)* | `int` | شكل زر الإنشاء (`0=circle` افتراضي، `1=roundedSquare`، `2=stadium`، `3=diamond`) |
-| `createFabPosition` *(جديد v2.0)* | `int` | موضع زر الإنشاء (`0=end` افتراضي، `1=start`، `2=center`) |
-| `officeOpenInEdit` *(جديد v2.0)* | `bool` | فتح ملفات Office في وضع التعديل مباشرة (افتراضي `false`) |
-| `wordPrintLayout` *(جديد v2.0)* | `bool` | تخطيط طباعة A4 افتراضياً في Word (افتراضي `false`) |
-| `excelDirectionMode` *(جديد v2.0)* | `int` | اتجاه أوراق Excel (`0=تلقائي`، `1=RTL`، `2=LTR`) |
-| `autoSaveOffice` *(جديد v2.0)* | `bool` | الحفظ التلقائي لملفات Office (افتراضي `true`) |
-| `extraScanDirs` *(جديد v2.0)* | `List<String>` | المجلدات الإضافية المربوطة عبر SAF أو الإدخال اليدوي |
+| `createFabStyle` / `createFabShape` / `createFabPosition` *(v2.0)* | `int` | نمط وشكل وموضع زر الإنشاء السريع (`+`) |
+| `officeOpenInEdit` / `wordPrintLayout` / `excelDirectionMode` / `autoSaveOffice` *(v2.0)* | `bool` / `int` | إعدادات حزمة Office |
+| `extraScanDirs` *(v2.0)* | `List<String>` | المجلدات الإضافية المربوطة عبر SAF أو الإدخال اليدوي |
+| `preserveScrollOnBack` / `showQuickJumpButtons` *(v2.1)* | `bool` | حفظ موضع التمرير / أزرار القفز لأعلى وآخر القائمة |
+| `videoControlsLtr` / `videoNextAfterDelete` / `videoSeekSeconds` *(v2.1)* | `bool` / `int` | إعدادات مشغّل الفيديو |
+| `useTrashOnDelete` / `trashRetentionDays` *(v2.1)* | `bool` / `int` | سلة المحذوفة مؤخراً ومدة الاحتفاظ |
+| `scrollbarEnabled` / `scrollbarSide` / `scrollbarThumbScale` / `scrollbarShowBubble` *(جديد v2.3)* | `bool` / `int` / `double` | تحكم كامل في شريط التمرير السهل (يمين / يسار / حجم / فقاعة `%`) |
+| `appNavPosition` / `quickJumpSide` *(جديد v2.3)* | `int` | مكان شريط التنقل الرئيسي (`0=تلقائي`, `1=أسفل`, `2=يمين`, `3=يسار`) وأزرار القفز |
+| `selectionPreviewEnabled` / `pinScrollOnSelect` *(جديد v2.3)* | `bool` | زر المعاينة وتثبيت التمرير أثناء التحديد المتعدد |
+| `includeAndroidDataInScan` / `fastStartupCache` / `autoRefreshOnResume` / `instantIncrementalRefresh` / `asyncFolderCounts` *(جديد v2.3)* | `bool` | نطاق `Android/data` وتحكم الكاش والتحديث التفاضلي |
+| `parallelScanWorkers` / `thumbConcurrency` *(جديد v2.3)* | `int` | توازي الفحص (`1..6`) والمصغّرات (`2..8`) |
+| `pdfMultiTabsEnabled` / `pdfRememberOpenTabs` / `pdfAlwaysShowTabBar` / `pdfShowOpenTabsBanner` / `pdfKeepAliveTabs` *(جديد v2.3)* | `bool` / `int` | تبويبات PDF المتعددة الدائمة |
+| `va_open_pdf_tabs_v1` / `va_active_pdf_tab_v1` / `va_closed_pdf_tabs_v1` *(جديد v2.3)* | `String` | الجلسة المحفوظة لتبويبات PDF المفتوحة والمغلقة حديثاً |
+| `videoDoubleTapSeek` / `videoFastHardwareSeek` *(جديد v2.3)* | `bool` | القفز بالضغط مرتين والتقديم السريع `SEEK_CLOSEST_SYNC` |
+| `heicAutoDecode` / `heicMaxDim` *(جديد v2.3)* | `bool` / `int` | فك ترميز صور HEIC/HEIF والدقة القصوى (`1600`/`2560`/`4096`) |
+| `excelAllowOverviewZoom` / `excelAutoFitOnOpen` *(جديد v2.3)* | `bool` | تصغير Excel حتى `15%` واحتواء الأعمدة تلقائياً عند الفتح |
+| `archiveDefaultExtractMode` / `archiveOpenFolderAfterExtract` / `archiveAvoidDoubleFolder` *(جديد v2.3)* | `int` / `bool` | سلوك فك ضغط الأرشيف الافتراضي |
 | `pdfSaveMode` / `autoSavePdf` / `confirmCommands` | `int` / `bool` | خيار حفظ PDF / الحفظ التلقائي / تأكيد الأوامر |
 | `editToolsOrder` / `pdfMenuOrder` / `pdfHubOrder` | `List<String>` | ترتيب الأدوات المخصص |
 | `pdfSaveFile:<path>` / `pg:<path>` / `bm:<path>` | `int` / `int` / `List<String>` | قواعد الملف / آخر صفحة / العلامات المرجعية |
@@ -155,47 +181,46 @@
 - **`v1.6.0+7` (`ViewAll-v1.6.apk` — commit `7359f1b`):** دعم SD/USB والتحديد المتعدد الكامل، تصميم التابلت، تحجيم الخط (`80%..145%`) والمصغّرات (`44..104 px`)، تجميع الأقسام حسب المجلدات، تحريك أشرطة PDF للجهات الأربع، أداة الملاحظة الغنية (`ملاحظة`)، أداتا `إضافة صورة` و`إضافة صفحة`، إخفاء/إظهار الأدوات مع الترتيب، وملء الشاشة بضغطة على PDF.
 - **`v1.7.0+8` (`ViewAll-v1.7.apk` — commit `b543c16`):** تصفّح كل الأقسام حسب مكان التخزين أولاً، إصلاح زر الرجوع والتنقل، عامل الفرز والفلترة `مكان الملف`، خيارات المصغّرات، وإعادة تصميم أيقونة التطبيق بدون العين.
 - **`v1.8.0+9` (`ViewAll-v1.8.apk` — commit `4c810fe`):** منظومة قلم سامسونج تابلت الذكي (`S Pen`)، الحل الجذري لمشكلة الحفظ في الملفات الكبيرة (حفظ متدفق واستبدال ذري و`PdfEditJournal`)، وصورة المجلد الحقيقية مع منتقي لون المجلد.
-- **`v1.9.0+10` (`ViewAll-v1.9.apk` — commit `76030fd`):**
-  - حزمة PDF الاحترافية الكاملة (المحاور الـ 5)، متصفح الحفظ الشامل (`lib/universal_save.dart`)، استوديو إنشاء `OOXML`/`PDF`/`ZIP` (`lib/office_studio.dart`)، وأساسيات كل قسم وعارض + عارض `UniversalFileViewerScreen` لملفات `FType.other`.
-- **`v2.0.0+11` (`ViewAll-v2.0.apk` — commit `d67c1f6` — الحالية):**
-  1. **زر الإنشاء السريع المدمج (`AppCreateFab`):**
-     - استبدال الزر الممتد الكبير بزر **`+` صغير افتراضياً** مع إخفاء تلقائي أثناء التحديد المتعدد، وإضافة هامش سفلي `80px` لكل قوائم وشبكات الملفات والأقسام لمنع تغطية أي عنصر أسفل الشاشة.
-     - قسم كامل في الإعدادات (`زر الإنشاء السريع (+)`) مع **معاينة مباشرة** وزر `افتراضي` لتخصيص النمط/الحجم (`smallPlus`, `miniPill`, `regularPlus`, `extendedPill`, `hidden`)، الشكل (`circle`, `roundedSquare`, `stadium`, `diamond`)، والمكان (`end`, `start`, `center`).
-  2. **حزمة Office الكاملة وأداء سلس للملفات الكبيرة:**
-     - `lib/office_parsers.dart`: محلّل متدفق عبر `xml_events.dart` (حتى `100k` صف في `XLSX`/`XLTX`/`ODS`، `CSV`/`TSV` بكشف الفاصل تلقائياً، `DOCX`/`DOTX`/`ODT` مع الصور، `RTF` عربي، `PPTX`/`POTX`/`ODP` مع الصور والملاحظات)، وبنّاءات حفظ غير متزامنة خالية تماماً من `readAsBytesSync(`.
-     - `lib/excel_suite.dart`: `VirtualSpreadsheetViewport` + `ExcelSuiteScreen` (صيغ حية، شريط تبويبات، `fx` ومربع الاسم، تصفية وفرز، أوراق متعددة، Undo/Redo، حفظ تلقائي، وتصدير PDF).
-     - `lib/word_ppt_suite.dart`: `WordSuiteScreen` (قائمة فقرات كسولة، تنسيقات Word الكاملة، جداول، صور أصلية، فواصل صفحات، تخطيط طباعة A4، رأس/تذييل، مخطط مستند، بحث واستبدال، 4 سمات ورق، S Pen، وTTS) + `PowerPointSuiteScreen` و`PresentationPlayerScreen` (`16:9`، 6 سمات، ملاحظات متحدث، ليزر وحبر حي، ومؤقت وتقديم تلقائي).
-     - تحسينات الأداء في باقي العوارض: تخزين مؤقت لـ `CodeViewerScreen` + جدول `CSV` بـ `VirtualSpreadsheetViewport` + معاينة HTML كسولة + شريط قفز `%` للملفات الضخمة، فقرات `EPUB` كسولة بـ `ListView.builder`، ووضع توفير الذاكرة (`ResizeImage` + زر `HD`) في `ImageScreen`.
-  3. **اكتشاف ذكي لملفات التطبيقات ومجلدات خاصة (`lib/app_folders.dart`):**
-     - إصلاح استبعاد `/Android/media` داخل `scanAllVolumes` (مع الاستمرار في تخطي `Android/data` و`Android/obb` ومجلدات الكاش والمصغّرات)، وإضافة `listMediaStoreFiles` التكميلي وربط مجلدات `SAF` عبر `pickSafFolderCopy` (`ACTION_OPEN_DOCUMENT_TREE`).
-     - إظهار مجلدات مخصّصة بأيقونات وأسماء واضحة لـ **واتساب**، **واتساب للأعمال**، **تيليجرام**، **فيسبوك/ماسنجر**، **إنستجرام**، **تيك توك**، **سناب شات**، **التحميلات**، **البلوتوث**، **الكاميرا**، و**الماسح** في الرئيسية وتبويب الملفات وداخل الأقسام وشاشة `AllAppFoldersScreen`.
+- **`v1.9.0+10` (`ViewAll-v1.9.apk` — commit `76030fd`):** حزمة PDF الاحترافية الكاملة (المحاور الـ 5)، متصفح الحفظ الشامل (`lib/universal_save.dart`)، استوديو إنشاء `OOXML`/`PDF`/`ZIP` (`lib/office_studio.dart`)، وأساسيات كل قسم وعارض + عارض `UniversalFileViewerScreen` لملفات `FType.other`.
+- **`v2.0.0+11` (`ViewAll-v2.0.apk` — commit `d67c1f6`):** زر الإنشاء السريع المدمج (`AppCreateFab`)، حزمة Office الكاملة المتدفقة (`office_parsers.dart`/`excel_suite.dart`/`word_ppt_suite.dart`)، واكتشاف مجلدات التطبيقات (`app_folders.dart`).
+- **`v2.1.0+12` (`ViewAll-v2.1.apk` — commit `284facb`):** دعم HEIC/HEIF، حفظ موضع التصفح، تسريع الإقلاع بالكاش والفحص المتوازي، تطوير مشغل الفيديو (LTR افتراضي + دبل تاب 10 ثواني + التالي بعد الحذف)، تثبيت المكان ومعاينة الملف أثناء التحديد، المحذوفة مؤخراً (`lib/trash_manager.dart`)، وأزرار القفز لأعلى/أسفل.
+- **`v2.2.0+13` (`ViewAll-v2.2.apk` — commit `d378653`):** إصلاح جذري لبطء وتقطيع تصفح القوائم (60/120 FPS)، إلغاء `setState()` من `AppScrollbar`، كاش عدّ غير متزامن (`_AsyncFolderCountCache`)، خرائط هاش O(1)، طابور مصغّرات LIFO، وعزل `RepaintBoundary`.
+- **`v2.3.0+14` (`ViewAll-v2.3.apk` — commit `3fb4617` — الحالية):**
+  1. **مركز الإعدادات المبوّب والبحث (`lib/settings_hub.dart`):** 6 تبويبات مرتّبة مع شريط بحث فوري وتحكم مستقل في كل خاصية من `v2.1` و`v2.2` و`v2.3` واستعادة الإعدادات الافتراضية.
+  2. **الوصول الكامل ومجلدات `Android/data` و`Android/obb` (`lib/saf_data_access.dart`):** `QUERY_ALL_PACKAGES`، جسر SAF كامل (قراءة/فتح/إنشاء مجلد/تسمية/حذف/نسخ/استيراد)، `AndroidDataHubView` مدمج داخل الملفات، واختصارات `Android/data` و`Android/obb` و`Android/media`.
+  3. **تبويبات PDF متعددة ودائمة (`lib/pdf_tabs_session.dart` + `PdfWorkspaceScreen`):** حفظ التبويبات المفتوحة عند الخروج بالرجوع، إغلاق فردي `✕`، تثبيت، إعادة ترتيب، تقسيم شاشة، إعادة فتح المغلق، وشريط `OpenPdfTabsBanner`.
+  4. **محرك الأرشيف الاحترافي الأصلي (`ArchiveEngine.kt` + `lib/archive_suite.dart`):** `ZIP (AES-256)`، `7z`، `RAR4`، `TAR`/`GZ`/`BZ2`/`XZ`، فك ضغط بضغطة واحدة إلى مجلد جديد، اختبار سلامة الأرشيف، إنشاء أرشيف متقدم، ومؤشر تقدم حي مع إلغاء.
+  5. **تسريع الفيديو والتصفح والبيانات:** عزل `_posNotifier` لمنع إعادة بناء `Texture`، نقل `MediaPlayer` لـ `mediaExecutor`، `SEEK_CLOSEST_SYNC`، تحميل المجلدات في Isolate غير حاجب (`_listDirRawIsolate`)، `IndexedCatalog` بـ O(1)، وتحديث تفاضلي `quickDeltaRefresh` تلقائياً عند العودة للتطبيق.
+  6. **شريط تمرير سهل السحب وخيارات التنقل:** مقبض عريض سهل السحب بفقاعة `%` وخيار `يمين / يسار / تلقائي`، ووضع شريط التنقل الرئيسي للتطبيق (`أسفل` / `جانبي يمين` / `جانبي يسار`).
+  7. **تصغير كامل لملفات Office وخصوصاً Excel:** `Excel` حتى `15%` مع `الجدول ككل` و`كل الأعمدة` وPinch-to-Zoom، `Word` (`25%..250%` + شبكة صفحات)، و`PowerPoint` (`30%..200%` + فرز شرائح).
 
 ---
 
 ## 5. النقطة الحالية والقيود التقنية المعروفة (اللي وقفنا عنده)
 
 ### نقطة التوقف الحالية
-- تم حفظ ورفع كود **`v2.0.0+11`** (source commit **`d67c1f6`**) على GitHub (`main`)، وبناء ورفع **`ViewAll-v2.0.apk`** (`133.8 MB` / `133,840,291` B — Drive ID: `11StNrYfnG8bLKcsI7UVKaA4lONQ3301J`) إلى Google Drive، وتحديث `HANDOFF.md` (محلياً وفي Drive بنفس المعرّف `1tJ_C99orC8yCTeUm3zP6OIvf_XXrssyL`) و`README.md`.
-- **حالة التحقق:** `rg -n "readAsBytesSync\(" lib/` أظهر **`0` نتائج**، و`flutter analyze --no-pub` نجح بـ **`0 errors` و`0 warnings`** (`126` ملاحظة `info` فقط لـ deprecations معروفة في Flutter 3.50 و`xml 7.x`)، وبناء `flutter build apk --release` نجح تماماً (`133.8 MB` في `269.7s`). **تنبيه مهم:** تم التحقق داخل بيئة السحابة فقط (تحليل ثابت + بناء APK)، **ولم يُختبر التطبيق بعد عملياً على هاتف أندرويد أو تابلت سامسونج فعلي.**
-- **الخطوة التالية المباشرة:** تجربة `ViewAll-v2.0.apk` على الجهاز الفعلي للتأكد من (1) ظهور مجلدات واتساب وتيليجرام من `/Android/media` و`MediaStore`، (2) سلاسة فتح وتحرير ملفات Word/Excel/PowerPoint الكبيرة، و(3) مناسبة حجم ومكان زر `+` المدمج، ثم استكمال المزايا المتقدمة للأقسام الأخرى حسب أولوية المستخدم.
+- تم حفظ ورفع كود **`v2.3.0+14`** (source commit **`3fb4617`**) على GitHub (`main`)، وبناء ورفع **`ViewAll-v2.3.apk`** (`135.8 MB` / `135,794,969` B — Drive ID: `1TCbQg-UnKYNRreTYFtsiiDK1Iche2pVq`) إلى Google Drive، وتحديث `HANDOFF.md` (محلياً وفي Drive بنفس المعرّف `1tJ_C99orC8yCTeUm3zP6OIvf_XXrssyL`) و`README.md`.
+- **حالة التحقق:** `rg -n "readAsBytesSync\(" lib/` أظهر **`0` نتائج**، و`flutter analyze --no-pub` نجح بـ **`0 errors` و`0 warnings`** (ملاحظات `info` فقط لـ deprecations معروفة في Flutter 3.47+ و`xml`)، وبناء `flutter build apk --release` نجح من أول محاولة (`135.8 MB` في `496.8s`). **تنبيه مهم:** تم التحقق داخل بيئة السحابة فقط (تحليل ثابت + بناء APK)، **ولم يُختبر التطبيق بعد عملياً على هاتف أندرويد أو تابلت سامسونج فعلي.**
+- **ملاحظة بخصوص الفيديو:** لم يصل أي ملف فيديو مرفق في مساحة العمل لفحص كوديك بعينه، لكن تم إصلاح الأسباب الجذرية لبطء مشغل الفيديو وتحديث البيانات داخل التطبيق (عزل مؤقت التقدم، `mediaExecutor`، `SEEK_CLOSEST_SYNC`، و`_listDirRawIsolate`).
+- **الخطوة التالية المباشرة:** تجربة `ViewAll-v2.3.apk` على الجهاز الفعلي لاختبار (1) `pdfrx` مع عدة تبويبات PDF مفتوحة في `IndexedStack`، (2) ربط `Android/data` بـ SAF، (3) فك ضغط `ZIP/7z/RAR4` إلى مجلد جديد، (4) سحب شريط التمرير السريع وخيارات يمين/يسار، و(5) تصغير جداول Excel الكبيرة، مع إرسال أي فيديو يظهر فيه بطء إن لزم.
 
 ### القيود التقنية المعروفة
-1. **صيغ الأرشيف `RAR` و`7z`:** للعرض/المشاركة/الحفظ فقط حالياً (فك الضغط المباشر مدعوم لـ `ZIP`, `TAR`, `GZ` بالإضافة لفتح محتوى `APK`/`EPUB`/`DOCX`/`XLSX`/`PPTX`).
+1. **صيغ الأرشيف `RAR5` / المشفّرة بـ RAR5:** مكتبة `junrar:7.5.5` تدعم `RAR4` فقط؛ عند فتح ملف `RAR5` يعرض التطبيق رسالة واضحة مع زر `فتح باستخدام تطبيق آخر`. أما `ZIP (AES-256)` و`7z` و`RAR4` و`TAR/GZ/BZ2/XZ` فمدعومة أصلياً.
 2. **ملفات Office القديمة (`.doc/.xls/.ppt`):** تُعرض باستخراج النصوص المقروءة (`UTF-16LE` يدعم العربية) مقارنة بدعم التحرير والحفظ الكامل لـ `.docx/.xlsx/.pptx`.
 3. **بعض كوديكات الفيديو (`.mkv`/AC3):** تعتمد على دعم `MediaPlayer` في نظام أندرويد.
 4. **مفتاح التوقيع:** توقيع `debug` للاستخدام الشخصي.
-5. **حجم APK (`133.8 MB`):** بسبب تضمين مكتبة `Tesseract 4` الأصلية ونماذج `ara`/`eng` و`PDFBox-Android`؛ يمكن تقليصه لاحقاً عبر `--split-per-abi`.
-6. **توافق `permission_handler`:** مثبّتة على `^12.0.1` لتوافق `compileSdk 36`.
-7. **إعدادات `Android/media` في بعض إصدارات أندرويد/MIUI/OneUI:** عند منع النظام قراءة مجلد تطبيق محدد مباشرة، يمكن ربطه يدوياً من الإعدادات عبر زر `إضافة أو إدارة مجلد تطبيق مخصّص` (`SAF ACTION_OPEN_DOCUMENT_TREE`).
+5. **حجم APK (`135.8 MB`):** بسبب تضمين `Tesseract 4` ونماذج `ara`/`eng` و`PDFBox-Android` ومكتبات الأرشيف الأصلية؛ يمكن تقليصه لاحقاً عبر `--split-per-abi`.
+6. **توافق `permission_handler`:** مثبّتة على `^12.0.1` لتوافق `compileSdk 36`، وتم رفع `minSdk` إلى `26` (Android 8.0+) لدعم `SEEK_CLOSEST_SYNC` ومكتبات الأرشيف الحديثة.
+7. **قيود `Android/data` و`Android/obb` في Android 13/14+:** قد يمنع النظام بعض المجلدات الجذرية مباشرة؛ يوفّر التطبيق مسار `SAF` لكل مجلد تطبيق وفتح مدير ملفات النظام `DocumentsUI`.
 
 ---
 
 ## 6. خارطة الطريق القادمة (اللي هيتعمل)
 
 - **خصائص متقدمة لقسم الصور:** فلاتر ألوان وسطوع/تباين/تشبّع، رسم حر/نصوص وملصقات متقدمة، عرض بيانات `EXIF`، وقص تفاعلي بالسحب، بالإضافة لـ OCR مباشر على الصور.
-- **خصائص متقدمة لقسم الفيديو والصوت:** `PiP`، ترجمة `.srt`/`.vtt`، تشغيل بالخلفية مع إشعار تحكم، إيكوالايزر، إيماءات السطوع والصوت، تكرار `A-B`، وقص مقطع.
+- **خصائص متقدمة لقسم الفيديو والصوت:** `PiP`، ترجمة `.srt`/`.vtt`، تشغيل بالخلفية مع إشعار تحكم، إيكوالايزر، إيماءات السطوع والصوت، تكرار `A-B`، وقص مقطع. (أو الترقية إلى `Media3/ExoPlayer` إذا لزم لدعم `MKV`/`AC3`).
 - **خصائص متقدمة لقسم Office والجداول:** صيغ حسابية متقدمة في `TableEditorScreen` (`=SUM`, `=AVG`)، تلوين خلايا وأحجام خطوط، وتحسين عرض الصور المدمجة داخل `DOCX`/`PPTX`.
-- **خصائص متقدمة لقسم الكود والأرشيف:** تلوين الصيغة (`Syntax Highlighting`) للغات البرمجة، دعم فك ضغط `RAR`/`7z`، ومعاينة `Markdown` أغنى.
+- **خصائص متقدمة لقسم الكود والأرشيف:** تلوين الصيغة (`Syntax Highlighting`) للغات البرمجة، ومعاينة `Markdown` أغنى.
 - **المزامنة السحابية والتشطيب النهائي:** نسخ احتياطي على Google Drive، `Splash Screen`، `keystore` ثابت، و`--split-per-abi`.
 
 ---
@@ -203,7 +228,7 @@
 ## 7. بروتوكول التسليم الإلزامي بعد كل نسخة (Mandatory Post-Release Checklist)
 
 1. رفع رقم النسخة في `pubspec.yaml`.
-2. تشغيل `flutter analyze` (`0 errors`, `0 warnings`) ثم `flutter build apk --release` ونسخه إلى `/home/antigravity/ViewAll-vX.Y.apk`.
+2. تشغيل `flutter analyze --no-pub` (`0 errors`, `0 warnings`) ثم `flutter build apk --release` ونسخه إلى `/home/antigravity/ViewAll-vX.Y.apk`.
 3. رفع ملف APK الجديد إلى مجلد Google Drive الرسمي `11VmNKttzfXqFMvNYdJAYI27fnbmIXQ5x`.
 4. تحديث `HANDOFF.md` بالنسخة الجديدة، Commit hash، Drive ID/Link، ما تم، وما وقفنا عنده.
 5. تحديث `HANDOFF.md` داخل Drive بنفس المعرّف:
@@ -212,15 +237,3 @@
    ```
 6. عمل `git add -A && git commit && git push origin main` والتأكد من تطابق `HEAD` مع `origin/main`.
 7. إبلاغ المستخدم بالروابط وحالة التحقق والاختبار الفعلي.
-
----
-
-## تحديث الإصدار `v2.1.0+12` (`ViewAll-v2.1.apk` — 2027-01-01)
-- دعم HEIC/HEIF، حفظ موضع التصفح، تسريع الإقلاع بالكاش والفحص المتوازي، تطوير مشغل الفيديو (LTR افتراضي + دبل تاب 10 ثواني + التالي بعد الحذف)، تثبيت المكان ومعاينة الملف أثناء التحديد، المحذوفة مؤخراً، وأزرار القفز لأعلى/أسفل.
-
----
-
-## تحديث الإصدار `v2.2.0+13` (`ViewAll-v2.2.apk` — 2027-01-01)
-- **إصلاح جذري لبطء وتقطيع تصفح القوائم (60/120 FPS):** إلغاء `setState()` من `AppScrollbar` أثناء التمرير واستبداله بـ `ValueNotifier` معزول لأزرار القفز.
-- **إلغاء القراءة المتزامنة من القرص أثناء السكرول:** استبدال `d.listSync()` في صفوف المجلدات بكاش عدّ غير متزامن (`_AsyncFolderCountCache`)، واستخدام `indexMapByPath()` (O(1)) في فتح المجلدات والشبكات وآخر الملفات والمفضلة.
-- **تسريع شامل للفرز والتصنيفات والمصغّرات:** خريطة هاش O(1) للامتدادات وتخزين `name`/`type` في `FInfo`، كاش لـ `groupFilesByApp` و`SelectableFileList`، طابور مصغّرات بأولوية العناصر الظاهرة (LIFO) و4 خيوط، وعزل `RepaintBoundary` مع `cacheExtent: 600`.
